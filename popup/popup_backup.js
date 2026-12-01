@@ -3,6 +3,14 @@
 
 import { sendMessageAsync } from "../utils/commUtils.module.js";
 
+export function isValidExportFilename(filename) {
+	if (typeof filename !== "string" || !filename) return false;
+	if (filename === "." || filename === ".." || filename.includes("..")) {
+		return false;
+	}
+	return /^[a-zA-Z0-9_.-]+$/.test(filename) && /[a-zA-Z0-9_-]/.test(filename);
+}
+
 export function createBackupManager(ctx) {
 	const {
 		uiManager,
@@ -30,6 +38,11 @@ export function createBackupManager(ctx) {
 		exportSettingsBtn,
 	} = ctx;
 
+	let isExportInFlight = false;
+	let isExportAllInFlight = false;
+	let isImportInFlight = false;
+	let isExportSettingsInFlight = false;
+
 	function handleExport() {
 		const folderId = uiManager.folderSelect.value;
 
@@ -54,14 +67,15 @@ export function createBackupManager(ctx) {
 	}
 
 	async function handleSaveExport() {
+		if (isExportInFlight) return;
 		const filename = exportFilenameInput.value.trim();
 		if (!filename) {
 			return showStatus("Filename cannot be empty.", true);
 		}
 
-		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) {
+		if (!isValidExportFilename(filename)) {
 			return showStatus(
-				"Filename can only contain letters, numbers, hyphens, and underscores.",
+				'Filename cannot be "." or ".." and can only contain letters, numbers, dots, hyphens, and underscores.',
 				true,
 			);
 		}
@@ -77,6 +91,8 @@ export function createBackupManager(ctx) {
 				.checked,
 		};
 
+		isExportInFlight = true;
+		exportSaveBtn.disabled = true;
 		try {
 			const response = await sendMessageAsync({
 				action: "export_folder_playlist",
@@ -89,10 +105,14 @@ export function createBackupManager(ctx) {
 			} else {
 				showStatus(response?.error || "Export failed.", true);
 			}
+			exportFilenameModal.style.display = "none";
 		} catch (e) {
 			showStatus("Export failed: " + e.message, true);
+			exportFilenameModal.style.display = "none";
+		} finally {
+			isExportInFlight = false;
+			exportSaveBtn.disabled = false;
 		}
-		exportFilenameModal.style.display = "none";
 	}
 
 	function handleImport() {
@@ -173,14 +193,25 @@ export function createBackupManager(ctx) {
 			console.error("Failed to load folders for Export All:", e);
 		}
 
-		confirmBtn.onclick = () => {
+		confirmBtn.onclick = async () => {
+			if (isExportAllInFlight) return;
 			const customNames = {};
-			folderListContainer
-				.querySelectorAll(".export-all-name-input")
-				.forEach((input) => {
-					const val = input.value.trim();
-					if (val) customNames[input.dataset.folderId] = val;
-				});
+			const inputs = folderListContainer.querySelectorAll(
+				".export-all-name-input",
+			);
+			for (const input of inputs) {
+				const val = input.value.trim();
+				if (val) {
+					if (!isValidExportFilename(val)) {
+						showStatus(
+							`Invalid custom filename "${val}" for "${input.dataset.folderId}".`,
+							true,
+						);
+						return;
+					}
+					customNames[input.dataset.folderId] = val;
+				}
+			}
 
 			const options = {
 				preserveTitle: document.getElementById("export-all-opt-title").checked,
@@ -190,22 +221,27 @@ export function createBackupManager(ctx) {
 				customNames,
 			};
 
+			isExportAllInFlight = true;
+			confirmBtn.disabled = true;
 			showStatus("Exporting all playlists...");
-			sendMessageAsync({
-				action: "export_all_playlists_separately",
-				options,
-			})
-				.then((response) => {
-					if (response?.success) {
-						showStatus(response.message);
-					} else {
-						showStatus(response?.error || "Export all failed.", true);
-					}
-				})
-				.catch((e) => {
-					showStatus("Export all failed: " + e.message, true);
+			try {
+				const response = await sendMessageAsync({
+					action: "export_all_playlists_separately",
+					options,
 				});
-			modal.style.display = "none";
+				if (response?.success) {
+					showStatus(response.message);
+				} else {
+					showStatus(response?.error || "Export all failed.", true);
+				}
+				modal.style.display = "none";
+			} catch (e) {
+				showStatus("Export all failed: " + e.message, true);
+				modal.style.display = "none";
+			} finally {
+				isExportAllInFlight = false;
+				confirmBtn.disabled = false;
+			}
 		};
 
 		cancelBtn.onclick = () => {
@@ -229,12 +265,15 @@ export function createBackupManager(ctx) {
 	}
 
 	async function handleExportSettings() {
+		if (isExportSettingsInFlight) return;
 		const date = new Date();
 		const year = date.getFullYear();
 		const month = String(date.getMonth() + 1).padStart(2, "0");
 		const day = String(date.getDate()).padStart(2, "0");
 		const suggestedFilename = `mpv_settings_backup_${year}${month}${day}`;
 
+		isExportSettingsInFlight = true;
+		if (exportSettingsBtn) exportSettingsBtn.disabled = true;
 		try {
 			const response = await sendMessageAsync({
 				action: "export_settings",
@@ -247,6 +286,9 @@ export function createBackupManager(ctx) {
 			}
 		} catch (e) {
 			showStatus("Export failed: " + e.message, true);
+		} finally {
+			isExportSettingsInFlight = false;
+			if (exportSettingsBtn) exportSettingsBtn.disabled = false;
 		}
 	}
 
@@ -281,7 +323,8 @@ export function createBackupManager(ctx) {
 			importSelectionModal.style.display = "none";
 		});
 
-		importConfirmBtn.addEventListener("click", () => {
+		importConfirmBtn.addEventListener("click", async () => {
+			if (isImportInFlight) return;
 			const filename = importFileSelect.value;
 			if (
 				!filename ||
@@ -295,20 +338,29 @@ export function createBackupManager(ctx) {
 					.checked,
 			};
 
-			sendMessageAsync({ action: "import_from_file", filename, options })
-				.then((response) => {
-					if (response?.success) {
-						showStatus(response.message);
-						populateFolderDropdowns();
-						refreshPreferences?.();
-					} else {
-						showStatus(response?.error || "Import failed.", true);
-					}
-				})
-				.catch((e) => {
-					showStatus("Import failed: " + e.message, true);
+			isImportInFlight = true;
+			importConfirmBtn.disabled = true;
+			try {
+				const response = await sendMessageAsync({
+					action: "import_from_file",
+					filename,
+					options,
 				});
-			importSelectionModal.style.display = "none";
+				if (response?.success) {
+					showStatus(response.message);
+					populateFolderDropdowns();
+					refreshPreferences?.();
+				} else {
+					showStatus(response?.error || "Import failed.", true);
+				}
+				importSelectionModal.style.display = "none";
+			} catch (e) {
+				showStatus("Import failed: " + e.message, true);
+				importSelectionModal.style.display = "none";
+			} finally {
+				isImportInFlight = false;
+				importConfirmBtn.disabled = false;
+			}
 		});
 	}
 

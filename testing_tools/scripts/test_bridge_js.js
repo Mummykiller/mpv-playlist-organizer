@@ -63,7 +63,7 @@ async function runTests() {
 			bool_flag: false,
 			numeric_val: 42,
 			kebab_case_test: "converted",
-			"kebab-case-key": "also_converted"
+			"kebab-case-key": "preserved"
 		}
 	};
 	const normalizedNested = normalizeKeys(nested);
@@ -74,7 +74,8 @@ async function runTests() {
 	assert.strictEqual(normalizedNested.topLevel.nullField, null);
 	assert.strictEqual(normalizedNested.topLevel.boolFlag, false);
 	assert.strictEqual(normalizedNested.topLevel.numericVal, 42);
-	assert.strictEqual(normalizedNested.topLevel.kebabCaseKey, "also_converted");
+	assert.strictEqual(normalizedNested.topLevel.kebabCaseTest, "converted");
+	assert.strictEqual(normalizedNested.topLevel["kebab-case-key"], "preserved");
 	console.log("  [OK] Nested normalization with whitelists & primitives");
 
 	// 3. Null, undefined, and non-object inputs
@@ -305,7 +306,7 @@ async function runTests() {
 	assert.strictEqual(persistedPayloads.length, 0, "broadcastLog error must use persist:false to avoid reconnect storm");
 	console.log("  [OK] broadcastLog error does not trigger persist loop");
 
-	// 14. import_export prototype pollution & folder key sanitization/64-char cap
+	// 14. import_export prototype pollution & folder key sanitization/128-char cap
 	global.chrome.alarms = { create: () => {}, clear: async () => true };
 	global.chrome.contextMenus = { removeAll: async () => {}, create: () => {} };
 	const { handleImportFromFile } = await import(pathToFileURL(path.join(__dirname, "../../background/handlers/import_export.js")).href);
@@ -316,8 +317,8 @@ async function runTests() {
 	const origSet = bgStorage.set.bind(bgStorage);
 	try {
 		const mockData = sm._getDefaultData();
-		const longKey = "A".repeat(80);
-		const longKeyExisting = "A".repeat(64);
+		const longKey = "A".repeat(140);
+		const longKeyExisting = "A".repeat(128);
 		mockData.folders[longKeyExisting] = { playlist: [], lastPlayedId: null };
 		mockData.folderOrder.push(longKeyExisting);
 
@@ -349,14 +350,14 @@ async function runTests() {
 		const importedKeys = Object.keys(mockData.folders).filter((k) => k.startsWith("AAA"));
 		assert.strictEqual(importedKeys.length, 2, "Long key should collide safely with suffix");
 		for (const k of importedKeys) {
-			assert.ok(k.length <= 64, `Folder ID '${k}' exceeded 64 characters (${k.length})`);
+			assert.ok(k.length <= 128, `Folder ID '${k}' exceeded 128 characters (${k.length})`);
 		}
 	} finally {
 		nativeLink.call = origNativeCall;
 		bgStorage.get = origGet;
 		bgStorage.set = origSet;
 	}
-	console.log("  [OK] import_export prototype-pollution filtering & 64-char folder ID limit");
+	console.log("  [OK] import_export prototype-pollution filtering & 128-char folder ID limit");
 
 	// 15. StorageManager.get() returns a deep clone so failed mutations never corrupt _cache
 	const clonedA = await sm.get();
@@ -520,6 +521,50 @@ async function runTests() {
 	});
 	assert.strictEqual(settingsOnPlayback.valid, true, "PlaybackRequest actions must still accept SETTINGS_FIELDS keys");
 	console.log("  [OK] validateContract rejects unknown actions and SETTINGS_FIELDS on non-playback actions");
+
+	// 21. Section 1.4: normalizeKeys preserves HTTP headers, SUBTREE_PRESERVE_KEYS, URL keys, and folder named "folders"
+	const headerPayload = {
+		http_headers: {
+			"User-Agent": "Mozilla/5.0",
+			"sec-ch-ua": '"Chromium";v="120"',
+			"accept-language": "en-US",
+			"x_custom_header": "keep_underscores",
+		},
+		headers: {
+			"Referer": "https://example.com/",
+			"sec-fetch-mode": "cors",
+		},
+		youtube_tools: {
+			enabled: true,
+			settings: { "video-player-settings": { auto_pause: true } },
+			library: { abc_123: { video_id: "abc_123", last_seen: 1 } },
+		},
+		cache_map: {
+			"https://example.com/my_video_name?a=1": { video_title: "Keep URL Key" },
+		},
+		folders: {
+			folders: {
+				last_played_id: "ep_1",
+				playlist: [{ resume_time: 42, marked_as_watched: false }],
+			},
+			my_snake_folder: {
+				last_played_id: "ep_2",
+			},
+		},
+	};
+	const normHeaders = commMod.normalizeKeys(headerPayload);
+	assert.strictEqual(normHeaders.httpHeaders["User-Agent"], "Mozilla/5.0");
+	assert.strictEqual(normHeaders.httpHeaders["sec-ch-ua"], '"Chromium";v="120"');
+	assert.strictEqual(normHeaders.httpHeaders["accept-language"], "en-US");
+	assert.strictEqual(normHeaders.httpHeaders["x_custom_header"], "keep_underscores");
+	assert.strictEqual(normHeaders.headers["sec-fetch-mode"], "cors");
+	assert.strictEqual(normHeaders.youtubeTools.settings["video-player-settings"].auto_pause, true, "youtube_tools subtree keys must not be mutated");
+	assert.strictEqual(normHeaders.youtubeTools.library.abc_123.video_id, "abc_123");
+	assert.strictEqual(normHeaders.cacheMap["https://example.com/my_video_name?a=1"].videoTitle, "Keep URL Key");
+	assert.strictEqual(normHeaders.folders.folders.lastPlayedId, "ep_1", "Folder literally named 'folders' must still normalize its inner keys");
+	assert.strictEqual(normHeaders.folders.folders.playlist[0].resumeTime, 42);
+	assert.strictEqual(normHeaders.folders.my_snake_folder.lastPlayedId, "ep_2");
+	console.log("  [OK] normalizeKeys header, subtree, URL-key, and 'folders'-folder symmetry");
 
 	console.log("\nALL JS BRIDGE PROTOCOL & UTILITY TESTS PASSED! ✨");
 }

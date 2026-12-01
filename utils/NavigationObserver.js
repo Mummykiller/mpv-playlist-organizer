@@ -19,7 +19,10 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			this.isDestroyed = false;
 
 			this.debouncedNav = MPV.debounce(this._checkUrl.bind(this), 250);
-			this.debouncedMutation = MPV.debounce(this.onMutation, 500);
+			this.debouncedMutation = MPV.debounce(() => {
+				if (this.isDestroyed) return;
+				this.onMutation();
+			}, 500);
 		}
 
 		init() {
@@ -56,6 +59,8 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 
 		destroy() {
 			this.isDestroyed = true;
+			this.debouncedNav?.cancel?.();
+			this.debouncedMutation?.cancel?.();
 			if (this.observer) {
 				this.observer.disconnect();
 				this.observer = null;

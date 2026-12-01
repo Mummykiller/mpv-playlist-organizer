@@ -15,22 +15,39 @@ class BaseHandler:
         self.services = ctx.services
         self.ipc_utils = ctx.ipc
         self.send_message = ctx.sender
+        self._item_processor = None
+        self._server_token = None
 
-        from ..item_processor import ItemProcessor
-        self.item_processor = ItemProcessor(
-            ctx.services, ctx.sender, ctx.io,
-            metadata_cache=getattr(ctx, 'metadata_cache', None),
-            task_manager=getattr(ctx, 'task_manager', None)
-        )
+    @property
+    def item_processor(self):
+        if self._item_processor is None:
+            from ..item_processor import ItemProcessor
+            self._item_processor = ItemProcessor(
+                self.ctx.services, self.ctx.sender, self.ctx.io,
+                metadata_cache=getattr(self.ctx, 'metadata_cache', None),
+                task_manager=getattr(self.ctx, 'task_manager', None)
+            )
+        return self._item_processor
 
-        # Initialize session token without prematurely calling restore()
-        existing_token = getattr(self.mpv_session, 'current_token', None)
-        if isinstance(existing_token, str) and existing_token:
-            self.server_token = existing_token
-            logging.info("[PY] BaseHandler: Restored existing session token.")
-        else:
-            self.server_token = uuid.uuid4().hex
-            logging.debug("[PY] BaseHandler: Generated new session token.")
+    @item_processor.setter
+    def item_processor(self, value):
+        self._item_processor = value
+
+    @property
+    def server_token(self):
+        if self._server_token is None:
+            existing_token = getattr(self.mpv_session, 'current_token', None)
+            if isinstance(existing_token, str) and existing_token:
+                self._server_token = existing_token
+                logging.info("[PY] BaseHandler: Restored existing session token.")
+            else:
+                self._server_token = uuid.uuid4().hex
+                logging.debug("[PY] BaseHandler: Generated new session token.")
+        return self._server_token
+
+    @server_token.setter
+    def server_token(self, value):
+        self._server_token = value
 
     def _get_merged_settings(self, request_settings):
         """Merges global settings with request-specific overrides."""

@@ -4,6 +4,8 @@
  * Supports both standard DOM and Shadow DOM contexts.
  */
 
+const _popupConfirmQueues = new Map();
+
 export const domUtils = {
         /**
          * Smoothly scrolls a container to a target vertical position.
@@ -187,26 +189,49 @@ export const domUtils = {
                     const cancelBtn = document.getElementById(options.cancelId);
 
                     if (modal && messageEl && confirmBtn && cancelBtn) {
-                        messageEl.textContent = message;
-                        modal.style.display = "flex";
+                        let queue = _popupConfirmQueues.get(options.modalId);
+                        if (!queue) {
+                            queue = [];
+                            _popupConfirmQueues.set(options.modalId, queue);
+                        }
 
-                        const handleKeyDown = (e) => {
-                            if (e.key === "Enter") { e.preventDefault(); close(true); }
-                            else if (e.key === "Escape") { e.preventDefault(); close(false); }
+                        const showNext = () => {
+                            let settled = false;
+                            messageEl.textContent = message;
+                            modal.style.display = "flex";
+
+                            const handleKeyDown = (e) => {
+                                if (e.key === "Enter") { e.preventDefault(); close(true); }
+                                else if (e.key === "Escape") { e.preventDefault(); close(false); }
+                            };
+
+                            const close = (result) => {
+                                if (settled) return;
+                                settled = true;
+                                modal.style.display = "none";
+                                window.removeEventListener("keydown", handleKeyDown, true);
+                                confirmBtn.onclick = null;
+                                cancelBtn.onclick = null;
+                                resolve(result);
+
+                                queue.shift();
+                                if (queue.length > 0) {
+                                    queue[0]();
+                                } else {
+                                    _popupConfirmQueues.delete(options.modalId);
+                                }
+                            };
+
+                            confirmBtn.onclick = () => close(true);
+                            cancelBtn.onclick = () => close(false);
+                            window.addEventListener("keydown", handleKeyDown, true);
+                            confirmBtn.focus();
                         };
 
-                        const close = (result) => {
-                            modal.style.display = "none";
-                            window.removeEventListener("keydown", handleKeyDown, true);
-                            confirmBtn.onclick = null;
-                            cancelBtn.onclick = null;
-                            resolve(result);
-                        };
-
-                        confirmBtn.onclick = () => close(true);
-                        cancelBtn.onclick = () => close(false);
-                        window.addEventListener("keydown", handleKeyDown, true);
-                        confirmBtn.focus();
+                        queue.push(showNext);
+                        if (queue.length === 1) {
+                            showNext();
+                        }
                         return;
                     }
                 }
@@ -277,12 +302,17 @@ export const domUtils = {
                     else if (e.key === "Escape") { e.preventDefault(); close(false); }
                 };
 
+                let closed = false;
                 const close = (result) => {
+                    if (closed) return;
+                    closed = true;
                     window.removeEventListener("keydown", handleKeyDown, true);
+                    delete modalHost._closeModal;
                     modalHost.remove();
                     resolve(result);
                 };
 
+                modalHost._closeModal = close;
                 shadowRoot.getElementById("confirm-btn").onclick = () => close(true);
                 shadowRoot.getElementById("cancel-btn").onclick = () => close(false);
 
@@ -303,7 +333,7 @@ export const domUtils = {
             const existingHost = document.getElementById("mpv-page-level-modal-host");
             if (existingHost) {
                 if (existingHost.dataset.folderId !== folderId) {
-                    return Promise.resolve(false);
+                    return Promise.resolve(null);
                 }
                 const shadow = existingHost.shadowRoot;
                 const messageEl = shadow ? shadow.getElementById("message") : null;

@@ -61,6 +61,169 @@ CONFIG = [
     }
 ]
 
+_REGEX_PREFIX_KEYWORDS = frozenset(
+    {"return", "case", "throw", "typeof", "void", "delete", "in", "of", "new", "yield", "await", "else", "do"}
+)
+_REGEX_PREFIX_CHARS = set("([{,;: =!?&|~^+-*%<>")
+_RESIDUAL_MODULE_STMT_RE = re.compile(r'^(?:import(?:\s|["\'{*])|export\b)')
+
+
+def _indent_and_validate_lines(content, source_rel):
+    """Indents transpiled module lines by one tab while leaving inner lines of
+    multi-line template literals verbatim, and fails fast if any residual
+    top-level ES import/export statement remains outside comments/templates.
+    """
+    output = []
+    in_block_comment = False
+    template_stack = []  # list[int]: brace depth inside ${...}; 0 means raw template text
+
+    for line in content.split('\n'):
+        starts_in_template_text = bool(template_stack) and template_stack[-1] == 0
+        starts_at_top_level = not in_block_comment and not template_stack
+
+        if starts_at_top_level and _RESIDUAL_MODULE_STMT_RE.match(line):
+            raise ValueError(f"Residual top-level import/export in {source_rel}: {line.strip()}")
+
+        if starts_in_template_text:
+            output.append(line)
+        elif line.strip():
+            output.append("\t" + line)
+        else:
+            output.append("")
+
+        # Advance lexical state across `line`
+        i = 0
+        n = len(line)
+        in_single = False
+        in_double = False
+        in_regex = False
+        in_regex_class = False
+        last_non_ws = ""
+        last_word = ""
+
+        while i < n:
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < n else ""
+
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+
+            if in_single:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_single = False
+                    last_non_ws = "'"
+                    last_word = ""
+                i += 1
+                continue
+
+            if in_double:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                    last_non_ws = '"'
+                    last_word = ""
+                i += 1
+                continue
+
+            if in_regex:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "[" and not in_regex_class:
+                    in_regex_class = True
+                elif ch == "]" and in_regex_class:
+                    in_regex_class = False
+                elif ch == "/" and not in_regex_class:
+                    in_regex = False
+                    last_non_ws = "/"
+                    last_word = ""
+                i += 1
+                continue
+
+            if template_stack and template_stack[-1] == 0:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "`":
+                    template_stack.pop()
+                    last_non_ws = "`"
+                    last_word = ""
+                    i += 1
+                    continue
+                if ch == "$" and nxt == "{":
+                    template_stack[-1] = 1
+                    last_non_ws = "{"
+                    last_word = ""
+                    i += 2
+                    continue
+                i += 1
+                continue
+
+            # Normal JS code (either top-level or inside template `${ ... }`)
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                i += 1
+                continue
+            if ch == "`":
+                template_stack.append(0)
+                i += 1
+                continue
+            if ch == "/":
+                if (
+                    not last_non_ws
+                    or last_non_ws in _REGEX_PREFIX_CHARS
+                    or last_word in _REGEX_PREFIX_KEYWORDS
+                ):
+                    in_regex = True
+                    in_regex_class = False
+                    i += 1
+                    continue
+            if template_stack and template_stack[-1] > 0:
+                if ch == "{":
+                    template_stack[-1] += 1
+                elif ch == "}":
+                    template_stack[-1] -= 1
+                    last_non_ws = "}"
+                    last_word = ""
+                    i += 1
+                    continue
+
+            if ch.isalnum() or ch in ("_", "$"):
+                start_w = i
+                while i < n and (line[i].isalnum() or line[i] in ("_", "$")):
+                    i += 1
+                last_word = line[start_w:i]
+                last_non_ws = last_word[-1]
+                continue
+
+            if not ch.isspace():
+                last_non_ws = ch
+                last_word = ""
+            i += 1
+
+    return output
+
+
 def render_module_js(config, project_root=None):
     base_dir = project_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     source_rel = config["source"]
@@ -73,35 +236,76 @@ def render_module_js(config, project_root=None):
     with open(source_path, "r", encoding="utf-8") as f:
         content = f.read()
 
-    # Handle Imports
+    # Handle Named Imports (supports single/double quotes and `orig as alias`)
     def handle_import(match):
         imports_str = match.group(1).replace('\n', ' ').strip()
         imports = [i.strip() for i in imports_str.split(',') if i.strip()]
-        path = match.group(2)
+        path = match.group(3)
 
-        if path in dependencies:
-            dep_ns = dependencies[path]
-            lines = [f'const {i} = {dep_ns}.{i};' for i in imports]
-            return '\n'.join(lines)
-        raise ValueError(f"Unmapped import in {source_rel}: {path}")
+        if path not in dependencies:
+            raise ValueError(f"Unmapped import in {source_rel}: {path}")
 
-    content = re.sub(r'import\s+\{\s*([\s\S]*?)\s*\}\s+from\s+"(.*?)";', handle_import, content)
+        dep_ns = dependencies[path]
+        lines = []
+        for spec in imports:
+            m_alias = re.match(r'^(\w+)\s+as\s+(\w+)$', spec)
+            if m_alias:
+                orig_name, alias_name = m_alias.group(1), m_alias.group(2)
+                lines.append(f'const {alias_name} = {dep_ns}.{orig_name};')
+            elif re.match(r'^\w+$', spec):
+                lines.append(f'const {spec} = {dep_ns}.{spec};')
+            else:
+                raise ValueError(f"Unsupported import specifier in {source_rel}: {spec!r}")
+        return '\n'.join(lines)
 
-    # Handle Star Imports
+    content = re.sub(
+        r'^import\s+\{\s*([\s\S]*?)\s*\}\s+from\s+(["\'])(.*?)\2\s*;?',
+        handle_import,
+        content,
+        flags=re.MULTILINE,
+    )
+
+    # Handle Star Imports (supports single/double quotes)
     def handle_star_import(match):
         alias = match.group(1)
-        path = match.group(2)
+        path = match.group(3)
         if path in dependencies:
             return f'const {alias} = {dependencies[path]};'
         raise ValueError(f"Unmapped import in {source_rel}: {path}")
 
-    content = re.sub(r'import\s+\*\s+as\s+(\w+)\s+from\s+"(.*?)";', handle_star_import, content)
+    content = re.sub(
+        r'^import\s+\*\s+as\s+(\w+)\s+from\s+(["\'])(.*?)\2\s*;?',
+        handle_star_import,
+        content,
+        flags=re.MULTILINE,
+    )
 
     # Handle Exports
     content = re.sub(r'^export\s+class\s+(\w+)(.*)', r'const \1 = MPV.\1 = class \1\2', content, flags=re.MULTILINE)
     content = re.sub(r'^export\s+(async\s+)?function\s+(\w+)(.*)', r'const \2 = MPV.\2 = \1function \2\3', content, flags=re.MULTILINE)
     content = re.sub(r'^export\s+const\s+(\w+)\s*=(.*)', r'const \1 = MPV.\1 =\2', content, flags=re.MULTILINE)
-    content = re.sub(r'^export\s+\{[\s\S]*?\};', '', content, flags=re.MULTILINE)
+
+    def handle_export_block(match):
+        exports_str = match.group(1).replace('\n', ' ').strip()
+        specs = [s.strip() for s in exports_str.split(',') if s.strip()]
+        lines = []
+        for spec in specs:
+            m_alias = re.match(r'^(\w+)\s+as\s+(\w+)$', spec)
+            if m_alias:
+                local_name, export_name = m_alias.group(1), m_alias.group(2)
+            elif re.match(r'^\w+$', spec):
+                local_name = export_name = spec
+            else:
+                raise ValueError(f"Unsupported export specifier in {source_rel}: {spec!r}")
+            lines.append(f'MPV.{export_name} = {local_name};')
+        return '\n'.join(lines)
+
+    content = re.sub(
+        r'^export\s+\{\s*([\s\S]*?)\s*\}\s*;?(?=\s*(?:\n|$))',
+        handle_export_block,
+        content,
+        flags=re.MULTILINE,
+    )
 
     # Final Output Construction
     output = []
@@ -109,13 +313,7 @@ def render_module_js(config, project_root=None):
     output.append(f"window.{namespace} = window.{namespace} || {{}};")
     output.append("(() => {")
     output.append(f"\tconst MPV = window.{namespace};")
-
-    for line in content.split('\n'):
-        if line.strip():
-            output.append("\t" + line)
-        else:
-            output.append("")
-
+    output.extend(_indent_and_validate_lines(content, source_rel))
     output.append("})();")
     return "\n".join(output)
 
@@ -149,6 +347,7 @@ def process_file(config, verbose=False, project_root=PROJECT_ROOT):
         ) as tmp_file:
             tmp_path = tmp_file.name
             tmp_file.write(rendered)
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target_path)
         tmp_path = None
     finally:

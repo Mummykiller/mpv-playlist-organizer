@@ -221,7 +221,7 @@ class TestNativeHostBoot(BaseTestCase):
         self.assertTrue(os.path.exists(handshake_path), "Handshake file must exist on disk")
         self.assertTrue(os.path.basename(handshake_path).startswith("handshake_"))
         self.assertFalse(os.path.basename(handshake_path).startswith("handshake_unmanaged_"))
-        self.assertTrue(handshake_flag.startswith("--script-opts=mpv_organizer-handshake="))
+        self.assertTrue(handshake_flag.startswith("--script-opts-append=mpv_organizer-handshake="))
 
         with open(handshake_path, 'r', encoding='utf-8') as f:
             data = json.load(f)

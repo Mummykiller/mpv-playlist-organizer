@@ -348,6 +348,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 			refreshPlaylist,
 			updateItemDelta,
 			updateNativeHostStatusUI,
+			resetQuickActionModes,
 		} = playbackManager;
 
 		const refreshPreferences = async () => {
@@ -442,7 +443,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 		// Real-time character counts
 		const updateCharCount = (input, spanId) => {
 			const span = document.getElementById(spanId);
-			if (span) span.textContent = `${input.value.length}/64`;
+			if (span) span.textContent = `${input.value.length}/128`;
 		};
 		newFolderNameInput.addEventListener("input", () =>
 			updateCharCount(newFolderNameInput, "new-folder-char-count"),
@@ -478,8 +479,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 		// Listeners unique to each view
 		removeFolderSelect.addEventListener("change", updateRemoveButtonState);
 		miniManageFoldersBtn.addEventListener("click", () => {
-			const isVisible = miniFolderManagementControls.style.display === "block";
-			miniFolderManagementControls.style.display = isVisible ? "none" : "block";
+			const isVisible =
+				miniFolderManagementControls.style.display === "flex" ||
+				miniFolderManagementControls.style.display === "block";
+			miniFolderManagementControls.style.display = isVisible ? "none" : "flex";
 		});
 		btnMiniToggleSettings.addEventListener("click", () => {
 			const isVisible = miniSettingsControls.style.display !== "none";
@@ -621,6 +624,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 		miniFolderSelect.addEventListener("change", async () => {
 			const newFolderId = miniFolderSelect.value;
+			resetQuickActionModes();
 			setPlaybackLoading(false);
 			setPlaybackClosing(false);
 			refreshPlaylist();
@@ -643,6 +647,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 		 * Allows toggling the popup closed with the same keybind used to open it.
 		 */
 		function handleGlobalKeydown(e) {
+			if (optionsManager.isRecording()) return;
 			if (!popupKeybinds.openPopup) return;
 			if (!e || typeof e.key !== "string" || !e.key) return;
 
@@ -847,6 +852,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 							}
 						}
 
+						// Fetch authoritative global preferences (omit tabId so domain mode overrides never overwrite global settings UI)
+						await refreshPreferences();
+
 						// Sync Mode: Correct initial mode if tab-specific state differs
 						let uiState = null;
 						if (isHttp && tabId) {
@@ -867,15 +875,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 							uiState = uiStateResponse?.state;
 							uiManager.determineAndSetInitialMode(isHttp, uiState, cachedPrefs || prefs, isContentScriptDead);
 
-							if (uiState?.preferences) {
-								cachedPrefs = uiState.preferences;
-								optionsManager.updateAllPreferencesUI(uiState.preferences);
-								
-								// Update quick toggles
-								if (btnMiniToggleStub) {
-									const isStubEnabled = uiState.preferences.showMinimizedStub ?? true;
-									btnMiniToggleStub.classList.toggle("active-toggle", isStubEnabled);
-								}
+							if (btnMiniToggleStub && uiState?.preferences) {
+								const isStubEnabled = uiState.preferences.showMinimizedStub ?? cachedPrefs?.showMinimizedStub ?? true;
+								btnMiniToggleStub.classList.toggle("active-toggle", isStubEnabled);
 							}
 
 							// Update on-page buttons visibility
@@ -1008,6 +1010,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 			// Sync folder selection if it changed in another context (e.g. on page)
 			if (request.action === "last_folder_changed") {
 				if (miniFolderSelect.value && request.folderId && miniFolderSelect.value.toLowerCase() !== request.folderId.toLowerCase()) {
+					resetQuickActionModes();
 					miniFolderSelect.value = request.folderId;
 					refreshPlaylist(null, true);
 				}
@@ -1034,6 +1037,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 							const isYouTube = isYouTubeVideoUrl(activeTab?.url);
 							const hasStream = !!request.url || isYouTube;
 
+							miniAddBtn.classList.remove("url-in-playlist");
 							miniAddBtn.classList.toggle("stream-present", hasStream);
 							miniAddBtn.disabled = !hasStream;
 
@@ -1051,35 +1055,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 					);
 			}
 
-			// If preferences changed in another context (e.g., dragging the anilist panel), update our UI.
+			// If preferences changed in another context (e.g., dragging the anilist panel), update our UI with global preferences.
 			if (request.action === "preferences_changed") {
-				const getPrefs = async () => {
-					const activeTab = await getActiveTab();
-					const tabId = activeTab?.id || null;
-					return sendMessageAsync({ action: "get_ui_preferences", tabId });
-				};
-
-				getPrefs()
-					.then((response) => {
-						if (response?.success && response.preferences) {
-							cachedPrefs = response.preferences;
-							optionsManager.updateAllPreferencesUI(response.preferences);
-							if (response.preferences.kbOpenPopup) {
-								popupKeybinds.openPopup = response.preferences.kbOpenPopup;
-							}
-						}
-						if (btnMiniToggleStub && response?.preferences) {
-							const isStubEnabled =
-								response.preferences.showMinimizedStub ?? true;
-							btnMiniToggleStub.classList.toggle("active-toggle", isStubEnabled);
-						}
-					})
-					.catch((e) =>
-						console.error(
-							"Failed to get preferences for preferences_changed:",
-							e,
-						),
-					);
+				refreshPreferences();
 			}
 
 			// New: Handle confirmation requests from the background script
@@ -1127,6 +1105,25 @@ document.addEventListener("DOMContentLoaded", async () => {
 			onHideMpvView: () => {
 				optionsManager.stopRecording();
 				cancelReorderMode();
+				resetQuickActionModes();
+				for (const modalId of [
+					"rename-folder-modal",
+					"export-filename-modal",
+					"export-all-modal",
+					"import-selection-modal",
+				]) {
+					const modalEl = document.getElementById(modalId);
+					if (modalEl) modalEl.style.display = "none";
+				}
+				const confirmModal = document.getElementById("popup-confirmation-modal");
+				const confirmCancelBtn = document.getElementById("popup-modal-cancel-btn");
+				if (confirmModal && confirmModal.style.display !== "none" && confirmCancelBtn) {
+					confirmCancelBtn.click();
+				}
+				if (statusMessageElement) {
+					statusMessageElement.textContent = "";
+					statusMessageElement.classList.remove("visible", "error");
+				}
 				uiManager.views.mini.style.display = "none";
 				uiManager.views.full.style.display = "none";
 			},

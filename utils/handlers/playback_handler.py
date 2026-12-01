@@ -1,10 +1,12 @@
+import contextvars
 import logging
+import pathlib
 import uuid
 import os
 import time
 from .base_handler import BaseHandler
 from .registry import command
-from .. import native_link
+from .. import native_link, session_ipc_ops
 
 class PlaybackHandler(BaseHandler):
     def __init__(self, ctx):
@@ -51,7 +53,11 @@ class PlaybackHandler(BaseHandler):
                     effective_input_type = 'batch'
 
             if not raw_input:
-                if request.url_item and 'resume_time' in request.url_item and not request.playlist_start_id:
+                if (
+                    request.url_item
+                    and 'resume_time' in request.url_item
+                    and not settings.get('enable_precise_resume', True)
+                ):
                     request.url_item['resume_time'] = None
                 raw_input = [request.url_item]
         elif input_type == 'batch':
@@ -126,7 +132,6 @@ class PlaybackHandler(BaseHandler):
         # 3. Parallel Enrichment & Initial Launch
         logging.info("[PY][Handler] Starting enrichment and launch payload construction...")
         with self.mpv_session.sync_lock:
-            self.mpv_session.launch_cancelled = False # Reset for new attempt
             had_active_session = bool(self.mpv_session.is_alive or self.mpv_session.pid)
             launch_gen = getattr(self.mpv_session, 'session_generation', 0)
         launch_payload = items if len(items) > 1 else items[0]
@@ -164,17 +169,22 @@ class PlaybackHandler(BaseHandler):
                 return first_call_result
 
             # Final Launch Orchestration
-            enriched_url_items = first_call_result["enriched_url_items"]
+            enriched_url_items = first_call_result.get("enriched_url_items")
             first_item = enriched_url_items[0] if enriched_url_items else {}
             enriched_m3u_content = first_call_result.get("enriched_m3u_content")
 
             target_payload = enriched_url_items
-            if enriched_m3u_content and (input_type == 'm3u' or len(enriched_url_items) > 1):
-                logging.info("[PY][Handler] Starting local M3U server for multi-item payload.")
+            if enriched_url_items is None and enriched_m3u_content:
+                self.m3u_server.stop()
+                logging.info("[PY][Handler] Starting local M3U server for M3U payload.")
                 local_server_url = self.m3u_server.start(enriched_m3u_content)
                 if local_server_url:
                     target_payload = local_server_url
                     logging.info(f"[PY][Handler] Local M3U server started at {local_server_url}")
+            else:
+                # Managed multi-item sessions launch item #1 directly and batch-append via
+                # EnrichmentService; stop any prior M3UServer to prevent leaked subprocesses.
+                self.m3u_server.stop()
 
             logging.info("[PY][Handler] Calling mpv_session.start (final pass)...")
             return self.mpv_session.start(
@@ -185,8 +195,8 @@ class PlaybackHandler(BaseHandler):
                 start_paused=request.start_paused, enriched_items_list=enriched_url_items,
                 headers=first_item.get('headers'),
                 ytdl_raw_options=first_item.get('ytdl_raw_options'),
-                use_ytdl_mpv=any(item.get('use_ytdl_mpv', False) for item in enriched_url_items),
-                is_youtube=any(item.get('is_youtube', False) for item in enriched_url_items),
+                use_ytdl_mpv=any(item.get('use_ytdl_mpv', False) for item in (enriched_url_items or [])),
+                is_youtube=any(item.get('is_youtube', False) for item in (enriched_url_items or [])),
                 disable_http_persistent=first_item.get('disable_http_persistent', False),
                 force_terminal=request.force_terminal,
                 playlist_start_id=request.playlist_start_id,
@@ -261,7 +271,10 @@ class PlaybackHandler(BaseHandler):
                     quiet=(len(items_to_process) > 1)
                 )
 
-            futures = [executor.submit(process_wrapper, itm) for itm in items_to_process]
+            futures = [
+                executor.submit(contextvars.copy_context().run, process_wrapper, itm)
+                for itm in items_to_process
+            ]
             for future in futures:
                 if job_id and self.ctx.task_manager.is_cancelled(job_id):
                     cancelled = True
@@ -536,6 +549,9 @@ class PlaybackHandler(BaseHandler):
         is_youtube = first_item.get('is_youtube', False)
         use_ytdl_mpv = first_item.get('use_ytdl_mpv', False)
 
+        handshake_path = None
+        temp_m3u_path = None
+        process = None
         try:
             # 2.5 Generate Metadata Handshake File
             flag_dir = os.path.join(os.path.dirname(self.ctx.temp_playlists_dir), "flags")
@@ -553,11 +569,28 @@ class PlaybackHandler(BaseHandler):
                 cookies_browser=cookies_browser
             )
 
+            # For multi-item unmanaged launches or very long URL payloads, write a 0o600
+            # temporary M3U playlist file to avoid hitting OS command-line length limits.
+            total_url_len = sum(len(str(itm.get('url') or '')) for itm in enriched_playlist)
+            if len(enriched_playlist) > 1 or total_url_len > 4000:
+                m3u_content = session_ipc_ops.generate_m3u_content(enriched_playlist)
+                os.makedirs(self.ctx.temp_playlists_dir, mode=0o700, exist_ok=True)
+                temp_m3u_path = os.path.join(
+                    self.ctx.temp_playlists_dir,
+                    f"unmanaged_{uuid.uuid4().hex[:8]}.m3u",
+                )
+                fd = os.open(temp_m3u_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    f.write(m3u_content)
+                launch_target = pathlib.Path(os.path.abspath(temp_m3u_path)).as_uri()
+            else:
+                launch_target = enriched_playlist
+
             # NOTE: We do NOT pass start_time here via CLI args, because it creates a global
             # '--start' flag that applies to ALL videos. We rely on the handshake/Lua for that.
             full_command, has_terminal_flag = self.services.construct_mpv_command(
                 mpv_exe=mpv_exe,
-                url=enriched_playlist,
+                url=launch_target,
                 geometry=geometry,
                 custom_width=custom_width,
                 custom_height=custom_height,
@@ -583,21 +616,22 @@ class PlaybackHandler(BaseHandler):
             env = security.get_scrubbed_env(keep_terminal=has_terminal_flag)
             process = subprocess.Popen(full_command, env=env, **self.services.get_mpv_popen_kwargs(has_terminal_flag))
 
-            # Handshake cleanup for unmanaged instances needs a small delay or a thread
-            def delayed_cleanup(path, proc):
-                # MPV reads script-opts at startup; remove the handshake shortly after, then reap the child.
+            # Handshake and temp playlist cleanup for unmanaged instances needs a small delay or a thread
+            def delayed_cleanup(paths, proc):
+                # MPV reads script-opts/playlist at startup; remove temp files shortly after, then reap child.
                 time.sleep(10)
-                try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except OSError as e:
-                    logging.debug(f"[PY][PlaybackHandler] Failed to remove unmanaged handshake file {path}: {e}")
+                for p in paths:
+                    if p and os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError as e:
+                            logging.debug(f"[PY][PlaybackHandler] Failed to remove unmanaged temp file {p}: {e}")
                 try:
                     proc.wait()
                 except OSError as e:
                     logging.debug(f"[PY][PlaybackHandler] Failed to reap unmanaged mpv process: {e}")
 
-            threading.Thread(target=delayed_cleanup, args=(handshake_path, process), daemon=True).start()
+            threading.Thread(target=delayed_cleanup, args=([handshake_path, temp_m3u_path], process), daemon=True).start()
 
             # Use the new non-blocking stream observer
             if process.stdout:
@@ -606,6 +640,13 @@ class PlaybackHandler(BaseHandler):
 
             return native_link.success(message="Unmanaged session launched.")
         except Exception as e:
+            if process is None:
+                for p in (handshake_path, temp_m3u_path):
+                    if p and os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError as rm_err:
+                            logging.debug(f"[PY][PlaybackHandler] Failed to remove temp file {p} on launch error: {rm_err}")
             import traceback
             logging.error(f"Error launching unmanaged mpv: {e}\n{traceback.format_exc()}")
             return native_link.failure(f"Error launching new mpv instance: {e}")

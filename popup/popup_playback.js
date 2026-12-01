@@ -491,17 +491,15 @@ export function createPlaybackManager(ctx) {
 		}
 	}
 
-	function bindPlaybackListeners() {
-		const quickActionButtons = document.querySelectorAll(".quick-action-btn");
-
-		const refreshQuickActionsBar = () => {
-			const bar = document.getElementById("quick-actions-bar");
-			if (!bar) return;
-
+	function refreshQuickActionsBar() {
+		const bar = document.getElementById("quick-actions-bar");
+		if (bar) {
 			bar.classList.toggle("selection-mode-active", isSelectionModeActive);
 			bar.classList.toggle("pick-start-mode-active", isPickStartModeActive);
 			bar.classList.toggle("live-reorder-active", isLiveReorderModeActive);
+		}
 
+		if (playlistContainer) {
 			playlistContainer.classList.toggle(
 				"selection-mode-active",
 				isSelectionModeActive,
@@ -514,17 +512,48 @@ export function createPlaybackManager(ctx) {
 				"live-reorder-active",
 				isLiveReorderModeActive,
 			);
+		}
 
-			quickActionButtons.forEach((btn) => {
-				if (btn.id === "btn-quick-a") {
-					btn.classList.toggle("active", isPickStartModeActive);
-				} else if (btn.id === "btn-quick-c") {
-					btn.classList.toggle("active", isLiveReorderModeActive);
-				} else if (btn.classList.contains("btn-disconnected-toggle")) {
-					btn.classList.toggle("active", isSelectionModeActive);
-				}
-			});
-		};
+		document.querySelectorAll(".quick-action-btn").forEach((btn) => {
+			if (btn.id === "btn-quick-a") {
+				btn.classList.toggle("active", isPickStartModeActive);
+				btn.classList.toggle("pick-start-mode-active", isPickStartModeActive);
+			} else if (btn.id === "btn-quick-c") {
+				btn.classList.toggle("active", isLiveReorderModeActive);
+				btn.classList.toggle("live-reorder-active", isLiveReorderModeActive);
+			} else if (btn.classList.contains("btn-disconnected-toggle")) {
+				btn.classList.toggle("active", isSelectionModeActive);
+				btn.classList.toggle("selection-mode-active", isSelectionModeActive);
+			}
+		});
+	}
+
+	function cancelPendingLiveReorder() {
+		if (reorderDebounceTimer) {
+			clearTimeout(reorderDebounceTimer);
+			reorderDebounceTimer = null;
+		}
+	}
+
+	function resetQuickActionModes() {
+		isSelectionModeActive = false;
+		isPickStartModeActive = false;
+		isLiveReorderModeActive = false;
+		cancelPendingLiveReorder();
+
+		const quickC = document.getElementById("btn-quick-c");
+		if (quickC && quickC.classList.contains("smart-sync-pending")) {
+			quickC.classList.remove("smart-sync-pending");
+			if (quickC.dataset.originalTitle) {
+				quickC.title = quickC.dataset.originalTitle;
+			}
+		}
+
+		refreshQuickActionsBar();
+	}
+
+	function bindPlaybackListeners() {
+		const quickActionButtons = document.querySelectorAll(".quick-action-btn");
 
 		playlistContainer.addEventListener("click", (e) => {
 			const listItem = e.target.closest(".list-item");
@@ -684,6 +713,7 @@ export function createPlaybackManager(ctx) {
 					e.stopPropagation();
 					isSelectionModeActive = false;
 					isLiveReorderModeActive = false;
+					cancelPendingLiveReorder();
 					isPickStartModeActive = !isPickStartModeActive;
 					refreshQuickActionsBar();
 				};
@@ -693,6 +723,7 @@ export function createPlaybackManager(ctx) {
 					isPickStartModeActive = false;
 					isSelectionModeActive = false;
 					isLiveReorderModeActive = !isLiveReorderModeActive;
+					if (!isLiveReorderModeActive) cancelPendingLiveReorder();
 					refreshQuickActionsBar();
 				};
 
@@ -755,6 +786,7 @@ export function createPlaybackManager(ctx) {
 					e.stopPropagation();
 					isPickStartModeActive = false;
 					isLiveReorderModeActive = false;
+					cancelPendingLiveReorder();
 					isSelectionModeActive = !isSelectionModeActive;
 					refreshQuickActionsBar();
 				};
@@ -770,6 +802,7 @@ export function createPlaybackManager(ctx) {
 		refreshPlaylist,
 		updateItemDelta,
 		updateNativeHostStatusUI,
+		resetQuickActionModes,
 		bindPlaybackListeners,
 	};
 }

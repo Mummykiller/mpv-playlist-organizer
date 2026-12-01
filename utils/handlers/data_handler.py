@@ -1,11 +1,15 @@
+import json
 import logging
 import os
 import subprocess
 import platform
+import threading
 from .base_handler import BaseHandler
 from .registry import command
-from .. import native_link
+from .. import native_link, security
 from ..smart_reorder import SmartReorder
+
+MAX_JS_DIAGNOSTICS_BYTES = 100 * 1024
 
 class DataHandler(BaseHandler):
     def __init__(self, ctx):
@@ -66,6 +70,22 @@ class DataHandler(BaseHandler):
                 logging.debug(f"[PY][Diag] Could not flush log handler {handler}: {e}")
 
         js_diagnostics = request.data or {}
+        try:
+            raw_js_diag = json.dumps(js_diagnostics, default=str)
+            raw_js_bytes = len(raw_js_diag.encode('utf-8'))
+            if raw_js_bytes > MAX_JS_DIAGNOSTICS_BYTES:
+                js_diagnostics = {
+                    "truncated": True,
+                    "original_bytes": raw_js_bytes,
+                    "preview": security.mask_path(
+                        raw_js_diag[:MAX_JS_DIAGNOSTICS_BYTES],
+                        resolved_dir,
+                        self.ctx.script_dir,
+                    ),
+                }
+        except Exception as diag_err:
+            logging.debug(f"[PY][Diag] Could not measure js_diagnostics size: {diag_err}")
+            js_diagnostics = {"truncated": True}
 
         def read_tail(filename, kb=100):
             path = os.path.join(resolved_dir, filename)
@@ -78,9 +98,9 @@ class DataHandler(BaseHandler):
                     if size > read_size:
                         f.seek(-read_size, 2)
                     content = f.read().decode('utf-8', errors='replace')
-                    return content
+                    return security.mask_path(content, resolved_dir, self.ctx.script_dir)
             except Exception as e:
-                return f"[Error reading {filename}: {e}]"
+                return security.mask_path(f"[Error reading {filename}: {e}]", resolved_dir, self.ctx.script_dir)
 
         native_log = read_tail("native_host.log")
         ipc_log = read_tail("ipc_events.log")
@@ -135,15 +155,21 @@ class DataHandler(BaseHandler):
     @command('export_all_playlists_separately')
     def handle_export_all_separately(self, request: native_link.DataSyncRequest):
         folders = request.data
-        custom_names = request.custom_names or {}
-        if not folders: return native_link.failure("No folder data provided.")
+        custom_names = request.custom_names if isinstance(request.custom_names, dict) else {}
+        if not isinstance(folders, dict) or not folders:
+            return native_link.failure("No folder data provided.")
         count = 0
-        for f_id, f_data in folders.items():
-            if 'playlist' in f_data:
-                target_name = custom_names.get(f_id, f_id)
-                safe_name = "".join(c if c.isalnum() or c in ('-', '_', ' ') else '_' for c in target_name).rstrip()
-                if self.file_io.write_export_file(safe_name, f_data)["success"]:
-                    count += 1
+        for idx, (f_id, f_data) in enumerate(folders.items(), start=1):
+            if not isinstance(f_data, dict) or 'playlist' not in f_data:
+                continue
+            target_name = custom_names.get(f_id, f_id)
+            if not isinstance(target_name, str):
+                target_name = str(f_id)
+            safe_name = "".join(c if c.isalnum() or c in ('-', '_', ' ') else '_' for c in target_name).strip(" ._")
+            if not safe_name:
+                safe_name = f"playlist_{idx}"
+            if self.file_io.write_export_file(safe_name, f_data)["success"]:
+                count += 1
         return native_link.success(message=f"Successfully exported {count} playlists.")
 
     @command('list_import_files')
@@ -174,35 +200,36 @@ class DataHandler(BaseHandler):
         try:
             os.makedirs(self.file_io.EXPORT_DIR, exist_ok=True)
             path = os.path.abspath(self.file_io.EXPORT_DIR)
-            platform_name = self.file_io.get_settings().get('os_platform', platform.system())
+            platform_name = platform.system()
             popen_kwargs = {
                 'stdin': subprocess.DEVNULL,
                 'stdout': subprocess.DEVNULL,
                 'stderr': subprocess.DEVNULL,
             }
             if platform_name == "Windows":
-                subprocess.Popen(['explorer', os.path.normpath(path)], **popen_kwargs)
+                proc = subprocess.Popen(['explorer', os.path.normpath(path)], **popen_kwargs)
             elif platform_name == "Darwin":
-                subprocess.Popen(['open', path], start_new_session=True, **popen_kwargs)
+                proc = subprocess.Popen(['open', path], start_new_session=True, **popen_kwargs)
             else:
-                subprocess.Popen(['xdg-open', path], start_new_session=True, **popen_kwargs)
+                proc = subprocess.Popen(['xdg-open', path], start_new_session=True, **popen_kwargs)
+            threading.Thread(target=proc.wait, daemon=True).start()
             return native_link.success(message="Opening export folder.")
         except Exception as e:
             msg = f"Failed to open folder: {e}"
             return native_link.failure(msg, log={"text": f"[Native Host]: {msg}", "type": "error"})
 
     @command('get_metadata_cache')
-    def handle_get_metadata_cache(self, request: native_link.BaseRequest):
+    def handle_get_metadata_cache(self, request: native_link.DataSyncRequest):
         """Returns the global metadata cache for a specific shard or all shards."""
         if hasattr(request, 'shard') and request.shard:
             data = self.ctx.metadata_cache.get_shard(request.shard)
-            return native_link.success({"shard": request.shard, "data": data})
+            return native_link.success({"shard": request.shard, "data": data}, preserve_data_keys=True)
         else:
             shards = self.ctx.metadata_cache.list_shards()
             return native_link.success({"shards": shards})
 
     @command('cancel_task')
-    def handle_cancel_task(self, request: native_link.BaseRequest):
+    def handle_cancel_task(self, request: native_link.DataSyncRequest):
         """Cancels a specific background task by ID."""
         task_id = getattr(request, 'task_id', None)
         if task_id:

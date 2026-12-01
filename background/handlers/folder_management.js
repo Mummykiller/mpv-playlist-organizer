@@ -1,20 +1,36 @@
 // background/handlers/folder_management.js
 
 import { sanitizeString } from "../../utils/commUtils.module.js";
+import { SECURITY_LIMITS } from "../../utils/security.module.js";
 import { createHandler } from "../handler_factory.js";
 import { broadcastPlaylistState } from "../ui_broadcaster.js";
 
-export const handleCreateFolder = createHandler(async ({ request, data }) => {
+const FORBIDDEN_FOLDER_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_FOLDER_NAME_LENGTH = SECURITY_LIMITS.MAX_FOLDER_NAME_LENGTH;
+
+export const handleCreateFolder = createHandler(async (context) => {
+	const { request, data } = context;
 	let { folderId } = request;
-	if (!folderId) return { success: false, error: "No folder name provided." };
+	if (!folderId || typeof folderId !== "string") {
+		return { success: false, error: "No folder name provided." };
+	}
 
 	folderId = sanitizeString(folderId, true);
-	if (!folderId)
+	if (!folderId || FORBIDDEN_FOLDER_NAMES.has(folderId)) {
 		return { success: false, error: "Invalid folder name after sanitization." };
+	}
+	if (folderId.length > MAX_FOLDER_NAME_LENGTH) {
+		return {
+			success: false,
+			error: `Folder name exceeds ${MAX_FOLDER_NAME_LENGTH} characters.`,
+		};
+	}
 
-	if (data.folders[folderId])
+	if (Object.hasOwn(data.folders, folderId)) {
 		return { success: false, error: "Folder already exists." };
+	}
 
+	context.folderId = folderId;
 	data.folders[folderId] = { playlist: [] };
 	if (!data.folderOrder) data.folderOrder = Object.keys(data.folders);
 	if (!data.folderOrder.includes(folderId)) data.folderOrder.push(folderId);
@@ -39,12 +55,16 @@ export const handleGetAllFolderIds = createHandler(async ({ data }) => {
 	manualPersistence: true,
 });
 
-export const handleRemoveFolder = createHandler(async ({ request, data }) => {
+export const handleRemoveFolder = createHandler(async (context) => {
+	const { request, data } = context;
 	const { folderId } = request;
-	if (!folderId) return { success: false, error: "No folder ID provided." };
+	if (!folderId || typeof folderId !== "string") {
+		return { success: false, error: "No folder ID provided." };
+	}
 
-	if (!data.folders[folderId])
+	if (!Object.hasOwn(data.folders, folderId)) {
 		return { success: false, error: "Folder not found." };
+	}
 
 	const wasActive = data.settings.lastUsedFolderId === folderId;
 
@@ -68,6 +88,8 @@ export const handleRemoveFolder = createHandler(async ({ request, data }) => {
 			: Object.keys(data.folders)[0];
 	}
 
+	// Clear context.folderId so createHandler performs a full storage save & full native sync
+	context.folderId = null;
 	return { success: true, folderChanged: wasActive, newFolderId: data.settings.lastUsedFolderId };
 }, {
 	broadcastFolders: true,
@@ -80,20 +102,33 @@ export const handleRemoveFolder = createHandler(async ({ request, data }) => {
 	}
 });
 
-export const handleRenameFolder = createHandler(async ({ request, data }) => {
-	let { oldFolderId, newFolderId } = request;
-	let oldId = oldFolderId || request.oldId;
+export const handleRenameFolder = createHandler(async (context) => {
+	const { request, data } = context;
+	const { oldFolderId, newFolderId } = request;
+	const oldId = oldFolderId || request.oldId;
 	let newId = newFolderId || request.newId;
 
-	if (!oldId || !newId) return { success: false, error: "Missing folder IDs." };
+	if (!oldId || !newId || typeof oldId !== "string" || typeof newId !== "string") {
+		return { success: false, error: "Missing folder IDs." };
+	}
 
 	newId = sanitizeString(newId, true);
-	if (!newId) return { success: false, error: "Invalid new folder name." };
+	if (!newId || FORBIDDEN_FOLDER_NAMES.has(newId)) {
+		return { success: false, error: "Invalid new folder name." };
+	}
+	if (newId.length > MAX_FOLDER_NAME_LENGTH) {
+		return {
+			success: false,
+			error: `Folder name exceeds ${MAX_FOLDER_NAME_LENGTH} characters.`,
+		};
+	}
 
-	if (!data.folders[oldId])
+	if (!Object.hasOwn(data.folders, oldId)) {
 		return { success: false, error: "Folder not found." };
-	if (data.folders[newId])
+	}
+	if (Object.hasOwn(data.folders, newId)) {
 		return { success: false, error: "New folder name already exists." };
+	}
 
 	data.folders[newId] = data.folders[oldId];
 	delete data.folders[oldId];
@@ -110,7 +145,8 @@ export const handleRenameFolder = createHandler(async ({ request, data }) => {
 		data.settings.lastUsedFolderId = newId;
 	}
 
-	return { success: true, folderId: newId };
+	context.folderId = null;
+	return { success: true, folderId: newId, message: `Folder renamed to "${newId}".` };
 }, {
 	broadcastFolders: true,
 	updateMenus: true,

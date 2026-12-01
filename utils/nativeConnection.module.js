@@ -95,9 +95,16 @@ function connectToNativeHost() {
 	});
 
 	connectionPromise = new Promise((resolve, reject) => {
-		nativePort = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+		const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+		nativePort = port;
+		let handshakeTimer = null;
 
 		const onDisconnect = () => {
+			if (nativePort !== port) return;
+			if (handshakeTimer !== null) {
+				clearTimeout(handshakeTimer);
+				handshakeTimer = null;
+			}
 			const lastError = chrome.runtime.lastError
 				? chrome.runtime.lastError.message
 				: "Native host disconnected.";
@@ -133,9 +140,10 @@ function connectToNativeHost() {
 			dispatchNativeEvent("native_disconnected", { error: friendlyError });
 		};
 
-		nativePort.onDisconnect.addListener(onDisconnect);
+		port.onDisconnect.addListener(onDisconnect);
 
-		nativePort.onMessage.addListener((response) => {
+		port.onMessage.addListener((response) => {
+			if (nativePort !== port) return;
 			const { request_id, ...responseData } = response;
 			const pendingRequest = request_id ? requestPromises[request_id] : null;
 			let normalizedResponse;
@@ -166,7 +174,11 @@ function connectToNativeHost() {
 			if (normalizedResponse.action)
 				dispatchNativeEvent(normalizedResponse.action, normalizedResponse);
 			
-			if (normalizedResponse.log) {
+			if (
+				normalizedResponse.log &&
+				normalizedResponse.action !== "log" &&
+				normalizedResponse.action !== "ytdlp_update_check"
+			) {
 				dispatchNativeEvent("log", {
 					action: "log",
 					log: normalizedResponse.log,
@@ -183,7 +195,9 @@ function connectToNativeHost() {
 		});
 
 		const restoreRequestId = `internal_restore_${Date.now()}`;
-		const handshakeTimer = setTimeout(() => {
+		handshakeTimer = setTimeout(() => {
+			handshakeTimer = null;
+			if (nativePort !== port) return;
 			if (requestPromises[restoreRequestId]) {
 				delete requestPromises[restoreRequestId];
 				const err = new Error("Native host handshake timed out after 30s.");
@@ -194,13 +208,11 @@ function connectToNativeHost() {
 				if (connectionStatus === ConnectionStatus.CONNECTING) {
 					connectionStatus = ConnectionStatus.DISCONNECTED;
 					connectionPromise = null;
-					if (nativePort) {
-						try {
-							nativePort.disconnect();
-						} catch (e) {
-							logger.debug(`[NativeConn] Error disconnecting timed-out port: ${e?.message}`);
-						}
-						nativePort = null;
+					nativePort = null;
+					try {
+						port.disconnect();
+					} catch (e) {
+						logger.debug(`[NativeConn] Error disconnecting timed-out port: ${e?.message}`);
 					}
 					reject(err);
 				}
@@ -209,7 +221,10 @@ function connectToNativeHost() {
 
 		requestPromises[restoreRequestId] = {
 			resolve: (responseData) => {
-				clearTimeout(handshakeTimer);
+				if (handshakeTimer !== null) {
+					clearTimeout(handshakeTimer);
+					handshakeTimer = null;
+				}
 				connectionStatus = ConnectionStatus.CONNECTED;
 				emitLog({
 					text: `[Background]: Session restoration handshake completed.`,
@@ -228,7 +243,10 @@ function connectToNativeHost() {
 				resolve();
 			},
 			reject: (err) => {
-				clearTimeout(handshakeTimer);
+				if (handshakeTimer !== null) {
+					clearTimeout(handshakeTimer);
+					handshakeTimer = null;
+				}
 				connectionPromise = null;
 				connectionStatus = ConnectionStatus.DISCONNECTED;
 				emitLog({
@@ -239,7 +257,7 @@ function connectToNativeHost() {
 			},
 		};
 
-		nativePort.postMessage({
+		port.postMessage({
 			action: "restore_session",
 			request_id: restoreRequestId,
 		});
@@ -298,49 +316,45 @@ export async function callNativeHost(message, shouldThrow = false) {
 			throw new Error(`Security Block: Unsafe URL in m3uData items.`);
 		}
 
+		const requestId = message.request_id || `req_${requestIdCounter++}`;
 		return await new Promise((resolve, reject) => {
 			const ensureConnectedAndSend = async () => {
 				await connectToNativeHost();
-				const requestId = message.request_id || `req_${requestIdCounter++}`;
-				
-				// Wrap the execution in the logger context
-				await logger.runWithContext(requestId, async () => {
-					let timer = null;
-					const cleanup = () => {
-						if (timer) {
-							clearTimeout(timer);
-							timer = null;
-						}
-						delete requestPromises[requestId];
-					};
-
-					timer = setTimeout(() => {
-						cleanup();
-						reject(new Error(`Native host request timed out after ${DEFAULT_REQUEST_TIMEOUT_MS / 1000}s (${message.action || "unknown"}).`));
-					}, DEFAULT_REQUEST_TIMEOUT_MS);
-
-					requestPromises[requestId] = {
-						preserveDataKeys:
-							message.action === "import_from_file" ||
-							message.action === "get_metadata_cache",
-						resolve: (data) => {
-							cleanup();
-							resolve(data);
-						},
-						reject: (err) => {
-							cleanup();
-							reject(err);
-						},
-					};
-
-					const messageToSend = { ...message, request_id: requestId };
-					try {
-						nativePort.postMessage(messageToSend);
-					} catch (e) {
-						cleanup();
-						reject(new Error(`Failed to post message: ${e.message}`));
+				let timer = null;
+				const cleanup = () => {
+					if (timer) {
+						clearTimeout(timer);
+						timer = null;
 					}
-				});
+					delete requestPromises[requestId];
+				};
+
+				timer = setTimeout(() => {
+					cleanup();
+					reject(new Error(`Native host request timed out after ${DEFAULT_REQUEST_TIMEOUT_MS / 1000}s (${message.action || "unknown"}).`));
+				}, DEFAULT_REQUEST_TIMEOUT_MS);
+
+				requestPromises[requestId] = {
+					preserveDataKeys:
+						message.action === "import_from_file" ||
+						message.action === "get_metadata_cache",
+					resolve: (data) => {
+						cleanup();
+						resolve(data);
+					},
+					reject: (err) => {
+						cleanup();
+						reject(err);
+					},
+				};
+
+				const messageToSend = { ...message, request_id: requestId };
+				try {
+					nativePort.postMessage(messageToSend);
+				} catch (e) {
+					cleanup();
+					reject(new Error(`Failed to post message: ${e.message}`));
+				}
 			};
 			ensureConnectedAndSend().catch(reject);
 		});
@@ -350,7 +364,7 @@ export async function callNativeHost(message, shouldThrow = false) {
 		
 		// Avoid infinite loops if the logger itself triggers this
 		if (message.action !== "log_event") {
-			logger.error(errorMessage, { persist: false });
+			logger.error(errorMessage, { persist: false, requestId: message.request_id });
 			emitLog({ text: `[Background]: ${errorMessage}`, type: "error" });
 		}
 

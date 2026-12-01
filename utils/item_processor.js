@@ -1,7 +1,7 @@
 // utils/item_processor.js
 
 import { sanitizeString, normalizeYouTubeUrl } from "./commUtils.module.js";
-import { isValidUrl, isValidWebUrl } from "./security.module.js";
+import { isSafeUrl } from "./security.module.js";
 
 /**
  * Generates a unique ID for playlist items.
@@ -56,9 +56,8 @@ export function processPlaylistItem(rawItem, options = {}) {
 	const sanitizedUrl = sanitizeString(url);
 	const normalizedUrl = normalizeYouTubeUrl(sanitizedUrl);
 
-	if (options.webOnly) {
-		if (!isValidWebUrl(normalizedUrl)) return null;
-	} else if (!isValidUrl(normalizedUrl)) {
+	const webOnly = Boolean(options.webOnly);
+	if (!isSafeUrl(normalizedUrl, { allowLocal: !webOnly, webOnly })) {
 		return null;
 	}
 

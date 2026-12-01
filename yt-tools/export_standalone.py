@@ -43,8 +43,8 @@ MANIFEST = {
 	"name": "Shinku's YouTube Tools",
 	"version": "1.0.0",
 	"description": "Standalone YouTube playback enhancements, feed clutter removal, hover-preview guard, and Watch Later library.",
-	"permissions": ["storage", "scripting", "contextMenus", "tabs"],
-	"host_permissions": ["*://*.youtube.com/*"],
+	"permissions": ["storage", "unlimitedStorage", "scripting", "contextMenus"],
+	"host_permissions": ["https://www.youtube.com/*", "https://m.youtube.com/*"],
 	"background": {
 		"service_worker": "background.js",
 		"type": "module",
@@ -71,6 +71,7 @@ STANDALONE_BACKGROUND_JS = """import {
 	syncYtToolsRegistration,
 	setYtToolsEnabled,
 	handleSaveYouTubeLinkToLibrary,
+	handleYtLibraryMutation,
 	YT_LIBRARY_MENU_ID,
 } from "./background/yt_tools_service.js";
 
@@ -86,7 +87,7 @@ function syncContextMenu() {
 				id: YT_LIBRARY_MENU_ID,
 				title: "Save to Shinku YT Library",
 				contexts: ["link", "page"],
-				documentUrlPatterns: ["*://*.youtube.com/*"],
+				documentUrlPatterns: ["https://www.youtube.com/*", "https://m.youtube.com/*"],
 			});
 		}
 	});
@@ -111,7 +112,8 @@ chrome.runtime.onStartup.addListener(() => {
 	initExtension().catch((err) => console.error("[YT Tools] onStartup failed:", err));
 });
 
-chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+	if (sender?.id && chrome?.runtime?.id && sender.id !== chrome.runtime.id) return false;
 	if (!request || typeof request !== "object") return false;
 
 	if (request.action === "get_yt_tools_enabled") {
@@ -125,11 +127,22 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 	}
 
 	if (request.action === "set_yt_tools_enabled") {
+		if (sender?.tab) {
+			sendResponse({ success: false, error: "Forbidden: popup-only operation" });
+			return false;
+		}
 		setYtToolsEnabled(Boolean(request.enabled))
 			.then(async (res) => {
 				await syncContextMenu();
 				sendResponse(res);
 			})
+			.catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+		return true;
+	}
+
+	if (request.action === "shinku_yt_library_mutate") {
+		handleYtLibraryMutation(request, sender)
+			.then((res) => sendResponse(res))
 			.catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
 		return true;
 	}
@@ -236,7 +249,16 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 """
 
-STANDALONE_CSS_BASE = """* {
+STANDALONE_CSS_BASE = """:root {
+	--accent-positive: var(--accent-success);
+	--surface-color: var(--bg-secondary);
+	--surface-hover-color: var(--bg-tertiary);
+	--border-color: var(--border-primary);
+	--bg-color: var(--bg-primary);
+	--text-error: var(--accent-danger);
+}
+
+* {
 	box-sizing: border-box;
 }
 
@@ -298,31 +320,51 @@ select:focus {
 """
 
 
+YT_CSS_BEGIN = "/* BEGIN SHINKU YT TOOLS */"
+YT_CSS_END = "/* END SHINKU YT TOOLS */"
+
+
 def build_standalone_css(popup_css_text: str) -> str:
 	"""Extract :root variables and YouTube Tools styles from popup.css."""
 	root_match = re.search(r":root\s*\{.*?\}", popup_css_text, re.DOTALL)
 	root_block = root_match.group(0) if root_match else ""
 
-	yt_marker = "/* ========================================================================\n   Shinku's YouTube Tools"
-	yt_idx = popup_css_text.find(yt_marker)
-	if yt_idx == -1:
-		yt_idx = popup_css_text.find(".yt-tools-header")
-	yt_block = popup_css_text[yt_idx:] if yt_idx != -1 else ""
+	begin_idx = popup_css_text.find(YT_CSS_BEGIN)
+	end_idx = popup_css_text.find(YT_CSS_END, begin_idx) if begin_idx != -1 else -1
+	if begin_idx != -1 and end_idx != -1:
+		yt_block = popup_css_text[begin_idx : end_idx + len(YT_CSS_END)]
+	else:
+		yt_marker = "/* ========================================================================\n   Shinku's YouTube Tools"
+		yt_idx = popup_css_text.find(yt_marker)
+		if yt_idx == -1:
+			yt_idx = popup_css_text.find(".yt-tools-header")
+		yt_block = popup_css_text[yt_idx:] if yt_idx != -1 else ""
 
 	return f"{root_block}\n\n{STANDALONE_CSS_BASE}\n{yt_block}".strip() + "\n"
 
 
 def adapt_service_for_standalone(service_src: str) -> str:
 	"""Adapt background/yt_tools_service.js for the standalone extension."""
-	adapted = service_src.replace(
-		'import { logger } from "../utils/SystemLogger.module.js";',
+	adapted = re.sub(
+		r'^import\s*\{\s*logger\s*\}\s*from\s*["\']\.\./utils/SystemLogger\.module\.js["\'];?[ \t]*$',
 		"const logger = console;",
+		service_src,
+		count=1,
+		flags=re.MULTILINE,
+	)
+	adapted = re.sub(
+		r"^const\s+IS_STANDALONE_BUILD\s*=\s*false;?[ \t]*$",
+		"const IS_STANDALONE_BUILD = true;",
+		adapted,
+		count=1,
+		flags=re.MULTILINE,
 	)
 	adapted = re.sub(
 		r"(const\s+YT_ACTION_ICONS\s*=\s*\{[^}]*\})",
 		lambda m: m.group(1).replace('"yt-tools/icons/icon', '"images/icon'),
 		adapted,
 		count=1,
+		flags=re.DOTALL,
 	)
 	adapted = adapted.replace(
 		'title: isDominant ? "Shinku\'s YouTube Tools" : "MPV Playlist Organizer",',

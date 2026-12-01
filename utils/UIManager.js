@@ -23,6 +23,19 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			}
 			if (!isTopFrame) return;
 
+			let isScanner = false;
+			try {
+				isScanner =
+					new URL(window.location.href).searchParams.get(
+						"mpv_playlist_scanner",
+					) === "true";
+			} catch (e) {
+				isScanner = Boolean(
+					window.location?.search?.includes("mpv_playlist_scanner=true"),
+				);
+			}
+			if (isScanner) return;
+
 			this._loadStyles();
 		}
 
@@ -217,6 +230,11 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			this.hostStyle = document.createElement("style");
 			this.hostStyle.id = "mpv-organizer-host-styles";
 			this.hostStyle.textContent = `
+                :root:has(:fullscreen) #m3u8-controller-host,
+                :root:has(:fullscreen) #m3u8-minimized-host,
+                :root:has(:fullscreen) #anilist-panel-host {
+                    display: none !important;
+                }
                 #m3u8-controller-host, #m3u8-minimized-host { position: fixed; z-index: 2147483647; }
                 #m3u8-minimized-host.top-left { top: 15px; left: 15px; right: auto; bottom: auto; }
                 #m3u8-minimized-host.top-right { top: 15px; right: 15px; left: auto; bottom: auto; }
@@ -229,6 +247,18 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		}
 
 		teardown() {
+			const modalHost = document.getElementById("mpv-page-level-modal-host");
+			if (modalHost) {
+				try {
+					modalHost._closeModal?.();
+				} catch (e) {
+					console.debug(
+						"[UIManager] Failed to close page modal during teardown:",
+						e?.message || e,
+					);
+				}
+				modalHost.remove();
+			}
 			this.controllerHost?.remove();
 			this.minimizedHost?.remove();
 			this.anilistPanelHost?.remove();

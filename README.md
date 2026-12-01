@@ -217,7 +217,7 @@ If you encounter issues, open `installer.py` (or `installer_cli.py`) and click *
 
 ## 🤝 Contributing & License
 
-Contributions are welcome! This project is licensed under the **MIT License**.
+Contributions are welcome! This project is licensed under the **[MIT License](LICENSE)**.
 
 <div align="center">
 

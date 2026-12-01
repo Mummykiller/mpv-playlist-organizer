@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 import subprocess
 import time
@@ -145,7 +146,7 @@ def _sync_bridge_contract():
     """Synchronizes bridge_contract.js from Python models with a bounded timeout."""
     try:
         subprocess.run(
-            [sys.executable, os.path.join(TESTING_TOOLS_DIR, "generate_bridge_contract.py")],
+            [sys.executable, "-B", os.path.join(TESTING_TOOLS_DIR, "generate_bridge_contract.py")],
             check=True,
             capture_output=True,
             text=True,
@@ -158,6 +159,21 @@ def _sync_bridge_contract():
     except subprocess.CalledProcessError as e:
         print(f"  {RED}{BOLD}❌ Contract Sync FAILED:{RESET}\n{RED}{e.stderr or e.stdout}{RESET}")
         return False
+
+
+def _is_silent_pass(handler_node):
+    """Returns True when an ExceptHandler body only swallows the exception without raising or calling anything."""
+    has_raise = any(isinstance(n, ast.Raise) for stmt in handler_node.body for n in ast.walk(stmt))
+    has_call = any(isinstance(n, ast.Call) for stmt in handler_node.body for n in ast.walk(stmt))
+    if has_raise or has_call:
+        return False
+    for stmt in handler_node.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        return False
+    return True
 
 
 def run_js_batch(verbose=False, sync_contract=True):
@@ -306,19 +322,6 @@ def run_js_batch(verbose=False, sync_contract=True):
             if f.endswith('.py'):
                 py_files.append(os.path.join(root_dir, f))
 
-    def _is_silent_pass(handler_node):
-        has_raise = any(isinstance(n, ast.Raise) for n in ast.walk(handler_node))
-        has_call = any(isinstance(n, ast.Call) for n in ast.walk(handler_node))
-        if has_raise or has_call:
-            return False
-        for stmt in handler_node.body:
-            if isinstance(stmt, ast.Pass):
-                continue
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
-                continue
-            return False
-        return True
-
     py_ok = 0
     for py_file in py_files:
         rel_name = os.path.relpath(py_file, PROJECT_ROOT)
@@ -391,7 +394,7 @@ def run_js_batch(verbose=False, sync_contract=True):
                 break
     biome_cmd = None
     if biome_bin:
-        biome_cmd = [biome_bin, "check"]
+        biome_cmd = [biome_bin, "check", "--diagnostic-level=error", "--max-diagnostics=50"]
         biome_cfg = os.path.join(TESTING_TOOLS_DIR, "biome.json")
         if os.path.isfile(biome_cfg):
             biome_cmd.extend(["--config-path", biome_cfg])
@@ -578,23 +581,53 @@ def discover_python_test_files():
 _WORKER_RESULT_PREFIX = "__WORKER_RESULT__:"
 
 
+def _build_worker_env(worker_tmp):
+    """Creates an isolated subprocess environment so Python workers never touch live DATA_DIR."""
+    xdg_data = os.path.join(worker_tmp, "xdg_data")
+    xdg_runtime = os.path.join(worker_tmp, "xdg_runtime")
+    appdata = os.path.join(worker_tmp, "appdata")
+    localappdata = os.path.join(worker_tmp, "localappdata")
+    tmp_sub = os.path.join(worker_tmp, "tmp")
+    os.makedirs(xdg_data, exist_ok=True)
+    os.makedirs(xdg_runtime, mode=0o700, exist_ok=True)
+    os.makedirs(appdata, exist_ok=True)
+    os.makedirs(localappdata, exist_ok=True)
+    os.makedirs(tmp_sub, exist_ok=True)
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["XDG_DATA_HOME"] = xdg_data
+    env["HOME"] = worker_tmp
+    env["APPDATA"] = appdata
+    env["LOCALAPPDATA"] = localappdata
+    env["USERPROFILE"] = worker_tmp
+    env["XDG_RUNTIME_DIR"] = xdg_runtime
+    env["TMPDIR"] = tmp_sub
+    env["TEMP"] = tmp_sub
+    env["TMP"] = tmp_sub
+    return env
+
+
 def _run_python_worker(test_file, verbose=False):
     """Runs a single Python test module in an isolated subprocess for parallel execution."""
     rel_suite = os.path.relpath(os.path.abspath(__file__), PROJECT_ROOT)
-    cmd = [sys.executable, rel_suite, "--worker", test_file]
+    cmd = [sys.executable, "-B", rel_suite, "--worker", test_file]
     if verbose:
         cmd.append("--verbose")
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=PY_WORKER_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        msg = f"  {RED}{BOLD}❌ Python worker TIMED OUT after {PY_WORKER_TIMEOUT}s: {test_file}{RESET}"
-        return test_file, False, 0, 0, msg, ""
+    with tempfile.TemporaryDirectory(prefix="mpv_pyworker_") as worker_tmp:
+        env = _build_worker_env(worker_tmp)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=PY_WORKER_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            msg = f"  {RED}{BOLD}❌ Python worker TIMED OUT after {PY_WORKER_TIMEOUT}s: {test_file}{RESET}"
+            return test_file, False, 0, 0, msg, ""
 
     ok = proc.returncode == 0
     passed = 0
@@ -685,15 +718,15 @@ def start_watch_mode():
         ),
     }
 
+    watched_exts = ('.py', '.js', '.lua', '.sh', '.html', '.css', '.json')
+
     class TestWatchHandler(FileSystemEventHandler):
         def __init__(self):
             self.last_run = 0.0
             self.cooldown = 2.0
 
-        def on_modified(self, event):
-            if event.is_directory:
-                return
-            src_path = os.path.normpath(os.path.abspath(str(event.src_path)))
+        def _handle_path(self, raw_path):
+            src_path = os.path.normpath(os.path.abspath(str(raw_path)))
             if src_path in generated_ignore_paths:
                 return
             try:
@@ -702,7 +735,7 @@ def start_watch_mode():
                 return
             if any(part in SKIP_DIRS for part in rel_path.split(os.sep)):
                 return
-            if not src_path.endswith(('.py', '.js')):
+            if not src_path.endswith(watched_exts):
                 return
             if time.time() - self.last_run < self.cooldown:
                 return
@@ -711,7 +744,7 @@ def start_watch_mode():
             if src_path.endswith(".module.js"):
                 try:
                     subprocess.run(
-                        [sys.executable, os.path.join(TESTING_TOOLS_DIR, "generate_js.py")],
+                        [sys.executable, "-B", os.path.join(TESTING_TOOLS_DIR, "generate_js.py")],
                         check=True,
                         capture_output=True,
                         text=True,
@@ -727,6 +760,21 @@ def start_watch_mode():
                     return
             run_all_tests()
             self.last_run = time.time()
+
+        def on_modified(self, event):
+            if event.is_directory:
+                return
+            self._handle_path(event.src_path)
+
+        def on_created(self, event):
+            if event.is_directory:
+                return
+            self._handle_path(event.src_path)
+
+        def on_moved(self, event):
+            if event.is_directory:
+                return
+            self._handle_path(event.dest_path)
 
     event_handler = TestWatchHandler()
     observer = Observer()

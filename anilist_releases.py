@@ -167,12 +167,16 @@ def main():
             if not data:
                 sys.exit("Failed to ping AniList for release timestamps.")
 
-            schedules = data.get('data', {}).get('Page', {}).get('airingSchedules', [])
-            page_info = data.get('data', {}).get('Page', {}).get('pageInfo', {})
+            page_data = ((data or {}).get('data') or {}).get('Page') or {}
+            schedules = page_data.get('airingSchedules') or []
+            page_info = page_data.get('pageInfo') or {}
 
-            all_airing_ats.extend([s['airingAt'] for s in schedules])
+            all_airing_ats.extend([
+                s['airingAt'] for s in schedules
+                if isinstance(s, dict) and s.get('airingAt') is not None
+            ])
 
-            has_next_page = page_info.get('hasNextPage', False)
+            has_next_page = bool(page_info.get('hasNextPage', False))
             page += 1
 
         # The output is now a list of all timestamps for the day.
@@ -186,15 +190,16 @@ def main():
         if not data:
             break
 
-        schedules = data.get('data', {}).get('Page', {}).get('airingSchedules', [])
-        page_info = data.get('data', {}).get('Page', {}).get('pageInfo', {})
+        page_data = ((data or {}).get('data') or {}).get('Page') or {}
+        schedules = page_data.get('airingSchedules') or []
+        page_info = page_data.get('pageInfo') or {}
 
         if page == 1: # Capture the total from the first page response
-            total_from_api = page_info.get('total', 0)
+            total_from_api = page_info.get('total') or 0
 
-        all_schedules.extend(schedules)
+        all_schedules.extend(s for s in schedules if isinstance(s, dict))
 
-        has_next_page = page_info.get('hasNextPage', False)
+        has_next_page = bool(page_info.get('hasNextPage', False))
         page += 1
 
     if not all_schedules:
@@ -203,20 +208,21 @@ def main():
         print(json.dumps({"releases": [], "total": total_from_api}))
         return
 
-    all_schedules.sort(key=lambda x: x['airingAt'])
+    all_schedules.sort(key=lambda x: x.get('airingAt') if isinstance(x.get('airingAt'), (int, float)) else 0)
 
     output_data = []
     now_utc_timestamp = datetime.now(timezone.utc).timestamp()
     for schedule in all_schedules:
-        media = schedule['media']
-        title = media['title']['english'] or media['title']['romaji'] or media['title']['native']
-        episode = schedule['episode']
-        airing_at_utc = schedule['airingAt']
+        media = schedule.get('media') or {}
+        title_dict = media.get('title') or {}
+        title = title_dict.get('english') or title_dict.get('romaji') or title_dict.get('native') or 'Unknown Title'
+        episode = schedule.get('episode')
+        airing_at_utc = schedule.get('airingAt')
 
         local_airing_time = convert_utc_to_local(airing_at_utc)
 
         output_data.append({
-            'id': media['id'],
+            'id': media.get('id'),
             'title': title,
             'episode': episode,
             'airing_at': local_airing_time,
@@ -226,8 +232,9 @@ def main():
     # Find the timestamp of the next episode that hasn't aired yet.
     next_airing_at = None
     for schedule in all_schedules:
-        if schedule['airingAt'] > now_utc_timestamp:
-            next_airing_at = schedule['airingAt']
+        airing_at = schedule.get('airingAt')
+        if isinstance(airing_at, (int, float)) and airing_at > now_utc_timestamp:
+            next_airing_at = airing_at
             break # Since the list is sorted, the first one we find is the next one.
 
     # Structure the final output to include the total count

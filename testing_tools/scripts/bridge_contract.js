@@ -20,7 +20,6 @@ const SETTINGS_FIELDS = new Set([
     "ytdl_quality",
     "performance_profile",
     "ultra_scalers",
-    "ultra_video_sync",
     "enable_display_sync",
     "override_display_fps",
     "ultra_interpolation",
@@ -28,11 +27,9 @@ const SETTINGS_FIELDS = new Set([
     "ultra_fbo",
     "enable_precise_resume",
     "yt_mark_watched",
-    "os_platform",
     "ffmpeg_path",
     "ytdlp_path",
-    "clear_on_completion",
-    "clear_on_item_finish"
+    "clear_on_completion"
 ]);
 
 const SETTINGS_ACTIONS = new Set([

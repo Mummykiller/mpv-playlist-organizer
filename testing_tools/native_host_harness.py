@@ -2,6 +2,7 @@ from collections import Counter
 import json
 import logging
 import os
+import platform
 import queue
 import selectors
 import struct
@@ -198,6 +199,16 @@ def read_native_response(
         logging.info("Skipping unsolicited message: %s", msg.get("action"))
 
 
+def _resolve_isolated_data_dir(working_dir: str) -> str:
+    """Computes the DATA_DIR path inside `working_dir` matching file_io.get_user_data_dir()."""
+    system = platform.system()
+    if system == "Windows":
+        return os.path.join(working_dir, "AppData", "Roaming", "MPVPlaylistOrganizer")
+    if system == "Darwin":
+        return os.path.join(working_dir, "Library", "Application Support", "MPVPlaylistOrganizer")
+    return os.path.join(working_dir, "MPVPlaylistOrganizer")
+
+
 def spawn_native_host(
     working_dir: str,
     project_root: str = PROJECT_ROOT,
@@ -209,12 +220,21 @@ def spawn_native_host(
     os.makedirs(xdg_runtime, mode=0o700, exist_ok=True)
     tmp_sub = os.path.join(working_dir, "tmp")
     os.makedirs(tmp_sub, exist_ok=True)
+    appdata = os.path.join(working_dir, "AppData", "Roaming")
+    localappdata = os.path.join(working_dir, "AppData", "Local")
+    os.makedirs(appdata, exist_ok=True)
+    os.makedirs(localappdata, exist_ok=True)
 
     env = os.environ.copy()
     env["XDG_DATA_HOME"] = working_dir
     env["HOME"] = working_dir
+    env["APPDATA"] = appdata
+    env["LOCALAPPDATA"] = localappdata
+    env["USERPROFILE"] = working_dir
     env["XDG_RUNTIME_DIR"] = xdg_runtime
     env["TMPDIR"] = tmp_sub
+    env["TEMP"] = tmp_sub
+    env["TMP"] = tmp_sub
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["NO_COLOR"] = "1"
     if extra_env:
@@ -222,7 +242,7 @@ def spawn_native_host(
 
     script_path = os.path.join(project_root, "native_host.py")
     return subprocess.Popen(
-        [sys.executable, script_path],
+        [sys.executable, "-B", script_path],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=stderr,
@@ -339,7 +359,7 @@ def run_native_message_session(
     stderr_text = ""
 
     with tempfile.TemporaryDirectory(prefix="mpv_nh_sim_") as tmp_dir:
-        data_dir = os.path.join(tmp_dir, "MPVPlaylistOrganizer")
+        data_dir = _resolve_isolated_data_dir(tmp_dir)
         os.makedirs(data_dir, exist_ok=True)
         if seed_state is not None:
             seed_data_dir(data_dir, seed_state)

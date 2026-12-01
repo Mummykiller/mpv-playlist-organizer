@@ -1197,7 +1197,7 @@ async function testUiSync() {
             assert.strictEqual(host.dataset.folderId, "FolderA");
 
             const crossFolderResult = await domUtils.confirmStacked("FolderB", "Clear FolderB?", { folderId: "FolderB", count: 9 });
-            assert.strictEqual(crossFolderResult, false, "Cross-folder confirmStacked resolves immediately to false");
+            assert.strictEqual(crossFolderResult, null, "Cross-folder confirmStacked resolves immediately to null so pendingClear stays sticky");
             assert.strictEqual(host.dataset.folderId, "FolderA", "Cross-folder call must not overwrite host folderId");
             assert.strictEqual(
                 JSON.parse(host.dataset.latestRequest).folderId,
@@ -1291,6 +1291,347 @@ async function testUiSync() {
         assert.ok(rmLogs.some((l) => l.type === "error" && l.text.includes("Item locked")), "Error log recorded on remove_item failure");
     }
     console.log("  ✅ domUtils regressions, watchdog AniList suppression, and PlaylistUI .removing rollback verified.");
+
+    // Operation 14: Phase 5 Regressions — Rapid folder switch, fingerprint title upgrade,
+    // reorder_live debounce cancellation, AniList sync/pin/drag, and heartbeat teardown
+    console.log("Testing Phase 5 regressions (folder-switch race, fingerprint, reorder_live, AniList, heartbeat)...");
+    require("../../utils/MessageBridge.js");
+    require("../../utils/AniListUI.js");
+    require("../../utils/MpvController.js");
+    {
+        // 14.1 Rapid folder switch race in ControllerActions.refreshPlaylist
+        const raceDom = new JSDOM(
+            '<!DOCTYPE html><html><body><select id="folder-select"><option value="FolderA">A</option><option value="FolderB">B</option></select><div id="playlist-container"></div></body></html>',
+            { url: "https://example.com/" },
+        );
+        const folderSelect = raceDom.window.document.getElementById("folder-select");
+        const pendingGets = [];
+        const origGet = global.chrome.storage.local.get;
+        global.chrome.storage.local.get = (keys, cb) => {
+            pendingGets.push({ keys, cb });
+        };
+        const renderedLists = [];
+        try {
+            const raceCtrl = {
+                isTearingDown: false,
+                _lastPlaylistFingerprint: "",
+                ui: { shadowRoot: raceDom.window.document },
+                state: { state: { isFolderActive: false, lastPlayedId: null, settings: {} }, update: () => {} },
+                checkContext: () => true,
+                _updateFolderSubscription: () => {},
+                _getPlaylistFingerprint: MPV.MpvController.prototype._getPlaylistFingerprint,
+                updateAddButtonState: () => {},
+                playlistUI: {
+                    render: (list) => renderedLists.push(list),
+                    syncActiveHighlight: () => {},
+                },
+            };
+            const raceActions = new MPV.ControllerActions(raceCtrl);
+
+            folderSelect.value = "FolderA";
+            raceActions.refreshPlaylist();
+            folderSelect.value = "FolderB";
+            raceActions.refreshPlaylist();
+
+            assert.strictEqual(pendingGets.length, 2);
+            // Folder B resolves first, then stale Folder A resolves late
+            pendingGets[1].cb({
+                mpv_folder_data_FolderB: { playlist: [{ id: "b1", title: "B Video" }], lastPlayedId: null },
+                active_playback_state: {},
+            });
+            pendingGets[0].cb({
+                mpv_folder_data_FolderA: { playlist: [{ id: "a1", title: "A Video" }], lastPlayedId: null },
+                active_playback_state: {},
+            });
+
+            assert.strictEqual(renderedLists.length, 1, "Stale FolderA callback must be aborted");
+            assert.strictEqual(renderedLists[0][0].id, "b1", "Only FolderB playlist should render");
+        } finally {
+            global.chrome.storage.local.get = origGet;
+        }
+
+        // 14.2 Fingerprint includes folderId + item.title and invalidates when completedIds.length > 0
+        const fpFn = MPV.MpvController.prototype._getPlaylistFingerprint;
+        const fpProvisional = fpFn([{ id: "1", title: "Loading...", watched: false, markedAsWatched: false }], "Default");
+        const fpUpgraded = fpFn([{ id: "1", title: "Channel - Real Video", watched: false, markedAsWatched: false }], "Default");
+        const fpOtherFolder = fpFn([{ id: "1", title: "Channel - Real Video", watched: false, markedAsWatched: false }], "Anime");
+        assert.notStrictEqual(fpProvisional, fpUpgraded, "Provisional -> upgraded title must change fingerprint");
+        assert.notStrictEqual(fpUpgraded, fpOtherFolder, "Different folderId with same items must produce different fingerprint");
+
+        // Verify completedIds.length > 0 invalidates _lastPlaylistFingerprint
+        const fpDom = new JSDOM(
+            '<!DOCTYPE html><html><body><select id="folder-select"><option value="Default" selected>Default</option></select></body></html>',
+            { url: "https://example.com/" },
+        );
+        const origGetFp = global.chrome.storage.local.get;
+        global.chrome.storage.local.get = (keys, cb) => {
+            cb({
+                mpv_folder_data_Default: { playlist: [{ id: "1", title: "Title" }], lastPlayedId: null },
+                active_playback_state: {},
+            });
+        };
+        let fpRenders = 0;
+        try {
+            const fpCtrl = {
+                isTearingDown: false,
+                _lastPlaylistFingerprint: "",
+                ui: { shadowRoot: fpDom.window.document },
+                state: { state: { isFolderActive: false, lastPlayedId: null, settings: {} }, update: () => {} },
+                checkContext: () => true,
+                _updateFolderSubscription: () => {},
+                _getPlaylistFingerprint: fpFn,
+                updateAddButtonState: () => {},
+                playlistUI: {
+                    render: () => { fpRenders++; },
+                    syncActiveHighlight: () => {},
+                },
+            };
+            const fpActions = new MPV.ControllerActions(fpCtrl);
+            fpActions.refreshPlaylist(undefined, undefined, undefined, undefined, ["1"]);
+            assert.strictEqual(fpCtrl._lastPlaylistFingerprint, "", "completedIds.length > 0 must invalidate _lastPlaylistFingerprint");
+            assert.strictEqual(fpRenders, 1);
+            // Subsequent normal refresh with completedIds=[] must re-render because fingerprint was invalidated
+            fpActions.refreshPlaylist(undefined, undefined, undefined, undefined, []);
+            assert.strictEqual(fpRenders, 2, "Subsequent refresh after completedIds must re-render");
+        } finally {
+            global.chrome.storage.local.get = origGetFp;
+        }
+
+        // 14.3 reorder_live debounce cancellation & interactive mode reset on folder switch / Smart Reorder
+        const rlDom = new JSDOM(
+            '<!DOCTYPE html><html><body><div id="quick-actions-bar"></div><div id="playlist-container"></div><select id="folder-select"><option value="FolderA" selected>A</option><option value="FolderB">B</option></select><select id="compact-folder-select"><option value="FolderA" selected>A</option><option value="FolderB">B</option></select></body></html>',
+            { url: "https://example.com/" },
+        );
+        const origDocRl = global.document;
+        const origMpvIntRl = MPV.MpvInterface;
+        global.document = rlDom.window.document;
+        MPV.MpvInterface = {
+            getSmartReorder: async () => ({ success: true, playlist: [] }),
+            reorderLive: async () => ({ success: true }),
+            add: async () => ({ success: true }),
+            clear: async () => ({ success: true }),
+            removeItem: async () => ({ success: true }),
+        };
+        try {
+            const rlCtrl = {
+                ui: { shadowRoot: rlDom.window.document },
+                state: { state: { isFolderActive: true, lastPlayedId: null, settings: {} }, update: () => {} },
+                checkContext: () => true,
+                _updateFolderSubscription: () => {},
+                _getPlaylistFingerprint: fpFn,
+                refreshPlaylist: () => {},
+                updateAddButtonState: () => {},
+                addLogEntry: () => {},
+            };
+            const rlUI = new MPV.PlaylistUI(rlCtrl, { shadowRoot: rlDom.window.document });
+            rlCtrl.playlistUI = rlUI;
+            const rlActions = new MPV.ControllerActions(rlCtrl);
+            const rlView = new MPV.ControllerView(rlCtrl);
+            rlCtrl.handleSmartReorder = (e, btn) => rlActions.handleSmartReorder(e, btn);
+            rlUI.bindEvents();
+            rlUI._renderQuickActions();
+
+            // Turning Live Reorder OFF cancels pending timer
+            rlUI.isLiveReorderModeActive = true;
+            rlUI.reorderDebounceTimer = setTimeout(() => { throw new Error("Should be cancelled"); }, 5000);
+            rlDom.window.document.getElementById("btn-osc-quick-c").onclick({ stopPropagation() {} });
+            assert.strictEqual(rlUI.isLiveReorderModeActive, false);
+            assert.strictEqual(rlUI.reorderDebounceTimer, null, "Turning Live Reorder OFF must cancel debounce timer");
+
+            // sendCommandToBackground("add") cancels pending timer
+            rlUI.reorderDebounceTimer = setTimeout(() => { throw new Error("Should be cancelled"); }, 5000);
+            await rlActions.sendCommandToBackground("add", "FolderA", { url: "https://example.com/1" });
+            assert.strictEqual(rlUI.reorderDebounceTimer, null, "add command must cancel pending live reorder");
+
+            // handleSmartReorder cancels pending timer & clears Pick Start + Selection modes
+            rlUI.isPickStartModeActive = true;
+            rlUI.isSelectionModeActive = true;
+            rlUI.reorderDebounceTimer = setTimeout(() => { throw new Error("Should be cancelled"); }, 5000);
+            await rlActions.handleSmartReorder({ preventDefault() {}, stopPropagation() {} }, rlDom.window.document.getElementById("btn-osc-quick-c"));
+            assert.strictEqual(rlUI.reorderDebounceTimer, null, "handleSmartReorder must cancel pending live reorder");
+            assert.strictEqual(rlUI.isPickStartModeActive, false, "handleSmartReorder must clear Pick Start mode");
+            assert.strictEqual(rlUI.isSelectionModeActive, false, "handleSmartReorder must clear Selection mode");
+
+            // syncFolderChange resets interactive modes & cancels pending timer
+            rlUI.isPickStartModeActive = true;
+            rlUI.isSelectionModeActive = true;
+            rlUI.isSmartSyncPending = true;
+            rlUI.reorderDebounceTimer = setTimeout(() => { throw new Error("Should be cancelled"); }, 5000);
+            rlView.syncFolderChange({ folderId: "FolderB", playlist: [], lastPlayedId: null, isFolderActive: false });
+            assert.strictEqual(rlUI.reorderDebounceTimer, null, "syncFolderChange must cancel pending live reorder");
+            assert.strictEqual(rlUI.isPickStartModeActive, false);
+            assert.strictEqual(rlUI.isSelectionModeActive, false);
+            assert.strictEqual(rlUI.isSmartSyncPending, false);
+            rlUI.destroy();
+        } finally {
+            global.document = origDocRl;
+            MPV.MpvInterface = origMpvIntRl;
+        }
+
+        // 14.4 AniList sync / pin / drag / attachOnOpen
+        const aniDom2 = new JSDOM(
+            `<!DOCTYPE html><html><body>
+                <div id="ctrl-host"><div id="status-banner"><span id="stream-status"></span></div><button id="btn-toggle-anilist-left"></button><button id="btn-toggle-anilist-right"></button></div>
+                <div id="min-host"></div>
+                <div id="ani-host" style="display: none;">
+                    <div class="anilist-panel-header"><p class="anilist-release-delay-info">Note</p><button id="btn-pin-anilist-panel"></button></div>
+                    <div id="anilist-releases-container"></div>
+                </div>
+            </body></html>`,
+            { url: "https://example.com/" },
+        );
+        const origDocAni2 = global.document;
+        const origWinAni2 = global.window;
+        const origAniRenderer = MPV.AniListRenderer;
+        global.document = aniDom2.window.document;
+        global.window = aniDom2.window;
+        MPV.AniListRenderer = { fetchReleases: async () => [], render: () => {} };
+        try {
+            const ctrlHost = aniDom2.window.document.getElementById("ctrl-host");
+            const minHost = aniDom2.window.document.getElementById("min-host");
+            const aniHost = aniDom2.window.document.getElementById("ani-host");
+            const stateUpdates = [];
+            let snapCount = 0;
+            const aniCtrl = {
+                suppressedByWatchdog: false,
+                _lastUpdateHash: "",
+                checkContext: () => true,
+                savePreference: () => Promise.resolve({ success: true }),
+                ui: {
+                    shadowRoot: aniDom2.window.document,
+                    controllerHost: ctrlHost,
+                    minimizedHost: minHost,
+                    anilistPanelHost: aniHost,
+                    anilistShadowRoot: aniDom2.window.document,
+                },
+                state: {
+                    state: { anilistVisible: false, settings: { enableAnilistIntegration: true, lockAnilistPanel: false, forcePanelAttached: false, anilistAttachOnOpen: true } },
+                    update(delta, silent) {
+                        Object.assign(this.state, delta);
+                        stateUpdates.push({ delta, silent });
+                    },
+                },
+                bridge: {
+                    send: async (action) => {
+                        if (action === "get_ui_preferences") {
+                            return {
+                                success: true,
+                                preferences: {
+                                    anilistPanelVisible: true,
+                                    anilistPanelPosition: { left: "50px", top: "50px" },
+                                    anilistAttachOnOpen: true,
+                                    lockAnilistPanel: true,
+                                    forcePanelAttached: false,
+                                    enableAnilistIntegration: true,
+                                    minimized: false,
+                                },
+                            };
+                        }
+                        return { success: true };
+                    },
+                },
+                pageScraper: { updateFilterWords: () => {} },
+                updateAdaptiveElements() { return aniView.updateAdaptiveElements(); },
+            };
+            const aniUI = new MPV.AniListUI(aniCtrl, aniCtrl.ui);
+            const origSnap = aniUI.snapToController.bind(aniUI);
+            aniUI.snapToController = () => { snapCount++; origSnap(); };
+            aniCtrl.anilistUI = aniUI;
+            const aniView = new MPV.ControllerView(aniCtrl);
+
+            // applyInitialState honors attachOnOpen:true (isManuallyPositioned stays false) and syncs .pinned + locked cursor
+            await aniView.applyInitialState();
+            assert.strictEqual(aniUI.isManuallyPositioned, false, "applyInitialState must honor attachOnOpen:true");
+            assert.strictEqual(aniDom2.window.document.getElementById("btn-pin-anilist-panel").classList.contains("pinned"), true, "Pin button must reflect lockAnilistPanel");
+            assert.strictEqual(aniDom2.window.document.querySelector(".anilist-release-delay-info").style.cursor, "default", "Delay info cursor must be default when locked");
+
+            // toggleVisibility updates ContentState.anilistVisible silently
+            stateUpdates.length = 0;
+            aniUI.toggleVisibility(false, false);
+            assert.ok(stateUpdates.some((u) => u.delta.anilistVisible === false && u.silent === true), "toggleVisibility must silently update ContentState.anilistVisible");
+
+            // syncUiToState hides AniList when forceAttached && minimized, and shows when unminimized
+            aniCtrl.state.state.anilistVisible = true;
+            aniCtrl._lastUpdateHash = "";
+            aniHost.style.display = "block";
+            aniView.syncUiToState({
+                ...aniCtrl.state.state,
+                minimized: true,
+                pinned: false,
+                logVisible: false,
+                logFilters: { info: true, error: true },
+                uiMode: "full",
+                isFolderActive: false,
+                lastPlayedId: null,
+                isClosing: false,
+                anilistVisible: true,
+                anilistImageHeight: 126,
+                detectedUrl: null,
+                settings: { enableAnilistIntegration: true, lockAnilistPanel: false, forcePanelAttached: true, anilistAttachOnOpen: true, showMinimizedStub: true },
+            });
+            assert.strictEqual(aniHost.style.display, "none", "AniList must hide when forceAttached && minimized");
+            assert.strictEqual(aniCtrl.state.state.anilistVisible, true, "Temporary hide due to forceAttached && minimized must preserve anilistVisible");
+
+            // updateAdaptiveElements calls snapToController when forceAttached is true (used during controller drag)
+            aniHost.style.display = "block";
+            aniUI.forceAttached = true;
+            const beforeSnap = snapCount;
+            aniView.updateAdaptiveElements();
+            assert.ok(snapCount > beforeSnap, "snapToController must be called when forceAttached is true");
+            aniUI.destroy();
+        } finally {
+            global.document = origDocAni2;
+            global.window = origWinAni2;
+            MPV.AniListRenderer = origAniRenderer;
+        }
+
+        // 14.5 Heartbeat context-invalidation teardown & MessageBridge.send try/catch
+        let teardownCalled = false;
+        let hbCallback = null;
+        const origSetIntHb = global.setInterval;
+        const origClrIntHb = global.clearInterval;
+        global.setInterval = (fn) => { hbCallback = fn; return 999; };
+        global.clearInterval = () => {};
+        try {
+            const hbCtrl = {
+                isTearingDown: false,
+                bridge: {
+                    send: async () => ({ success: false, error: "Extension context invalidated" }),
+                },
+                checkContext: () => false,
+                isReloadError: (err) => String(err || "").includes("Extension context invalidated"),
+                _safeWrap: (fn) => fn,
+                teardown() { teardownCalled = true; },
+            };
+            const hbTimers = new MPV.ControllerTimers(hbCtrl);
+            hbTimers.startHeartbeat(30000);
+            assert.ok(hbCallback, "Heartbeat interval callback should be registered");
+            await hbCallback();
+            assert.strictEqual(teardownCalled, true, "Heartbeat must teardown controller on resolved context-invalidation response");
+            hbTimers.destroy();
+        } finally {
+            global.setInterval = origSetIntHb;
+            global.clearInterval = origClrIntHb;
+        }
+
+        // MessageBridge.send catches synchronous sendMessage throws
+        const origSendMsg = global.chrome.runtime.sendMessage;
+        const origRuntimeId = global.chrome.runtime.id;
+        global.chrome.runtime.id = "test-ext-id";
+        global.chrome.runtime.sendMessage = () => {
+            throw new Error("Extension context invalidated.");
+        };
+        try {
+            const bridge = new MPV.MessageBridge();
+            const res = await bridge.send("heartbeat");
+            assert.strictEqual(res.success, false, "MessageBridge.send must resolve success:false on synchronous throw");
+            assert.ok(res.error.includes("Extension context invalidated"));
+        } finally {
+            global.chrome.runtime.sendMessage = origSendMsg;
+            global.chrome.runtime.id = origRuntimeId;
+        }
+    }
+    console.log("  ✅ Phase 5 regressions verified.");
 
     console.log("\n✨ UI SYNC TEST PASSED! ✨");
 }

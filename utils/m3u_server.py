@@ -52,7 +52,7 @@ class M3UServer:
             server_env["MPV_PLAYLIST_TOKEN"] = self.server_token
             try:
                 self.process = subprocess.Popen(
-                    [sys.executable, server_path, '--port', '0', '--file', self.temp_file],
+                    [sys.executable, '-B', server_path, '--port', '0', '--file', self.temp_file],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, env=server_env
                 )
 

@@ -1,5 +1,6 @@
 import uuid
 import logging
+from . import security
 
 class ItemProcessor:
     def __init__(self, services, send_message, file_io, metadata_cache=None, task_manager=None):
@@ -20,6 +21,16 @@ class ItemProcessor:
         Enriches a single item using bypass scripts and sanitization.
         Returns a list of items (can be more than one if it's a playlist expansion).
         """
+        if not isinstance(item, dict):
+            return []
+
+        url = item.get('url')
+        if not url or not security.is_safe_url(url):
+            logging.warning(f"[ItemProcessor] Item blocked by security checks; skipping: {item.get('title') or 'untitled'}")
+            if not quiet:
+                self.send_message({"action": "log_from_native_host", "log": {"text": "Item blocked: URL failed security validation.", "type": "error"}})
+            return []
+
         if item.get('enriched'):
             return [item]
 
@@ -29,7 +40,6 @@ class ItemProcessor:
         self.ensure_id(item)
 
         # Ensure it has an original URL
-        url = item.get('url')
         if not item.get('original_url'):
             item['original_url'] = url
 
@@ -45,6 +55,8 @@ class ItemProcessor:
                     "use_ytdl_mpv": cached.get("use_ytdl_mpv"),
                     "ytdl_format": cached.get("ytdl_format"),
                     "cookies_browser": cached.get("cookies_browser"),
+                    "disable_http_persistent": cached.get("disable_http_persistent", False),
+                    "mark_watched": cached.get("mark_watched", False),
                     "enriched": True
                 })
                 return [item]
@@ -114,7 +126,9 @@ class ItemProcessor:
         item['enriched'] = True
 
         # --- Save to Global Cache ---
-        if self.metadata_cache:
+        # Never cache externally resolved ephemeral stream URLs (processed_url != original url and not use_ytdl)
+        # so future plays re-resolve fresh CDN links instead of replaying the HTML landing page directly.
+        if self.metadata_cache and not (processed_url != url and not use_ytdl):
             self.metadata_cache.set(url, item)
 
         return [item]

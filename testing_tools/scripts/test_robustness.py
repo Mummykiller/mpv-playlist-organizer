@@ -62,7 +62,7 @@ class TestRobustness(BaseTestCase):
             self.assertTrue(os.path.exists(managed_path))
             self.assertTrue(os.path.basename(managed_path).startswith("handshake_"))
             self.assertFalse(os.path.basename(managed_path).startswith("handshake_unmanaged_"))
-            self.assertEqual(managed_flag, f"--script-opts=mpv_organizer-handshake={managed_path}")
+            self.assertEqual(managed_flag, f"--script-opts-append=mpv_organizer-handshake={managed_path}")
 
             if platform.system() != "Windows":
                 self.assertEqual(stat.S_IMODE(os.stat(managed_path).st_mode), 0o600)
@@ -322,7 +322,7 @@ class TestRobustness(BaseTestCase):
                 "show_play_new_button", "duplicate_url_behavior", "sync_global_removals", "sync_global_removals_live",
                 "auto_append_on_add", "auto_add_inactivity_timeout", "auto_add_auto_off", "confirm_remove_folder",
                 "confirm_clear_playlist", "confirm_close_mpv", "confirm_play_new", "confirm_folder_switch",
-                "clear_on_completion", "clear_scope", "enable_dblclick_copy", "anilist_image_height", "popup_width",
+                "clear_on_completion", "clear_on_item_finish", "clear_scope", "enable_dblclick_copy", "anilist_image_height", "popup_width",
                 "show_watched_status_gui", "show_minimized_stub", "one_click_add", "restricted_domains",
                 "kb_add_playlist", "kb_play_playlist", "kb_toggle_controller", "kb_switch_playlist", "kb_open_popup",
                 "force_terminal", "stream_scanner_timeout", "autofocus_new_folder", "show_copy_title_button",
@@ -535,6 +535,7 @@ class TestRobustness(BaseTestCase):
             )
 
             handler.mpv_session.is_alive = False
+            handler.mpv_session.launch_cancelled = False
             handler.mpv_session.start.return_value = {"success": True, "handled_directly": True}
 
             res = handler._orchestrate_playback(req, 'single')
@@ -673,7 +674,7 @@ class TestRobustness(BaseTestCase):
             spawned_cmd_str = " ".join(spawned_cmd)
 
             # Unmanaged launch must include handshake script-opt with handshake_unmanaged_ prefix
-            self.assertIn("--script-opts=", spawned_cmd_str)
+            self.assertIn("--script-opts-append=", spawned_cmd_str)
             self.assertIn("handshake_unmanaged_", spawned_cmd_str)
 
             # Safe custom flag preserved, unsafe stripped
@@ -872,6 +873,284 @@ class TestRobustness(BaseTestCase):
             content = f.read()
         self.assertIn("if not is_unmanaged then", content)
         self.assertIn("elseif is_unmanaged then", content)
+
+    def test_bridge_symmetry_preserved_payload_and_named_folders(self):
+        """Section 1.4: PreservedPayload dict/list, export_playlists vs export_data scoping, URL keys, and folders named 'folders'/'domains'."""
+        from utils.native_link import responder, translator
+        from utils.handlers.data_handler import DataHandler
+
+        # 1. List-root JSON import preservation across _translate_keys & json.dumps
+        list_payload = [{"snake_key": 1, "headers": {"User-Agent": "X"}}]
+        res_list = responder.success(data=list_payload, preserve_data_keys=True)
+        self.assertIsInstance(res_list["data"], responder.PreservedList)
+        retranslated = responder._translate_keys(dict(res_list))
+        self.assertEqual(retranslated["data"], list_payload)
+        self.assertEqual(json.loads(json.dumps(res_list))["data"], list_payload)
+
+        # 2. _camel_to_snake preserves URL keys containing '://'
+        url_key = "https://example.com/WatchVideo?fooBar=1"
+        self.assertEqual(translator._camel_to_snake(url_key), url_key)
+
+        # 3. export_playlists normalizes single-folder data keys, while export_data preserves folder IDs
+        norm_export_pl = translator._normalize_message({
+            "action": "export_playlists",
+            "data": {"lastPlayedId": "ep1", "playlist": [{"resumeTime": 33}]},
+        })
+        self.assertEqual(norm_export_pl["data"]["last_played_id"], "ep1")
+        self.assertEqual(norm_export_pl["data"]["playlist"][0]["resume_time"], 33)
+
+        norm_export_data = translator._normalize_message({
+            "action": "export_data",
+            "data": {"MyCustomFolder": {"lastPlayedId": "ep2", "playlist": [{"resumeTime": 44}]}},
+        })
+        self.assertIn("MyCustomFolder", norm_export_data["data"])
+        self.assertEqual(norm_export_data["data"]["MyCustomFolder"]["last_played_id"], "ep2")
+
+        # 4. User folders literally named "folders" or "domains" still translate inner fields in both directions
+        tricky_in = {
+            "folders": {
+                "folders": {"lastPlayedId": "f-inner", "playlist": [{"resumeTime": 12}]},
+                "domains": {"lastPlayedId": "d-inner"},
+            }
+        }
+        norm_tricky = translator._normalize_message(tricky_in)
+        self.assertEqual(norm_tricky["folders"]["folders"]["last_played_id"], "f-inner")
+        self.assertEqual(norm_tricky["folders"]["folders"]["playlist"][0]["resume_time"], 12)
+        self.assertEqual(norm_tricky["folders"]["domains"]["last_played_id"], "d-inner")
+
+        back_tricky = responder._translate_keys(norm_tricky)
+        self.assertEqual(back_tricky["folders"]["folders"]["lastPlayedId"], "f-inner")
+        self.assertEqual(back_tricky["folders"]["folders"]["playlist"][0]["resumeTime"], 12)
+        self.assertEqual(back_tricky["folders"]["domains"]["lastPlayedId"], "d-inner")
+
+        # 5. handle_get_metadata_cache returns preserve_data_keys=True
+        ctx = MagicMock()
+        ctx.metadata_cache.get_shard.return_value = {
+            "https://example.com/v1": {"use_ytdl_mpv": True, "headers": {"User-Agent": "UA"}}
+        }
+        dh = DataHandler(ctx)
+        cache_reply = dh.handle_get_metadata_cache(native_link.DataSyncRequest(action="get_metadata_cache", shard="example.com"))
+        self.assertIn("https://example.com/v1", cache_reply["data"])
+        self.assertIn("use_ytdl_mpv", cache_reply["data"]["https://example.com/v1"])
+
+    def test_task_manager_cancellation_race_and_control_actions(self):
+        """Section 2.1: cancel_job enters 'cancelling', ignores progress-only updates, and cancel_task is in CONTROL_ACTIONS."""
+        import native_host
+        from utils.native_link.task_manager import TaskManager
+
+        self.assertIn("cancel_task", native_host.CONTROL_ACTIONS)
+
+        sent = []
+        tm = TaskManager(sent.append)
+        job_id = tm.create_job("append_batch", "Appending", total=5)
+        tm.update_job(job_id, status="processing")
+        tm.cancel_job(job_id)
+
+        self.assertTrue(tm.is_cancelled(job_id))
+        self.assertEqual(sent[-1]["task"]["status"], "cancelling")
+
+        # Progress-only update after cancel_job must NOT clear cancellation or remove the job
+        before_len = len(sent)
+        tm.update_job(job_id, progress=2)
+        self.assertTrue(tm.is_cancelled(job_id))
+        self.assertEqual(len(sent), before_len)
+
+        # Explicit terminal status cleans up the job and cancellation flag
+        tm.update_job(job_id, status="cancelled")
+        self.assertFalse(tm.is_cancelled(job_id))
+        self.assertTrue(sent[-1]["removed"])
+        self.assertEqual(sent[-1]["task"]["status"], "cancelled")
+
+    def test_metadata_cache_external_stream_poisoning_and_missing_shard(self):
+        """Section 2.2: Externally resolved streams are not cached; valid entries keep disable_http_persistent/mark_watched; missing shards create no lock."""
+        from utils.native_link.metadata_cache import MetadataCache
+        from utils.item_processor import ItemProcessor
+
+        cache = MetadataCache(self.test_dir, file_io)
+
+        # 1. Missing or traversal shards return {} without creating .lock files
+        self.assertEqual(cache.get_shard("nonexistent.example"), {})
+        self.assertEqual(cache.get_shard(".."), {})
+        self.assertEqual(cache.get_shard(""), {})
+        lock_files = [f for f in os.listdir(cache.cache_dir) if f.endswith(".lock")]
+        self.assertEqual(lock_files, [])
+
+        # 2. Externally resolved landing page (processed_url != url and not use_ytdl) must NOT be cached
+        mock_services = MagicMock()
+        mock_services.apply_bypass_script.return_value = (
+            "https://cdn.example.com/ephemeral-token.m3u8",
+            {"User-Agent": "TestUA"},
+            None,
+            False,  # use_ytdl_mpv=False
+            False,
+            None,
+            False,
+            None,
+            False,
+            None,
+            None,
+        )
+        proc = ItemProcessor(mock_services, MagicMock(), file_io, metadata_cache=cache)
+        page_url = "https://anime-site.example/watch/ep1"
+        res = proc.enrich_single_item({"url": page_url, "title": "Ep 1"}, settings={"enable_url_analysis": True}, quiet=True)
+        self.assertEqual(res[0]["url"], "https://cdn.example.com/ephemeral-token.m3u8")
+        self.assertIsNone(cache.get(page_url), "Externally resolved ephemeral stream must not poison MetadataCache")
+
+        # 3. Valid ytdl item persists and restores disable_http_persistent and mark_watched
+        yt_url = "https://www.youtube.com/watch?v=abc12345678"
+        mock_services.apply_bypass_script.return_value = (
+            yt_url,
+            {"User-Agent": "TestUA"},
+            None,
+            True,   # use_ytdl_mpv=True
+            True,
+            None,
+            True,   # disable_http_persistent=True
+            None,
+            True,   # mark_watched=True
+            "best",
+            "chrome",
+        )
+        res_yt = proc.enrich_single_item({"url": yt_url, "title": "YT Ep"}, settings={"enable_url_analysis": True}, quiet=True)
+        self.assertTrue(res_yt[0]["disable_http_persistent"])
+        self.assertTrue(res_yt[0]["mark_watched"])
+
+        # Second call hits cache without invoking apply_bypass_script again
+        mock_services.apply_bypass_script.reset_mock()
+        res_cached = proc.enrich_single_item({"url": yt_url, "title": "YT Ep"}, settings={"enable_url_analysis": True}, quiet=True)
+        mock_services.apply_bypass_script.assert_not_called()
+        self.assertTrue(res_cached[0]["disable_http_persistent"])
+        self.assertTrue(res_cached[0]["mark_watched"])
+
+    def test_services_cli_and_data_handler_hardening(self):
+        """Section 2.5: force_sanitize_headers copy/case-dedup/hostname check, cli already_active guard, BaseHandler laziness, export guards."""
+        from utils.handlers.data_handler import DataHandler
+
+        # 1. force_sanitize_headers: non-mutating, case-insensitive dedup, strict hostname check
+        orig_headers = {"referer": "https://stale.example/", "ORIGIN": "https://stale.example", "User-Agent": "UA"}
+        sanitized = services.force_sanitize_headers("https://vault-01.owocdn.top/stream/1/uwu.m3u8", orig_headers)
+        self.assertEqual(orig_headers["referer"], "https://stale.example/")  # caller dict not mutated
+        self.assertEqual(sanitized["Referer"], "https://kwik.cx/")
+        self.assertEqual(sanitized["Origin"], "https://kwik.cx")
+        self.assertNotIn("referer", sanitized)
+        self.assertNotIn("ORIGIN", sanitized)
+
+        # Must NOT match kwik.cx inside query string of unrelated host
+        untouched = services.force_sanitize_headers("https://evil.example/?ref=kwik.cx", {"Referer": "https://keep.example/"})
+        self.assertEqual(untouched["Referer"], "https://keep.example/")
+
+        # 2. cli._cli_play_folder skips Pass 2 when Pass 1 returns already_active=True
+        mock_args = MagicMock(folder_id="test_folder")
+        valid_items = [{"id": "i1", "url": "https://example.com/1.mp4", "title": "V1"}]
+        mock_mpv = MagicMock()
+        mock_mpv.start.return_value = {"success": True, "already_active": True}
+        mock_mpv.pid = None
+        orig_cli_deps = {
+            "file_io": getattr(cli, "file_io", None),
+            "mpv_session": getattr(cli, "mpv_session", None),
+            "ipc_utils": getattr(cli, "ipc_utils", None),
+        }
+        try:
+            cli.inject_dependencies({"file_io": file_io, "mpv_session": mock_mpv, "ipc_utils": MagicMock()})
+            with patch("builtins.print"), \
+                 patch.object(file_io, "get_all_folders_from_file", return_value={"test_folder": {"playlist": valid_items}}):
+                cli._cli_play_folder(mock_args)
+            mock_mpv.start.assert_called_once()
+        finally:
+            cli.inject_dependencies(orig_cli_deps)
+
+        # 3. BaseHandler lazily initializes item_processor and server_token
+        ctx = MagicMock()
+        ctx.io = file_io
+        dh = DataHandler(ctx)
+        self.assertIsNone(dh._item_processor)
+        self.assertIsNone(dh._server_token)
+
+        # 4. handle_export_all_separately skips non-dict folder entries and handles empty safe_name
+        req = native_link.DataSyncRequest(
+            action="export_all_playlists_separately",
+            data={
+                "not_a_dict": "bad",
+                "!!!": {"playlist": [{"id": "1", "url": "https://example.com/1.mp4"}]},
+            },
+        )
+        res = dh.handle_export_all_separately(req)
+        self.assertTrue(res.get("success"))
+        self.assertIn("1 playlists", res.get("message", ""))
+
+    def test_cookie_negative_cache_and_storage_hardening(self):
+        """Sections 3.2, 3.3, 3.6 & 4.5: Cookie negative cache, M3U fragment regex, merge coercion, FileLock release, SmartReorder, settings cleanup."""
+        from utils import url_analyzer
+        from utils.mpv_command_builder import MpvCommandBuilder
+        from utils.file_lock import FileLock
+        from utils.smart_reorder import SmartReorder
+
+        # 1. Cookie 60s negative cache prevents repeated subprocess storms
+        with url_analyzer._COOKIES_CACHE_LOCK:
+            url_analyzer._COOKIES_CACHE["path"] = None
+            url_analyzer._COOKIES_CACHE["browser"] = None
+            url_analyzer._COOKIES_CACHE["timestamp"] = 0
+            url_analyzer._COOKIES_CACHE["failed_at"] = {}
+
+        with patch("utils.url_analyzer.subprocess.run") as mock_run, \
+             patch.object(url_analyzer.VolatileCookieManager, "extract_with_shadow_copy", return_value=False):
+            r1 = url_analyzer.get_cookies_file("chrome", "https://www.youtube.com/watch?v=12345678901")
+            r2 = url_analyzer.get_cookies_file("chrome", "https://www.youtube.com/watch?v=12345678901")
+            self.assertIsNone(r1)
+            self.assertIsNone(r2)
+            self.assertEqual(mock_run.call_count, 1, "Second call within 60s must hit negative cache")
+        url_analyzer.VolatileCookieManager.cleanup_volatile_dir()
+
+        # 2. _LOCAL_M3U_SERVER_RE allows optional #mpv_organizer_id=... fragment
+        self.assertTrue(MpvCommandBuilder._is_allowed_command_url(
+            "http://127.0.0.1:43210/playlist.m3u?token=deadbeef1234#mpv_organizer_id=item-99"
+        ))
+
+        # 3. _merge_playlists safely coerces None/invalid last_modified timestamps
+        merged = file_io._merge_playlists(
+            [{"id": "a", "title": "Old", "last_modified": None}],
+            [{"id": "a", "title": "New", "last_modified": "not-a-number"}],
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["title"], "New")
+
+        # 4. _safe_json_load catches UnicodeDecodeError gracefully
+        bad_utf8 = os.path.join(self.test_dir, "bad_utf8.json")
+        with open(bad_utf8, "wb") as f:
+            f.write(b"\xff\xfe\xfd")
+        self.assertEqual(file_io._safe_json_load(bad_utf8), {})
+
+        # 5. FileLock releases thread_lock when BaseException occurs inside __enter__
+        lock_target = os.path.join(self.test_dir, "interrupt_test.json")
+        fl = FileLock(lock_target, timeout=1.0)
+        with patch("os.open", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                fl.__enter__()
+        # Thread lock must be released and re-acquirable immediately
+        with FileLock(lock_target, timeout=1.0) as fl2:
+            self.assertTrue(fl2.is_file_locked)
+
+        # 6. SmartReorder groups & orders using precomputed norm_title + quick_ratio
+        sr = SmartReorder(threshold=0.85)
+        ordered = sr.organize([
+            {"title": "Show Alpha Episode 03"},
+            {"title": "Other Series Ep 2"},
+            {"title": "Show Alpha Episode 01"},
+            {"title": "Other Series Ep 1"},
+        ])
+        self.assertEqual([x["title"] for x in ordered], [
+            "Show Alpha Episode 01",
+            "Show Alpha Episode 03",
+            "Other Series Ep 1",
+            "Other Series Ep 2",
+        ])
+
+        # 7. Section 4.5 Python settings cleanup parity
+        py_settings = file_io.get_settings()
+        for removed_key in ("os_platform", "ultra_video_sync", "enable_per_item_mark_watched", "clear_on_item_finish"):
+            self.assertNotIn(removed_key, py_settings)
+        for removed_allow_key in ("os_platform", "ultra_video_sync", "enable_per_item_mark_watched", "volume", "speed"):
+            self.assertNotIn(removed_allow_key, security.ALLOWED_SETTINGS_KEYS)
 
 if __name__ == '__main__':
     unittest.main()

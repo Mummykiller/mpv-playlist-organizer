@@ -21,20 +21,50 @@ SUBTREE_PRESERVE_KEYS = {
 
 FORBIDDEN_KEYS = {"__proto__"}
 
+_MAP_CONTAINER_KEYS = frozenset({
+    "folders", "headers", "http_headers", "httpHeaders", "domains"
+})
+
 
 class PreservedKeys(dict):
     """Marker dict whose keys must NOT be re-translated (e.g. raw imported JSON)."""
 
 
-def _translate_keys(data: Any, parent_key: Optional[str] = None, preserve_subtree: bool = False) -> Any:
+class PreservedList(list):
+    """Marker list whose elements must NOT be re-translated (e.g. list-root JSON imports)."""
+
+
+class TranslatedEnvelope(dict):
+    """Marker dict indicating an envelope has already been key-translated by responder."""
+
+
+class PreservedPayload:
+    """Factory/marker preserving both dict and list payloads across key-translation passes."""
+
+    def __new__(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return PreservedKeys(value)
+        if isinstance(value, list):
+            return PreservedList(value)
+        return value
+
+    @staticmethod
+    def is_preserved(value: Any) -> bool:
+        return isinstance(value, (PreservedKeys, PreservedList))
+
+
+def _translate_keys(
+    data: Any,
+    parent_key: Optional[str] = None,
+    preserve_subtree: bool = False,
+    is_map_container: bool = False,
+) -> Any:
     """Recursively translates snake_case keys to camelCase for JS."""
-    if isinstance(data, PreservedKeys):
+    if isinstance(data, (PreservedKeys, PreservedList, TranslatedEnvelope)):
         return data
     if isinstance(data, dict):
         new_dict = {}
-        preserve_immediate_keys = preserve_subtree or parent_key in (
-            "folders", "headers", "http_headers", "httpHeaders", "domains"
-        )
+        preserve_immediate_keys = preserve_subtree or is_map_container
         for k, v in data.items():
             if isinstance(k, str) and k in FORBIDDEN_KEYS:
                 continue
@@ -46,17 +76,35 @@ def _translate_keys(data: Any, parent_key: Optional[str] = None, preserve_subtre
                 continue
 
             next_preserve_subtree = preserve_subtree or (k in SUBTREE_PRESERVE_KEYS) or (new_key in SUBTREE_PRESERVE_KEYS)
-            if parent_key in ("folders", "domains") and new_key not in ("folders", "domains"):
-                child_parent_key = None
-            elif isinstance(k, str) and "://" in k:
+            if is_map_container:
+                # Inside a map container (e.g. folders/domains/headers), keys are user/header IDs;
+                # their values are entry dicts whose inner fields still translate normally,
+                # even if a folder is literally named "folders" or "domains".
+                child_is_map_container = False
                 child_parent_key = None
             else:
-                child_parent_key = new_key if isinstance(new_key, str) else None
+                child_is_map_container = isinstance(k, str) and (
+                    k in _MAP_CONTAINER_KEYS or new_key in _MAP_CONTAINER_KEYS
+                )
+                child_parent_key = None if (isinstance(k, str) and "://" in k) else (new_key if isinstance(new_key, str) else None)
 
-            new_dict[new_key] = _translate_keys(v, parent_key=child_parent_key, preserve_subtree=next_preserve_subtree)
+            new_dict[new_key] = _translate_keys(
+                v,
+                parent_key=child_parent_key,
+                preserve_subtree=next_preserve_subtree,
+                is_map_container=child_is_map_container,
+            )
         return new_dict
     elif isinstance(data, list):
-        return [_translate_keys(i, parent_key=None, preserve_subtree=preserve_subtree) for i in data]
+        return [
+            _translate_keys(
+                i,
+                parent_key=None,
+                preserve_subtree=preserve_subtree,
+                is_map_container=False,
+            )
+            for i in data
+        ]
     return data
 
 def success(result: Any = None, preserve_data_keys: bool = False, **kwargs) -> Dict[str, Any]:
@@ -71,12 +119,12 @@ def success(result: Any = None, preserve_data_keys: bool = False, **kwargs) -> D
     if preserve_data_keys and "data" in response:
         raw_data = response.pop("data")
         translated = _translate_keys(response)
-        translated["data"] = PreservedKeys(raw_data) if isinstance(raw_data, dict) else raw_data
-        return translated
-    return _translate_keys(response)
+        translated["data"] = PreservedPayload(raw_data)
+        return TranslatedEnvelope(translated)
+    return TranslatedEnvelope(_translate_keys(response))
 
 def failure(error: str, **kwargs) -> Dict[str, Any]:
     """Standard failure response."""
     response = {"success": False, "error": error}
     response.update(kwargs)
-    return _translate_keys(response)
+    return TranslatedEnvelope(_translate_keys(response))

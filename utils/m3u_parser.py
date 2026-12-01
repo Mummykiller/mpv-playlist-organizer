@@ -70,8 +70,15 @@ def parse_m3u(m3u_content: str) -> List[Dict]:
         elif line.startswith('#EXTYTDLOPTIONS:') or line.startswith('#EXT-X-YTDL-OPTIONS:'):
             tag = '#EXTYTDLOPTIONS:' if line.startswith('#EXTYTDLOPTIONS:') else '#EXT-X-YTDL-OPTIONS:'
             options_str = line[len(tag):].strip()
-            for k, v in extract_pairs(options_str):
-                current_ytdl_options.append(f"{k}={v}")
+            delimiter = '|' if '|' in options_str else ','
+            for segment in options_str.split(delimiter):
+                segment = segment.strip()
+                if not segment or '=' not in segment:
+                    continue
+                k, v = segment.split('=', 1)
+                clean_k = k.strip()
+                clean_v = v.strip().strip('"')
+                current_ytdl_options.append(f"{clean_k}={clean_v}")
         elif not line.startswith('#'):
             # This is a URL - sanitize it
             sanitized_url = file_io.sanitize_string(line, is_url=True)

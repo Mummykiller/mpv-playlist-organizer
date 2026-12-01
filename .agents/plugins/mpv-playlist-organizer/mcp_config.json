@@ -9,6 +9,7 @@
         "--directory",
         "${PLUGIN_ROOT}/../../../mcp_server",
         "python",
+        "-B",
         "server.py"
       ],
       "env": {

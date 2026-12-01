@@ -24,13 +24,11 @@ class AniListCache:
         self.file_io = file_io_mod or file_io
         self.CACHE_DURATION_S = 30 * 60 # 30 minutes
 
-    def _fetch_from_anilist_script(self, is_ping, days=0):
+    def _fetch_from_anilist_script(self, days=0):
         """Helper function to execute the anilist_releases.py script."""
         try:
             script_path = os.path.join(self.script_dir, 'anilist_releases.py')
             script_args = [sys.executable, script_path]
-            if is_ping:
-                script_args.append('--ping')
             if days != 0:
                 script_args.extend(['--days', str(days)])
             result = subprocess.run(
@@ -101,11 +99,20 @@ class AniListCache:
 def get_anilist_releases_with_cache(force_refresh, delete_cache, is_cache_disabled, days, cache_file, script_dir, send_message_func):
     """Handles fetching AniList releases with a multi-day file-based caching mechanism."""
     global LAST_ANILIST_FRESH_LOG_TIME
+    if days is None or isinstance(days, bool):
+        days = 0
+    else:
+        try:
+            days = int(days)
+        except (ValueError, TypeError):
+            days = 0
+
     anilist_cache = AniListCache(cache_file, script_dir, send_message_func)
     now = time.time()
 
     full_cache = anilist_cache._load_cache()
-    today_ts = full_cache.get("today_timestamp", 0)
+    raw_today_ts = full_cache.get("today_timestamp", 0)
+    today_ts = raw_today_ts if isinstance(raw_today_ts, (int, float)) and not isinstance(raw_today_ts, bool) else 0
 
     is_new_day = False
     if today_ts > 0:
@@ -130,7 +137,7 @@ def get_anilist_releases_with_cache(force_refresh, delete_cache, is_cache_disabl
         today_ts = 0
 
     if is_cache_disabled:
-        res = anilist_cache._fetch_from_anilist_script(is_ping=False, days=days)
+        res = anilist_cache._fetch_from_anilist_script(days=days)
         if res.get('success') and isinstance(res.get('output'), str):
             try:
                 parsed = json.loads(res['output'])
@@ -141,16 +148,19 @@ def get_anilist_releases_with_cache(force_refresh, delete_cache, is_cache_disabl
                 logging.debug(f"[AniList] Output is not valid JSON: {e}")
         return res
 
-    offsets = full_cache.get("offsets", {})
+    offsets = full_cache.get("offsets")
+    if not isinstance(offsets, dict):
+        offsets = {}
     day_key = str(days)
-    day_cache = offsets.get(day_key)
+    raw_day_cache = offsets.get(day_key)
+    day_cache = raw_day_cache if isinstance(raw_day_cache, dict) else None
 
     def perform_full_fetch_and_cache(target_days):
         if target_days == 0:
             send_message_func({"log": {"text": "[AniList]: Fetching fresh data from API...", "type": "info"}})
 
-        res = anilist_cache._fetch_from_anilist_script(is_ping=False, days=target_days)
-        if res['success']:
+        res = anilist_cache._fetch_from_anilist_script(days=target_days)
+        if res.get('success'):
             try:
                 parsed_data = json.loads(res['output'])
                 raw_schedules = parsed_data.pop('raw_schedules_for_cache', []) if isinstance(parsed_data, dict) else []
@@ -169,35 +179,42 @@ def get_anilist_releases_with_cache(force_refresh, delete_cache, is_cache_disabl
                 logging.error(f"Failed to process AniList fetch for cache: {e}")
         return res
 
-    is_today_expired = False
-    if day_cache:
-        is_expired_by_timer = (now - day_cache['timestamp'] > anilist_cache.CACHE_DURATION_S)
-        next_airing_at = day_cache['data'].get('next_airing_at')
-        is_expired_by_release = (day_key == "0" and next_airing_at and now > next_airing_at)
-
-        if is_expired_by_timer or is_expired_by_release or force_refresh:
-            if day_key == "0":
-                is_today_expired = True
-                if is_expired_by_timer:
-                    logging.info("AniList Cache: Today expired by timer.")
-                if is_expired_by_release:
-                    send_message_func({"log": {"text": "[AniList]: New episode aired. Refreshing...", "type": "info"}})
-            else:
-                logging.info(f"AniList Cache: Offset {days} expired by timer.")
-            anilist_cache._update_cache_atomic(day_key, remove=True)
-            offsets.pop(day_key, None)
+    if day_cache is not None:
+        cached_ts = day_cache.get('timestamp', 0)
+        cached_data = day_cache.get('data')
+        if not isinstance(cached_ts, (int, float)) or isinstance(cached_ts, bool) or not isinstance(cached_data, dict):
             day_cache = None
+        else:
+            is_expired_by_timer = (now - cached_ts > anilist_cache.CACHE_DURATION_S)
+            next_airing_at = cached_data.get('next_airing_at')
+            is_expired_by_release = (
+                day_key == "0"
+                and isinstance(next_airing_at, (int, float))
+                and not isinstance(next_airing_at, bool)
+                and now > next_airing_at
+            )
 
-    if not force_refresh and day_cache:
-        if day_key != "0" or not is_today_expired:
-            if now - LAST_ANILIST_FRESH_LOG_TIME > 300:
-                send_message_func({"log": {"text": f"[AniList]: Loaded from local cache (Day Offset: {days}).", "type": "info"}})
-                LAST_ANILIST_FRESH_LOG_TIME = now
-            return {"success": True, "output": day_cache['data']}
+            if is_expired_by_timer or is_expired_by_release or force_refresh:
+                if day_key == "0":
+                    if is_expired_by_timer:
+                        logging.info("AniList Cache: Today expired by timer.")
+                    if is_expired_by_release:
+                        send_message_func({"log": {"text": "[AniList]: New episode aired. Refreshing...", "type": "info"}})
+                else:
+                    logging.info(f"AniList Cache: Offset {days} expired by timer.")
+                anilist_cache._update_cache_atomic(day_key, remove=True)
+                offsets.pop(day_key, None)
+                day_cache = None
+
+    if not force_refresh and day_cache is not None:
+        if now - LAST_ANILIST_FRESH_LOG_TIME > 300:
+            send_message_func({"log": {"text": f"[AniList]: Loaded from local cache (Day Offset: {days}).", "type": "info"}})
+            LAST_ANILIST_FRESH_LOG_TIME = now
+        return {"success": True, "output": day_cache.get('data')}
 
     logging.info(f"AniList Cache: Fetching fresh data for offset {days}.")
     res = perform_full_fetch_and_cache(days)
-    if res['success'] and isinstance(res['output'], str):
+    if res.get('success') and isinstance(res.get('output'), str):
         try:
             res['output'] = json.loads(res['output'])
         except (json.JSONDecodeError, ValueError) as e:

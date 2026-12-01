@@ -11,6 +11,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 	MPV.MpvController = class MpvController {
 		constructor() {
 			this.isTearingDown = false;
+			this._isInitializing = false;
 			this.tabId = null;
 			this.observedFolderKey = null; // Key for the currently watched folder bucket
 			this.preFullscreenPosition = null;
@@ -36,7 +37,11 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				onNavigation: (url) => this._handleNavigation(url),
 				onMutation: () => this._handleDomMutation(),
 				onValidate: () => {
-					if (!document.getElementById("m3u8-controller-host")) {
+					if (this._isInitializing || this.isTearingDown) return;
+					if (
+						!document.getElementById("m3u8-controller-host") ||
+						!document.getElementById("mpv-organizer-host-styles")
+					) {
 						this._recoverFromHostRemoval();
 					}
 				},
@@ -93,12 +98,19 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 					// 4. Render Playlist
 					const playlistToRender = req.playlist;
 					if (playlistToRender) {
-						this._lastPlaylistFingerprint = this._getPlaylistFingerprint(playlistToRender);
+						const completedIds = req.completedIds || [];
+						this._lastPlaylistFingerprint =
+							completedIds.length > 0
+								? ""
+								: this._getPlaylistFingerprint(
+										playlistToRender,
+										req.folderId || currentFolderId || "",
+									);
 						this.playlistUI?.render(
 							playlistToRender,
 							req.lastPlayedId || this.state.state.lastPlayedId,
 							req.isFolderActive ?? this.state.state.isFolderActive,
-							req.completedIds || []
+							completedIds,
 						);
 					} else {
 						// Payload-less signal: fetch fresh data (usually from storage)
@@ -171,44 +183,8 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				},
 				show_confirmation: (req, send) =>
 					this._handleAsyncConfirmation(req, send),
-				show_clear_confirmation: async (req) => {
-					let message = "";
-					
-					if (req.scope === "all") {
-						message = `MPV finished naturally. Clear the entire folder "${req.folderId}"?`;
-					} else {
-						let scopeText = "";
-						if (req.titles && req.titles.length > 0) {
-							// List all titles in separate lanes (even if only one)
-							scopeText = "\n" + req.titles.map(t => ` • "${t}"`).join("\n");
-						} else {
-							scopeText = req.count > 1 ? `${req.count} items` : "item";
-						}
-						message = `MPV finished naturally. Clear ${scopeText}\nin "${req.folderId}"?`;
-					}
-					
-					// Add Live Warning Footer if applicable
-					// Only show if the folder is active, live removal is enabled, AND we aren't already quitting MPV
-					if (this.state.state.isFolderActive && this.state.state.settings.liveRemoval && !req.isQuitting) {
-						message += "\n\n(This will also remove them from the running MPV instance)";
-					}
-					
-					const result = await this.showStackedClearConfirmation(req.folderId, message, req);
-					
-					if (result !== null) { 
-						// result is either the final request data (confirmed) or false (cancelled)
-						const confirmed = result !== false;
-						const finalReq = confirmed ? result : req;
-
-						this.bridge.send("confirm_clear_playlist", null, {
-							confirmed,
-							folderId: finalReq.folderId,
-							playedIds: finalReq.playedIds,
-							sessionIds: finalReq.sessionIds,
-							scope: finalReq.scope,
-						});
-					}
-				},
+				show_clear_confirmation: (req) =>
+					this.view.handleShowClearConfirmation(req),
 				set_minimized_state: (req, send) => {
 					if (req.domain && req.domain !== window.location.hostname) {
 						if (send) send({ success: true });
@@ -319,7 +295,10 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 					const currentFolderId = this.ui.shadowRoot?.getElementById("folder-select")?.value;
 					
 					if (newFolderData && currentFolderId) {
-						const newFingerprint = this._getPlaylistFingerprint(newFolderData.playlist);
+						const newFingerprint = this._getPlaylistFingerprint(
+							newFolderData.playlist,
+							currentFolderId,
+						);
 						const hasStructuralChange = newFingerprint !== this._lastPlaylistFingerprint;
 						const hasHighlightChange = newFolderData.lastPlayedId !== this.state.state.lastPlayedId;
 
@@ -354,13 +333,19 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			}
 		}
 
-		_getPlaylistFingerprint(playlist) {
+		_getPlaylistFingerprint(playlist, folderId = "") {
 			if (!playlist || !Array.isArray(playlist)) return "";
-			// A fingerprint consists of the count and the ordered sequence of IDs + watch status.
-			// This detects additions, removals, reorders, and status changes as a fallback for IPC.
-			return `${playlist.length}:` + playlist.map(item => 
-				`${item.id}:${!!item.watched}:${!!item.markedAsWatched}`
-			).join(",");
+			// A fingerprint consists of the folderId, count, and ordered sequence of IDs + title + watch status.
+			// This detects additions, removals, reorders, title upgrades, and status changes as a fallback for IPC.
+			return (
+				`${folderId}|${playlist.length}:` +
+				playlist
+					.map(
+						(item) =>
+							`${item.id}:${item.title ?? ""}:${!!item.watched}:${!!item.markedAsWatched}`,
+					)
+					.join(",")
+			);
 		}
 
 		_initTaskObservation() {
@@ -401,125 +386,131 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			}
 			if (!isTopFrame || !this.checkContext()) return;
 
-			// Revive state & modules if re-initializing after teardown()
-			this.isTearingDown = false;
-			this._initialStateApplied = false;
-			this._lastUpdateHash = "";
-			if (this.bridge) this.bridge.isDestroyed = false;
-			if (this.state) this.state.isDestroyed = false;
-			if (this.nav) {
-				if (this.nav.observer || this.nav.pollInterval) {
-					this.nav.destroy();
-				}
-				this.nav.isDestroyed = false;
-			}
-
-			// Setup message listener before awaiting get_ui_preferences so ping succeeds
-			if (this.messageListener) {
-				try {
-					chrome.runtime?.onMessage?.removeListener(this.messageListener);
-				} catch (e) {
-					console.debug("[MPV Controller] Chrome API call failed:", e?.message || e);
-				}
-			}
-			this.messageListener = (req, sender, send) =>
-				this.handleMessage(req, sender, send);
-			if (this.checkContext() && chrome.runtime?.onMessage) {
-				try {
-					chrome.runtime.onMessage.addListener(this.messageListener);
-				} catch (e) {
-					console.debug("[MPV Controller] Chrome API call failed:", e?.message || e);
-				}
-			}
-
-			const initialPrefs = await this.bridge.send("get_ui_preferences");
-			if (this.isTearingDown || !this.checkContext()) return;
-			const restrictedDomains =
-				initialPrefs?.preferences?.restrictedDomains || [];
-			const currentHostname = window.location.hostname;
-
-			const isRestricted = restrictedDomains.some(
-				(domain) =>
-					currentHostname === domain || currentHostname.endsWith("." + domain),
-			);
-
-			if (isRestricted) {
-				this.teardown();
-				return;
-			}
-
-			if (!this._storageListener) this._initStorageObservation();
-			if (!this._taskListener) this._initTaskObservation();
-			if (!this.playbackUnsubscribe) this._initPlaybackSubscription();
-
-			window.mpvControllerInitialized = true;
-
-			// 1. Prepare UI
-			this.ui.createAndInjectUi();
-
-			// 2. Initialize UI Components
-			this.playlistUI = new MPV.PlaylistUI(this, this.ui);
-			this.anilistUI = new MPV.AniListUI(this, this.ui);
-
-			this.playlistUI.bindEvents();
-			this.anilistUI.bindEvents();
-			this._bindControllerEvents();
-
-			// Check for any active tasks now that the UI shadowRoot exists
-			if (this.checkContext() && chrome.storage?.local) {
-				try {
-					chrome.storage.local.get("mpv_active_tasks", (data) => {
-						if (!this.isTearingDown && data?.mpv_active_tasks) {
-							this._updateTaskUI(data.mpv_active_tasks);
-						}
-					});
-				} catch (e) {
-					console.debug("[MPV Controller] Chrome API call failed:", e?.message || e);
-				}
-			}
-
-			// 3. Start Observation Modules
-			this.nav.init();
-			this._reportCurrentUrl();
-			this._startHeartbeat();
-
-			// 4. Initial Sync
-			await this.applyInitialState();
-			if (this.isTearingDown || !this.checkContext()) return;
-			this._initialStateApplied = true;
-			await this.updateFolderDropdowns();
-			if (this.isTearingDown || !this.checkContext()) return;
-
-			await this.bridge.send("content_script_init");
-			if (this.isTearingDown || !this.checkContext()) return;
-
-			// 5. Fullscreen & Visibility Watchdog
-			this._initFullscreenSettleCheck();
-			this._startVisualWatchdog();
-
-			// 6. Global Event Listeners
-			if (this.focusListener) {
-				window.removeEventListener("focus", this.focusListener);
-			}
-			this.focusListener = this._safeWrap(() => {
-				// Proactively refresh status when tab gains focus
-				this.refreshPlaylist();
-			});
-			window.addEventListener("focus", this.focusListener);
-
-			if (this.visibilityChangeListener) {
-				document.removeEventListener("visibilitychange", this.visibilityChangeListener);
-			}
-			this.visibilityChangeListener = this._safeWrap(() => {
-				if (document.visibilityState === "visible") {
-					if (this._isPlaylistDirty) {
-						this.refreshPlaylist();
-						this._isPlaylistDirty = false;
+			this._isInitializing = true;
+			try {
+				// Revive state & modules if re-initializing after teardown()
+				this.isTearingDown = false;
+				this._initialStateApplied = false;
+				this._lastUpdateHash = "";
+				if (this.bridge) this.bridge.isDestroyed = false;
+				if (this.state) this.state.isDestroyed = false;
+				if (this.nav) {
+					if (this.nav.observer || this.nav.pollInterval) {
+						this.nav.destroy();
 					}
-					MPV.playbackStateManager.requestSync();
+					this.nav.isDestroyed = false;
 				}
-			});
-			document.addEventListener("visibilitychange", this.visibilityChangeListener);
+
+				// Setup message listener before awaiting get_ui_preferences so ping succeeds
+				if (this.messageListener) {
+					try {
+						chrome.runtime?.onMessage?.removeListener(this.messageListener);
+					} catch (e) {
+						console.debug("[MPV Controller] Chrome API call failed:", e?.message || e);
+					}
+				}
+				this.messageListener = (req, sender, send) =>
+					this.handleMessage(req, sender, send);
+				if (this.checkContext() && chrome.runtime?.onMessage) {
+					try {
+						chrome.runtime.onMessage.addListener(this.messageListener);
+					} catch (e) {
+						console.debug("[MPV Controller] Chrome API call failed:", e?.message || e);
+					}
+				}
+
+				const initialPrefs = await this.bridge.send("get_ui_preferences");
+				if (this.isTearingDown || !this.checkContext()) return;
+				const restrictedDomains =
+					initialPrefs?.preferences?.restrictedDomains || [];
+				const currentHostname = window.location.hostname;
+
+				const isRestricted = restrictedDomains.some(
+					(domain) =>
+						currentHostname === domain || currentHostname.endsWith("." + domain),
+				);
+
+				if (isRestricted) {
+					MPV.playbackStateManager?.destroy?.();
+					this.teardown();
+					return;
+				}
+
+				if (!this._storageListener) this._initStorageObservation();
+				if (!this._taskListener) this._initTaskObservation();
+				if (!this.playbackUnsubscribe) this._initPlaybackSubscription();
+
+				window.mpvControllerInitialized = true;
+
+				// 1. Prepare UI
+				this.ui.createAndInjectUi();
+
+				// 2. Initialize UI Components
+				this.playlistUI = new MPV.PlaylistUI(this, this.ui);
+				this.anilistUI = new MPV.AniListUI(this, this.ui);
+
+				this.playlistUI.bindEvents();
+				this.anilistUI.bindEvents();
+				this._bindControllerEvents();
+
+				// Check for any active tasks now that the UI shadowRoot exists
+				if (this.checkContext() && chrome.storage?.local) {
+					try {
+						chrome.storage.local.get("mpv_active_tasks", (data) => {
+							if (!this.isTearingDown && data?.mpv_active_tasks) {
+								this._updateTaskUI(data.mpv_active_tasks);
+							}
+						});
+					} catch (e) {
+						console.debug("[MPV Controller] Chrome API call failed:", e?.message || e);
+					}
+				}
+
+				// 3. Start Observation Modules
+				this.nav.init();
+				this._reportCurrentUrl();
+				this._startHeartbeat();
+
+				// 4. Initial Sync
+				await this.applyInitialState();
+				if (this.isTearingDown || !this.checkContext()) return;
+				this._initialStateApplied = true;
+				await this.updateFolderDropdowns();
+				if (this.isTearingDown || !this.checkContext()) return;
+
+				await this.bridge.send("content_script_init");
+				if (this.isTearingDown || !this.checkContext()) return;
+
+				// 5. Fullscreen & Visibility Watchdog
+				this._initFullscreenSettleCheck();
+				this._startVisualWatchdog();
+
+				// 6. Global Event Listeners
+				if (this.focusListener) {
+					window.removeEventListener("focus", this.focusListener);
+				}
+				this.focusListener = this._safeWrap(() => {
+					// Proactively refresh status when tab gains focus
+					this.refreshPlaylist();
+				});
+				window.addEventListener("focus", this.focusListener);
+
+				if (this.visibilityChangeListener) {
+					document.removeEventListener("visibilitychange", this.visibilityChangeListener);
+				}
+				this.visibilityChangeListener = this._safeWrap(() => {
+					if (document.visibilityState === "visible") {
+						if (this._isPlaylistDirty) {
+							this.refreshPlaylist();
+							this._isPlaylistDirty = false;
+						}
+						MPV.playbackStateManager.requestSync();
+					}
+				});
+				document.addEventListener("visibilitychange", this.visibilityChangeListener);
+			} finally {
+				this._isInitializing = false;
+			}
 		}
 
 		handleMessage(request, sender, sendResponse) {
@@ -580,6 +571,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			this.nav.destroy();
 			this.timers?.destroy();
 			if (this.resizeListener) {
+				this.resizeListener.cancel?.();
 				window.removeEventListener("resize", this.resizeListener);
 				this.resizeListener = null;
 			}
@@ -601,6 +593,10 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			if (this.anilistUI?.destroy) this.anilistUI.destroy();
 			if (this.draggableController) this.draggableController.destroy();
 			if (this.draggableMinimized) this.draggableMinimized.destroy();
+			if (window.mpvJanitorInstance?.destroy) {
+				window.mpvJanitorInstance.destroy();
+				window.mpvJanitorInstance = null;
+			}
 			window.mpvControllerInitialized = false;
 			if (this.messageListener) {
 				try {
@@ -713,7 +709,11 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		}
 
 		_handleDomMutation() {
-			if (!document.getElementById("m3u8-controller-host")) {
+			if (this._isInitializing || this.isTearingDown) return;
+			if (
+				!document.getElementById("m3u8-controller-host") ||
+				!document.getElementById("mpv-organizer-host-styles")
+			) {
 				this._recoverFromHostRemoval();
 				return;
 			}

@@ -150,17 +150,28 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 
 			// 4. AniList State
 			if (c.anilistUI) {
-				if (
+				c.anilistUI.isEnabled = state.settings.enableAnilistIntegration ?? true;
+				c.anilistUI.isLocked = state.settings.lockAnilistPanel ?? false;
+				c.anilistUI.forceAttached = state.settings.forcePanelAttached ?? false;
+				c.anilistUI.attachOnOpen = state.settings.anilistAttachOnOpen ?? true;
+				c.anilistUI.updateDynamicStyles();
+
+				const shouldShowAnilist =
 					!c.suppressedByWatchdog &&
-					c.anilistUI.panelHost.style.display === "none" &&
-					state.anilistVisible
+					c.anilistUI.isEnabled &&
+					Boolean(state.anilistVisible) &&
+					!(c.anilistUI.forceAttached && state.minimized);
+
+				if (
+					shouldShowAnilist &&
+					c.anilistUI.panelHost?.style?.display === "none"
 				) {
-					c.anilistUI.toggleVisibility(true, false);
+					c.anilistUI.toggleVisibility(true, false, false);
 				} else if (
-					c.anilistUI.panelHost.style.display !== "none" &&
-					!state.anilistVisible
+					!shouldShowAnilist &&
+					c.anilistUI.panelHost?.style?.display !== "none"
 				) {
-					c.anilistUI.toggleVisibility(false, false);
+					c.anilistUI.toggleVisibility(false, false, false);
 				}
 
 				if (c.anilistUI.panelHost) {
@@ -179,12 +190,6 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 						`${effectiveHeight}px`,
 					);
 				}
-
-				c.anilistUI.isEnabled = state.settings.enableAnilistIntegration;
-				c.anilistUI.isLocked = state.settings.lockAnilistPanel;
-				c.anilistUI.forceAttached = state.settings.forcePanelAttached;
-				c.anilistUI.attachOnOpen = state.settings.anilistAttachOnOpen ?? true;
-				c.anilistUI.updateDynamicStyles();
 			}
 
 			// 5. Log Filters
@@ -293,22 +298,27 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				}
 
 				if (c.anilistUI) {
-					if (prefs.anilistPanelPosition) {
+					c.anilistUI.isLocked = prefs.lockAnilistPanel ?? false;
+					c.anilistUI.forceAttached = prefs.forcePanelAttached ?? false;
+					c.anilistUI.attachOnOpen = prefs.anilistAttachOnOpen ?? true;
+					c.anilistUI.isEnabled = prefs.enableAnilistIntegration ?? true;
+
+					if (
+						prefs.anilistPanelPosition &&
+						!c.anilistUI.attachOnOpen &&
+						!c.anilistUI.forceAttached
+					) {
 						Object.assign(
 							c.anilistUI.panelHost.style,
 							prefs.anilistPanelPosition,
 						);
 						c.anilistUI.isManuallyPositioned = true;
+					} else {
+						c.anilistUI.isManuallyPositioned = false;
 					}
 					if (prefs.anilistPanelSize) {
 						Object.assign(c.anilistUI.panelHost.style, prefs.anilistPanelSize);
 					}
-
-					c.anilistUI.isLocked = prefs.lockAnilistPanel ?? false;
-					c.anilistUI.forceAttached = prefs.forcePanelAttached ?? false;
-					c.anilistUI.attachOnOpen = prefs.anilistAttachOnOpen ?? true;
-					c.anilistUI.isEnabled = prefs.enableAnilistIntegration ?? true;
-					c.anilistUI.toggleVisibility(c.state.state.anilistVisible, false);
 				}
 
 				if (c.ui.minimizedHost && prefs.minimizedStubPosition) {
@@ -393,13 +403,16 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			if (!c.ui.shadowRoot) return;
 			const full = c.ui.shadowRoot.getElementById("folder-select");
 			if (full && full.value !== req.folderId) {
-				if (c.playlistUI) c.playlistUI.isSmartSyncPending = false;
+				c.playlistUI?.resetInteractiveModes?.();
 				full.value = req.folderId;
 				const compact = c.ui.shadowRoot.getElementById("compact-folder-select");
 				if (compact) compact.value = req.folderId;
 				c._updateFolderSubscription(req.folderId);
 				if (req.playlist) {
-					c._lastPlaylistFingerprint = c._getPlaylistFingerprint(req.playlist);
+					c._lastPlaylistFingerprint = c._getPlaylistFingerprint(
+						req.playlist,
+						req.folderId,
+					);
 					c.playlistUI?.render(
 						req.playlist,
 						req.lastPlayedId,
@@ -408,6 +421,51 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				} else {
 					c.refreshPlaylist();
 				}
+			}
+		}
+
+		async handleShowClearConfirmation(req) {
+			const c = this.controller;
+			let message = "";
+
+			if (req.scope === "all") {
+				message = `MPV finished naturally. Clear the entire folder "${req.folderId}"?`;
+			} else {
+				let scopeText = "";
+				if (req.titles && req.titles.length > 0) {
+					scopeText = "\n" + req.titles.map((t) => ` • "${t}"`).join("\n");
+				} else {
+					scopeText = req.count > 1 ? `${req.count} items` : "item";
+				}
+				message = `MPV finished naturally. Clear ${scopeText}\nin "${req.folderId}"?`;
+			}
+
+			if (
+				c.state.state.isFolderActive &&
+				c.state.state.settings.liveRemoval &&
+				!req.isQuitting
+			) {
+				message +=
+					"\n\n(This will also remove them from the running MPV instance)";
+			}
+
+			const result = await this.showStackedClearConfirmation(
+				req.folderId,
+				message,
+				req,
+			);
+
+			if (result !== null) {
+				const confirmed = result !== false;
+				const finalReq = confirmed ? result : req;
+
+				c.bridge.send("confirm_clear_playlist", null, {
+					confirmed,
+					folderId: finalReq.folderId,
+					playedIds: finalReq.playedIds,
+					sessionIds: finalReq.sessionIds,
+					scope: finalReq.scope,
+				});
 			}
 		}
 
@@ -528,7 +586,14 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 
 		getEffectiveAddUrl() {
 			const c = this.controller;
-			return c.state.state.detectedUrl || (this.isYouTubeWatchPage() ? window.location.href : null);
+			const rawUrl =
+				c.state.state.detectedUrl ||
+				(this.isYouTubeWatchPage() ? window.location.href : null);
+			if (!rawUrl) return null;
+			if (typeof MPV.normalizeYouTubeUrl === "function") {
+				return MPV.normalizeYouTubeUrl(rawUrl);
+			}
+			return rawUrl;
 		}
 
 		updateAddButtonState() {
@@ -568,7 +633,13 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				);
 
 				const playlist = c.playlistUI?.currentPlaylist || [];
-				const isUrlInPlaylist = playlist.some((item) => item.url === url);
+				const normalizeUrl =
+					typeof MPV.normalizeYouTubeUrl === "function"
+						? MPV.normalizeYouTubeUrl
+						: (u) => u;
+				const isUrlInPlaylist = playlist.some(
+					(item) => normalizeUrl(item.url) === url,
+				);
 				const targets = [addBtn, compactAddBtn, minimizedStub];
 
 				if (isUrlInPlaylist) {
@@ -618,7 +689,12 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 					showAnilistButtons && state.uiMode === "full" ? "flex" : "none";
 			}
 
-			if (c.anilistUI) c.anilistUI.validatePosition();
+			if (c.anilistUI) {
+				if (c.anilistUI.forceAttached) {
+					c.anilistUI.snapToController?.();
+				}
+				c.anilistUI.validatePosition?.();
+			}
 		}
 
 		addLogEntry(log) {
@@ -630,7 +706,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			const entry = document.createElement("div");
 			entry.className = `log-item log-item-${log.type || "info"}`;
 
-			let logText = log.text;
+			let logText = String(log?.text ?? "");
 
 			if (c.playlistUI?.currentPlaylist) {
 				const uuidPattern =
@@ -640,9 +716,9 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 					const id = match[0];
 					const item = c.playlistUI.currentPlaylist.find((i) => i.id === id);
 					if (item && item.title) {
-						logText = logText.replace(id, `'[${item.title}]'`);
+						logText = logText.replace(id, () => `'[${item.title}]'`);
 					} else {
-						logText = logText.replace(id, id.substring(0, 8));
+						logText = logText.replace(id, () => id.substring(0, 8));
 					}
 				}
 			}
@@ -667,6 +743,13 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			entry.append(timeSpan, " ", textSpan);
 
 			container.appendChild(entry);
+			const MAX_LOG_ITEMS = 200;
+			while (
+				container.childElementCount > MAX_LOG_ITEMS &&
+				container.firstElementChild
+			) {
+				container.firstElementChild.remove();
+			}
 			container.scrollTop = container.scrollHeight;
 		}
 
@@ -678,8 +761,10 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				return;
 			}
 
-			const maxX = window.innerWidth - host.offsetWidth;
-			const maxY = window.innerHeight - host.offsetHeight;
+			const vw = document.documentElement?.clientWidth || window.innerWidth;
+			const vh = document.documentElement?.clientHeight || window.innerHeight;
+			const maxX = vw - host.offsetWidth;
+			const maxY = vh - host.offsetHeight;
 			const isOffScreen = host.offsetLeft > maxX || host.offsetTop > maxY;
 
 			if (isOffScreen) {
@@ -702,12 +787,16 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		_validateAndRepositionHost(host, prefKey) {
 			if (!host || host.style.display === "none") return;
 
-			requestAnimationFrame(() => {
+			const schedule =
+				typeof requestAnimationFrame === "function"
+					? requestAnimationFrame
+					: (fn) => fn();
+			schedule(() => {
 				const rect = host.getBoundingClientRect();
 				if (rect.width === 0 || rect.height === 0) return;
 
-				const vw = window.innerWidth;
-				const vh = window.innerHeight;
+				const vw = document.documentElement?.clientWidth || window.innerWidth;
+				const vh = document.documentElement?.clientHeight || window.innerHeight;
 				let newLeft = rect.left;
 				let newTop = rect.top;
 				let changed = false;
@@ -771,6 +860,9 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		}
 
 		handleGlobalKeydown(e) {
+			if (document.getElementById("mpv-page-level-modal-host")) {
+				return;
+			}
 			if (document.getElementById("movie_player")?.dataset?.shinkuWheelKey === "1") {
 				return;
 			}

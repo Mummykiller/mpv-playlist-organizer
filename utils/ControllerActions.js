@@ -10,6 +10,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 	MPV.ControllerActions = class ControllerActions {
 		constructor(controller) {
 			this.controller = controller;
+			this._refreshSeqId = 0;
 		}
 
 		/**
@@ -59,6 +60,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 
 		refreshPlaylist(targetLastPlayed, targetIsActive, targetIsPaused, targetNeedsAppend, completedIds = []) {
 			const c = this.controller;
+			const seqId = ++this._refreshSeqId;
 			const folderId = c.ui.shadowRoot?.getElementById("folder-select")?.value;
 
 			if (folderId) {
@@ -68,62 +70,74 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				const folderKey = `mpv_folder_data_${folderId}`;
 				try {
 					chrome.storage.local.get([folderKey, "active_playback_state"], (result) => {
-						if (c.isTearingDown || !c.checkContext() || !result) return;
-					const folderData = result[folderKey] || { playlist: [], lastPlayedId: null };
-					const pbState = result.active_playback_state || {};
-					const list = folderData.playlist || [];
-					const isFolderMatch = pbState.folderId && folderId && pbState.folderId.toLowerCase() === folderId.toLowerCase();
-					let computedNeedsAppend = targetNeedsAppend !== undefined
-						? targetNeedsAppend
-						: (isFolderMatch ? pbState.needsAppend : false);
+						if (chrome.runtime?.lastError) {
+							console.debug("[MPV ControllerActions] storage.local.get error:", chrome.runtime.lastError.message);
+							return;
+						}
+						if (
+							c.isTearingDown ||
+							!c.checkContext() ||
+							!result ||
+							seqId !== this._refreshSeqId ||
+							c.ui.shadowRoot?.getElementById("folder-select")?.value !== folderId
+						) {
+							return;
+						}
+						const folderData = result[folderKey] || { playlist: [], lastPlayedId: null };
+						const pbState = result.active_playback_state || {};
+						const list = folderData.playlist || [];
+						const isFolderMatch = pbState.folderId && folderId && pbState.folderId.toLowerCase() === folderId.toLowerCase();
+						let computedNeedsAppend = targetNeedsAppend !== undefined
+							? targetNeedsAppend
+							: (isFolderMatch ? pbState.needsAppend : false);
 
-					if (targetNeedsAppend === undefined && isFolderMatch && pbState.isRunning && Array.isArray(pbState.sessionIds)) {
-						const sessionIdsSet = new Set(pbState.sessionIds);
-						computedNeedsAppend = list.some(item => !sessionIdsSet.has(item.id));
-					}
+						if (targetNeedsAppend === undefined && isFolderMatch && pbState.isRunning && Array.isArray(pbState.sessionIds)) {
+							const sessionIdsSet = new Set(pbState.sessionIds);
+							computedNeedsAppend = list.some(item => !sessionIdsSet.has(item.id));
+						}
 
-					const isThisFolderActive = isFolderMatch && (targetIsActive !== undefined ? targetIsActive : pbState.isRunning);
-					const isThisFolderPaused = isFolderMatch && (targetIsPaused !== undefined ? targetIsPaused : pbState.isPaused);
+						const isThisFolderActive = isFolderMatch && (targetIsActive !== undefined ? targetIsActive : pbState.isRunning);
+						const isThisFolderPaused = isFolderMatch && (targetIsPaused !== undefined ? targetIsPaused : pbState.isPaused);
 
-					// 1. Update Unified Manager State (only if target is active or folder matches active session)
-					if (isFolderMatch || targetIsActive !== undefined) {
-						MPV.playbackStateManager.update({
-							folderId: folderId,
-							lastPlayedId: targetLastPlayed || folderData.lastPlayedId || (isFolderMatch ? pbState.lastPlayedId : null),
-							isRunning: targetIsActive !== undefined ? targetIsActive : (isFolderMatch ? pbState.isRunning : false),
-							isPaused: targetIsPaused !== undefined ? targetIsPaused : (isFolderMatch ? pbState.isPaused : false),
-							needsAppend: computedNeedsAppend,
-							sessionIds: isFolderMatch ? pbState.sessionIds : [],
-						});
-					}
+						// 1. Update Unified Manager State (only if target is active or folder matches active session)
+						if (isFolderMatch || targetIsActive !== undefined) {
+							MPV.playbackStateManager.update({
+								folderId: folderId,
+								lastPlayedId: targetLastPlayed || folderData.lastPlayedId || (isFolderMatch ? pbState.lastPlayedId : null),
+								isRunning: targetIsActive !== undefined ? targetIsActive : (isFolderMatch ? pbState.isRunning : false),
+								isPaused: targetIsPaused !== undefined ? targetIsPaused : (isFolderMatch ? pbState.isPaused : false),
+								needsAppend: computedNeedsAppend,
+								sessionIds: isFolderMatch ? pbState.sessionIds : [],
+							});
+						}
 
-					// Update local controller state and play button visual directly for this folder
-					c.state.update({
-						isFolderActive: !!isThisFolderActive,
-						lastPlayedId: targetLastPlayed || folderData.lastPlayedId || null,
-					}, true);
-					this.setPlaybackActive(!!isThisFolderActive, isThisFolderActive ? computedNeedsAppend : false, !!isThisFolderPaused);
+						// Update local controller state and play button visual directly for this folder
+						c.state.update({
+							isFolderActive: !!isThisFolderActive,
+							lastPlayedId: targetLastPlayed || folderData.lastPlayedId || null,
+						}, true);
+						this.setPlaybackActive(!!isThisFolderActive, isThisFolderActive ? computedNeedsAppend : false, !!isThisFolderPaused);
 
-					// 2. Structural Check: Only re-render if fingerprint changed or completed items need to be hidden
-					const newFingerprint = c._getPlaylistFingerprint(list);
-					if (newFingerprint !== c._lastPlaylistFingerprint || completedIds.length > 0) {
-						c._lastPlaylistFingerprint = newFingerprint;
-						c.playlistUI?.render(
-							list,
-							c.state.state.lastPlayedId,
-							c.state.state.isFolderActive,
-							completedIds
-						);
-					} else {
-						// Surgical highlight update
-						c.playlistUI?.syncActiveHighlight(
-							c.state.state.lastPlayedId,
-							c.state.state.isFolderActive
-						);
-					}
+						// 2. Structural Check: Only re-render if fingerprint changed or completed items need to be hidden
+						const newFingerprint = c._getPlaylistFingerprint(list, folderId);
+						if (newFingerprint !== c._lastPlaylistFingerprint || completedIds.length > 0) {
+							c._lastPlaylistFingerprint = completedIds.length > 0 ? "" : newFingerprint;
+							c.playlistUI?.render(
+								list,
+								c.state.state.lastPlayedId,
+								c.state.state.isFolderActive,
+								completedIds
+							);
+						} else {
+							// Surgical highlight update
+							c.playlistUI?.syncActiveHighlight(
+								c.state.state.lastPlayedId,
+								c.state.state.isFolderActive
+							);
+						}
 
-					// 3. Sync Add Button State
-					c.updateAddButtonState();
+						// 3. Sync Add Button State
+						c.updateAddButtonState();
 					});
 				} catch (e) {
 					console.debug("[MPV ControllerActions] storage.local.get failed:", e?.message || e);
@@ -283,6 +297,13 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			const folderId = c.ui.shadowRoot?.getElementById("folder-select")?.value;
 			if (!folderId) return;
 
+			if (c.playlistUI) {
+				c.playlistUI.cancelPendingLiveReorder?.();
+				c.playlistUI.isPickStartModeActive = false;
+				c.playlistUI.isSelectionModeActive = false;
+				c.playlistUI._refreshQuickActionsBar?.();
+			}
+
 			// Stage 2: Sync to MPV (if already glowing)
 			if (c.playlistUI?.isSmartSyncPending || btn?.classList?.contains("smart-sync-pending")) {
 				const itemIds = c.playlistUI?.currentPlaylist?.map(item => item.id);
@@ -336,6 +357,10 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 
 		sendCommandToBackground(action, folderId, data = {}) {
 			const c = this.controller;
+
+			if (["add", "clear", "remove_item"].includes(action)) {
+				c.playlistUI?.cancelPendingLiveReorder?.();
+			}
 
 			const interfaceMap = {
 				play: () => MPV.MpvInterface.play(folderId, data),
@@ -592,13 +617,17 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 						}
 
 						if (targetFolderId) {
-							const result = await c.bridge.send("add", targetFolderId, {
-								data: c.pageScraper.scrapePageDetails(urlToUse),
-							});
 							c.addLogEntry({
 								text: `[Content]: Adding detected stream via minimized stub...`,
 								type: "info",
 							});
+							const result = await this.sendCommandToBackground(
+								"add",
+								targetFolderId,
+								{
+									data: c.pageScraper.scrapePageDetails(urlToUse),
+								},
+							);
 							if (result?.success) this.refreshPlaylist();
 						} else {
 							console.warn("[Stub Click] Could not determine target folder.");
@@ -630,9 +659,17 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				c.draggableController = new MPV.Draggable(c.ui.controllerHost, banner, {
 					dragButton: 0,
 					onDragStart: () => !c.state.state.pinned,
-					onDragMove: () => c.updateAdaptiveElements(),
+					onDragMove: () => {
+						if (c.anilistUI?.forceAttached) {
+							c.anilistUI.snapToController();
+						}
+						c.updateAdaptiveElements();
+					},
 					onDragEnd: (e, pos) => {
 						c.preResizePosition = null;
+						if (c.anilistUI?.forceAttached) {
+							c.anilistUI.snapToController();
+						}
 						c.savePreference({ position: pos }).then(() => {
 							this.refreshPlaylist();
 						});

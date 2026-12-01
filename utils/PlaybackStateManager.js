@@ -136,8 +136,18 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			const oldStatus = this.state.status;
 			
 			// 1. Handle folder and ID tracking
-			if (newData.folderId) this.state.folderId = newData.folderId;
-			if (newData.lastPlayedId) this.state.lastPlayedId = newData.lastPlayedId;
+			if (newData.folderId) {
+				const switchedFolder =
+					Boolean(this.state.folderId) &&
+					this.state.folderId.toLowerCase() !== newData.folderId.toLowerCase();
+				this.state.folderId = newData.folderId;
+				if (switchedFolder && !newData.lastPlayedId) {
+					this.state.lastPlayedId = null;
+				}
+			}
+			if (newData.lastPlayedId !== undefined) {
+				this.state.lastPlayedId = newData.lastPlayedId;
+			}
 			if (Array.isArray(newData.sessionIds)) this.state.sessionIds = newData.sessionIds;
 			if (newData.needsAppend !== undefined) this.state.needsAppend = newData.needsAppend;
 			if (newData.isClosing !== undefined) this.state.isClosing = newData.isClosing;

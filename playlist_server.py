@@ -13,6 +13,7 @@ from utils.cli_base import BaseCLI, setup_script_env
 from utils.ipc_utils import is_pid_running
 
 setup_script_env()
+INITIAL_PPID = os.getppid()
 
 class ThreadedPlaylistServer(http.server.ThreadingHTTPServer):
     """
@@ -57,7 +58,10 @@ class PlaylistHandler(http.server.BaseHTTPRequestHandler):
             logging.warning("[PY][SEC] Blocked request because MPV_PLAYLIST_TOKEN is not configured.")
             return
 
-        if not provided_token or not hmac.compare_digest(str(provided_token), str(secret_token)):
+        if not provided_token or not hmac.compare_digest(
+            str(provided_token).encode("utf-8", "surrogateescape"),
+            str(secret_token).encode("utf-8", "surrogateescape"),
+        ):
             self.send_error(403, "Access denied: Invalid or missing token.")
             logging.warning(f"[PY][SEC] Blocked unauthorized request from {self.client_address[0]}")
             return
@@ -152,13 +156,14 @@ def start_playlist_server(start_port=0, max_port_attempts=5, m3u_file_to_serve='
 
 def suicide_watch():
     """
-    Periodically checks if the parent process is still alive.
+    Periodically checks if the initial parent process is still alive (and unchanged on POSIX).
     If not, shuts down the server and exits.
     """
-    parent_pid = os.getppid()
+    parent_pid = INITIAL_PPID
+    is_posix = os.name != "nt"
     while True:
         try:
-            if not is_pid_running(parent_pid):
+            if not is_pid_running(parent_pid) or (is_posix and os.getppid() != parent_pid):
                 logging.warning("Parent process died. Shutting down playlist server.")
                 os._exit(0)
         except OSError as e:

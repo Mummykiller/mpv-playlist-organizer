@@ -13,9 +13,7 @@ import file_io
 sys.dont_write_bytecode = True
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 
-# Constants for file patterns (used by utils/janitor.py)
-DELTA_PREFIX = "delta_"
-DELTA_EXT = ".m3u"
+# Constants for file patterns
 NATURAL_COMPLETION_FLAG = "mpv_natural_completion_"
 ID_MATCH_RE = session_ipc_ops.ID_MATCH_RE
 
@@ -33,6 +31,8 @@ class MpvSessionManager:
         self.session_generation = 0  # Monotonic token for session lifecycle races (PY-M4)
         self.create_time = None
         self.dispatched_exit_generations = set()
+        self._generation_exit_stats = {}
+        self._generation_exit_records = {}
         self.ipc_manager = None
         self.playlist_tracker = None
         self.manual_quit = False
@@ -119,6 +119,7 @@ class MpvSessionManager:
             if session_generation is not None and session_generation != self.session_generation:
                 logging.info(f"[PY][Session] Stale clear() ignored: caller generation {session_generation} != current {self.session_generation}")
                 return {}
+            target_gen = session_generation if session_generation is not None else self.session_generation
 
             if mpv_return_code is None and self.pid and ipc_utils.verify_mpv_process(self.pid, ipc_path=self.ipc_path):
                 logging.info(f"[PY][Session] Native Host exit detected. Preserving session state for verified PID {self.pid}.")
@@ -169,6 +170,13 @@ class MpvSessionManager:
         if tracker_to_stop:
             logging.info("[PY][Session] Stopping playlist tracker (background)...")
             stats = tracker_to_stop.stop_tracking(mpv_return_code=mpv_return_code)
+            if stats:
+                with self.sync_lock:
+                    self._generation_exit_stats[target_gen] = dict(stats)
+                    if len(self._generation_exit_stats) > 20:
+                        oldest = min(self._generation_exit_stats.keys())
+                        if oldest != target_gen:
+                            self._generation_exit_stats.pop(oldest, None)
 
         if ipc_to_close:
             logging.info("[PY][Session] Closing IPC manager (background)...")
@@ -265,7 +273,8 @@ class MpvSessionManager:
                 self.playlist_tracker._update_marked_as_watched(
                     item_id,
                     marked_status=marked_as_watched,
-                    watched_status=watched
+                    watched_status=watched,
+                    notify_ui=False,
                 )
                 return {"success": True}
             return {"success": True, "tracker_active": False}
@@ -278,6 +287,18 @@ class MpvSessionManager:
         """Starts a new mpv process with a playlist of URLs or an M3U."""
         logging.info(f"[PY][Session] start() called for folder '{folder_id}'")
         launch_result = {"success": False, "error": "Initialization failed"}
+        is_final_pass = kwargs.get('enriched_items_list') is not None
+
+        # Guard against concurrent launches and reset launch_cancelled only when no launch is active
+        with self.sync_lock:
+            if self._is_launching:
+                logging.warning(f"[PY][Session] Another launch is already in progress; rejecting concurrent start for '{folder_id}'.")
+                return {"success": False, "error": "Another session launch is already in progress."}
+            if not is_final_pass:
+                self.launch_cancelled = False
+            elif getattr(self, 'launch_cancelled', False):
+                logging.info(f"[PY][Session] Launch for folder '{folder_id}' aborted due to cancellation.")
+                return {"success": False, "error": "Launch cancelled."}
 
         logging.info("[PY][Session] Resolving input items for start...")
         _url_items_list, input_was_raw = self.enricher.resolve_input_items(
@@ -346,7 +367,6 @@ class MpvSessionManager:
 
         with self.sync_lock:
             logging.info("[PY][Session] start() - Entered sync_lock.")
-            is_final_pass = kwargs.get('enriched_items_list') is not None
             if getattr(self, 'launch_cancelled', False):
                 logging.info(f"[PY][Session] Launch for folder '{folder_id}' aborted due to cancellation.")
                 return {"success": False, "error": "Launch cancelled."}
@@ -382,9 +402,7 @@ class MpvSessionManager:
                     logging.info(f"Session for PID {self.pid} is confirmed dead. Clearing.")
                     action_needed = "clear"
                 elif folder_id and self.owner_folder_id and folder_id.lower() == self.owner_folder_id.lower():
-                    launch_result = session_ipc_ops.hot_swap_item(
-                        self, launch_item, folder_id, settings, _url_items_list
-                    )
+                    action_needed = "hot_swap"
                 else:
                     logging.info(f"[PY][Session] Folder mismatch (Current: {self.owner_folder_id}, Target: {folder_id}). Closing old session.")
                     if ipc_utils.is_pid_running(self.pid):
@@ -392,17 +410,21 @@ class MpvSessionManager:
                     else:
                         action_needed = "clear"
 
-            if action_needed == "clear":
-                self.clear(mpv_return_code=0)
-
-            if not launch_result.get("already_active"):
+            if action_needed != "hot_swap":
                 self._is_launching = True
                 should_launch = True
 
+        if action_needed == "hot_swap":
+            launch_result = session_ipc_ops.hot_swap_item(
+                self, launch_item, folder_id, settings, _url_items_list
+            )
+
         if should_launch:
             try:
-                if action_needed == "close":
-                    self.close()
+                if action_needed == "clear":
+                    self.clear(mpv_return_code=0)
+                elif action_needed == "close":
+                    self.close(cancel_launch=False)
 
                 with self.sync_lock:
                     if getattr(self, 'launch_cancelled', False):
@@ -466,6 +488,6 @@ class MpvSessionManager:
         logging.info(f"[PY][Session] start() finished for folder '{folder_id}'. Success: {launch_result.get('success')}")
         return self._trim_oversized_reply(launch_result)
 
-    def close(self):
+    def close(self, cancel_launch=True):
         """Closes the current mpv session gracefully via IPC, then forcefully if needed."""
-        return self.launcher.close()
+        return self.launcher.close(cancel_launch=cancel_launch)

@@ -2,10 +2,12 @@ import os
 import logging
 import platform
 import shutil
+import stat
 import sys
 import time
 import re
 import file_io
+from utils.file_lock import FileLock
 from utils.ipc_utils import IPC_DIR_LINUX, is_pid_running, IPCSocketManager
 import mpv_session
 from utils import url_analyzer, m3u_server
@@ -39,15 +41,11 @@ class Janitor:
         # mpv_cookies_PID_uuid.txt or mpv_cookies_browser_hex.txt
         cookie_re = re.compile(re.escape(url_analyzer.COOKIE_PREFIX) + r'(?:(?P<pid>\d+)_|[a-zA-Z0-9_-]+)')
 
-        # delta_PID_uuid.m3u
-        delta_re = re.compile(re.escape(mpv_session.DELTA_PREFIX) + r'(?P<pid>\d+)_')
-
         # server_PID.m3u
         server_re = re.compile(re.escape(m3u_server.SERVER_PREFIX) + r'(?P<pid>\d+)' + re.escape(m3u_server.SERVER_EXT) + r'$')
 
         PATTERNS = [
             (cookie_re, url_analyzer.COOKIE_EXT, one_day_ago),
-            (delta_re, mpv_session.DELTA_EXT, three_days_ago),
             (server_re, m3u_server.SERVER_EXT, three_days_ago)
         ]
 
@@ -68,16 +66,18 @@ class Janitor:
                     if not match:
                         continue
                     dir_path = os.path.join(volatile_base, entry)
-                    if not os.path.isdir(dir_path):
-                        continue
                     try:
+                        # Use lstat + S_ISDIR so symlinks in /dev/shm are never followed
+                        st = os.lstat(dir_path)
+                        if not stat.S_ISDIR(st.st_mode):
+                            continue
                         pid = int(match.group('pid'))
                         if is_pid_running(pid):
                             continue
-                        if os.path.getmtime(dir_path) >= one_day_ago:
+                        if st.st_mtime >= one_day_ago:
                             continue
                         if platform.system() != "Windows" and hasattr(os, "getuid"):
-                            if os.stat(dir_path).st_uid != os.getuid():
+                            if st.st_uid != os.getuid():
                                 continue
                         logging.info(f"Janitor: Removing stale volatile cookie directory: {entry}")
                         shutil.rmtree(dir_path, ignore_errors=True)
@@ -157,7 +157,7 @@ class Janitor:
             now = time.time()
             three_days_ago = now - (72 * 3600)
 
-            socket_re = re.compile(r'^mpv-socket-(?P<pid>\d+)$')
+            socket_re = re.compile(r'^mpv-socket-(?P<pid>\d+)(?:-[A-Za-z0-9_]+)?$')
             flag_re = re.compile(re.escape(mpv_session.NATURAL_COMPLETION_FLAG) + r'(?P<pid>\d+)\.flag$')
 
             try:
@@ -178,7 +178,10 @@ class Janitor:
                                         try:
                                             mpv_pid = manager.get_property("pid", timeout=0.5)
                                         finally:
-                                            manager.close()
+                                            try:
+                                                manager.close(sweep_stale=False)
+                                            except TypeError:
+                                                manager.close()
                                         if mpv_pid and is_pid_running(mpv_pid):
                                             is_socket_responsive = True
                                 except (OSError, ValueError, TimeoutError) as e:
@@ -260,27 +263,14 @@ class Janitor:
             logging.warning(f"Janitor: Error during flag cleanup: {e}")
 
     def run_startup_sweep(self):
-        """Executes a full cleanup suite on startup with concurrency protection."""
-        lock_file = os.path.join(self.data_dir, ".janitor.lock")
-        lock_acquired = False
+        """Executes a full cleanup suite on startup with OS-level FileLock concurrency protection."""
+        lock_target = os.path.join(self.data_dir, ".janitor")
         try:
-            # Simple lock: If lock file is older than 5 minutes, assume it's stale
-            if os.path.exists(lock_file) and (time.time() - os.path.getmtime(lock_file)) < 300:
-                logging.debug("Janitor: Another sweep is recently active. Skipping.")
-                return
-
-            with open(lock_file, 'w') as f:
-                f.write(str(os.getpid()))
-            lock_acquired = True
-
-            self.clean_temp_dir()
-            self.cleanup_stale_ipc()
-            self.cleanup_flags()
+            with FileLock(lock_target, timeout=0.1):
+                self.clean_temp_dir()
+                self.cleanup_stale_ipc()
+                self.cleanup_flags()
+        except RuntimeError:
+            logging.debug("Janitor: Another sweep is currently active. Skipping.")
         except Exception as e:
             logging.warning(f"Janitor: Startup sweep encountered an error: {e}")
-        finally:
-            if lock_acquired and os.path.exists(lock_file):
-                try:
-                    os.remove(lock_file)
-                except OSError as e:
-                    logging.debug(f"Janitor: Could not remove lock file {lock_file}: {e}")

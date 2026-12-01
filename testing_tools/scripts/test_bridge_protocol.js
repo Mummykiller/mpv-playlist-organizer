@@ -1,5 +1,6 @@
 const assert = require("node:assert").strict;
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const { validateContract, ACTION_SCHEMAS } = require("./bridge_contract");
 
 // Load the real utils/commUtils.js in a minimal browser-like window shim
@@ -8,29 +9,91 @@ global.window = global.window || {};
 require(path.join(__dirname, "../../utils/commUtils.js"));
 const { normalizeKeys } = global.window.MPV_INTERNAL;
 
+const TRANSLATOR_WHITELIST = new Set(["request_id", "url", "m3u8"]);
+const SUBTREE_PRESERVE_KEYS = new Set([
+	"youtube_tools",
+	"youtubeTools",
+	"shinku_library",
+	"shinkuLibrary",
+	"shinku_extension_settings",
+	"shinkuExtensionSettings",
+]);
+const DATA_MAP_ACTIONS = new Set(["export_data", "export_all_playlists_separately"]);
+const MAP_CONTAINER_KEYS = new Set([
+	"folders",
+	"domains",
+	"headers",
+	"http_headers",
+	"httpHeaders",
+	"custom_names",
+	"customNames",
+]);
+const FORBIDDEN_KEYS = new Set(["__proto__"]);
+
+/**
+ * Mirrors Python utils/native_link/translator.py:_camel_to_snake exactly.
+ */
+function camelToSnake(camelStr) {
+	if (TRANSLATOR_WHITELIST.has(camelStr) || camelStr.includes("://")) {
+		return camelStr;
+	}
+	const s1 = camelStr.replace(/([a-zA-Z0-9])([A-Z][a-z]+)/g, "$1_$2");
+	return s1.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+}
+
 /**
  * JS-to-Python Case Normalizer Mock
- * (Mirrors Python translator.py outbound key normalization for bridge contract validation)
+ * Mirrors Python translator.py:_normalize_message outbound key normalization
+ * including preserved map containers, subtree preservation, and action-scoped `data`.
  */
-function toSnakeCase(obj) {
-	if (Array.isArray(obj)) return obj.map(toSnakeCase);
+function toSnakeCase(
+	obj,
+	{
+		preserveImmediate = false,
+		preserveSubtree = false,
+		rootAction = null,
+	} = {},
+) {
+	if (Array.isArray(obj)) {
+		return obj.map((item) =>
+			toSnakeCase(item, { preserveImmediate: false, preserveSubtree, rootAction }),
+		);
+	}
 	if (obj !== null && typeof obj === "object") {
-		return Object.keys(obj).reduce((acc, key) => {
-			const WHITELIST = new Set(["request_id", "url", "m3u8"]);
-			let snakeKey = WHITELIST.has(key)
-				? key
-				: key === "requestId" ? "request_id" : key.replace(/[A-Z]/g, (l) => `_${l.toLowerCase()}`);
-			
-			// Match Python's acronym/id handling
-			snakeKey = snakeKey.replace(/^_+/, "");
-			acc[snakeKey] = toSnakeCase(obj[key]);
-			return acc;
-		}, {});
+		const effectiveAction = rootAction ?? (typeof obj.action === "string" ? obj.action : null);
+		const out = {};
+		for (const key of Object.keys(obj)) {
+			if (FORBIDDEN_KEYS.has(key)) continue;
+			const snakeKey =
+				preserveSubtree || preserveImmediate ? key : camelToSnake(key);
+			if (FORBIDDEN_KEYS.has(snakeKey)) continue;
+
+			const nextPreserveSubtree =
+				preserveSubtree ||
+				SUBTREE_PRESERVE_KEYS.has(key) ||
+				SUBTREE_PRESERVE_KEYS.has(snakeKey);
+
+			const isScopedDataMap =
+				!preserveImmediate &&
+				snakeKey === "data" &&
+				DATA_MAP_ACTIONS.has(effectiveAction);
+			const nextPreserveImmediate =
+				!nextPreserveSubtree &&
+				!preserveImmediate &&
+				(isScopedDataMap || MAP_CONTAINER_KEYS.has(key) || MAP_CONTAINER_KEYS.has(snakeKey));
+
+			out[snakeKey] = toSnakeCase(obj[key], {
+				preserveImmediate: nextPreserveImmediate,
+				preserveSubtree: nextPreserveSubtree,
+				rootAction: effectiveAction,
+			});
+		}
+		return out;
 	}
 	return obj;
 }
 
-function runTests() {
+async function runTests() {
 	console.log("Running Bridge Protocol Integration Tests...");
 
 	// --- TEST 1: Valid Playback Request ---
@@ -48,16 +111,18 @@ function runTests() {
 	assert.ok(result1.valid, `Playback Request should be valid. Error: ${result1.error}`);
 	console.log("  [OK] Playback Request Mapping");
 
-	// --- TEST 2: Catch Misspelled Key (The silent killer) ---
+	// --- TEST 2: Catch Misspelled Key & Verify Exact Python Acronym Parity ---
+	assert.strictEqual(camelToSnake("folderID"), "folder_id", "camelToSnake must match Python translator._camel_to_snake for acronyms");
+	assert.strictEqual(camelToSnake("https://example.com/myVideo"), "https://example.com/myVideo", "URL keys must not be case-converted");
 	const typoMsg = {
 		action: "play",
-		folderID: "Default", // Typo: ID vs Id
+		foldrId: "Default", // Typo: foldrId vs folderId
 	};
 	const snakedTypo = toSnakeCase(typoMsg);
 	const result2 = validateContract(snakedTypo);
-	assert.strictEqual(result2.valid, false, "Should catch misspelled 'folderID'");
-	assert.ok(result2.error.includes("folder_i_d"), "Should report the snaked version of the typo");
-	console.log("  [OK] Caught Typo Key (folderID)");
+	assert.strictEqual(result2.valid, false, "Should catch misspelled 'foldrId'");
+	assert.ok(result2.error.includes("foldr_id"), "Should report the snaked version of the typo");
+	console.log("  [OK] Caught Typo Key & Python Acronym Parity");
 
 	// --- TEST 3: Whitelist Preservation ---
 	const whitelistMsg = {
@@ -274,15 +339,159 @@ function runTests() {
 	assert.strictEqual(normalizeKeys(42), 42);
 	console.log("  [OK] Real utils/commUtils.js normalizeKeys & Round-Trip");
 
+	// --- TEST 10: Preserved-key symmetry in toSnakeCase (headers, subtrees, folder named "folders") ---
+	const exportPayload = toSnakeCase({
+		action: "export_data",
+		data: {
+			folders: { lastPlayedId: "id1", playlist: [{ resumeTime: 12 }] },
+			MyFolder: { lastPlayedId: "id2" },
+		},
+		httpHeaders: { "User-Agent": "UA", "sec-ch-ua": "Chrome" },
+		youtubeTools: { videoSettings: { autoPause: true } },
+	});
+	assert.ok(Object.hasOwn(exportPayload.data, "MyFolder"), "export_data must preserve folder names");
+	assert.strictEqual(exportPayload.data.folders.last_played_id, "id1", "Folder literally named 'folders' must still translate inner keys");
+	assert.strictEqual(exportPayload.http_headers["User-Agent"], "UA");
+	assert.strictEqual(exportPayload.youtube_tools.videoSettings.autoPause, true);
+	console.log("  [OK] toSnakeCase preserved-key & folder-named-'folders' symmetry");
+
+	// --- TEST 11: Automated contract validation of real nativeLink & MpvInterface outbound payloads ---
+	const origChrome = global.chrome;
+	const capturedNativeMessages = [];
+	const mockStorageData = {
+		folders: {
+			Default: {
+				playlist: [{ id: "ep1", url: "https://example.com/1.mp4", title: "Ep 1" }],
+				lastPlayedId: "ep1",
+			},
+		},
+		folderOrder: ["Default"],
+		settings: {
+			lastUsedFolderId: "Default",
+			uiPreferences: {
+				global: {
+					launchGeometry: "1280x720",
+					ytdlQuality: "best",
+					enableCache: true,
+				},
+				domains: {},
+			},
+		},
+	};
+	try {
+		const messageListeners = [];
+		const mockPort = {
+			onDisconnect: { addListener: () => {} },
+			onMessage: { addListener: (fn) => messageListeners.push(fn) },
+			postMessage: (msg) => {
+				capturedNativeMessages.push(msg);
+				queueMicrotask(() => {
+					for (const fn of messageListeners) {
+						fn({ request_id: msg.request_id, success: true, action: msg.action === "restore_session" ? "session_restored" : undefined });
+					}
+				});
+			},
+			disconnect: () => {},
+		};
+		global.chrome = {
+			runtime: {
+				id: "test-ext-id",
+				connectNative: () => mockPort,
+				sendMessage: (payload, cb) => {
+					if (typeof cb === "function") cb({ success: true, item: { id: "ep1" } });
+				},
+				lastError: null,
+			},
+			storage: {
+				local: {
+					get: async () => ({
+						mpv_settings: mockStorageData.settings,
+						mpv_folder_index: mockStorageData.folderOrder,
+						mpv_folder_data_Default: mockStorageData.folders.Default,
+					}),
+					set: async () => {},
+					remove: async () => {},
+				},
+				onChanged: { addListener: () => {} },
+			},
+		};
+
+		const { nativeLink } = await import(pathToFileURL(path.join(__dirname, "../../utils/nativeLink.js")).href);
+		const sampleItem = { id: "ep1", url: "https://example.com/1.mp4", title: "Ep 1" };
+
+		await nativeLink.ping();
+		await nativeLink.isMpvRunning();
+		await nativeLink.getPlaybackStatus();
+		await nativeLink.play(sampleItem, "Default", { startPaused: true });
+		await nativeLink.playM3U({ type: "items", value: [sampleItem] }, "Default");
+		await nativeLink.append([sampleItem], "Default");
+		await nativeLink.clearLive("Default");
+		await nativeLink.reorderLive("Default", ["ep1"]);
+		await nativeLink.getSmartReorder("Default");
+		await nativeLink.syncToFile("Default");
+		await nativeLink.setUiPreferences({ ytdlQuality: "best" });
+		await nativeLink.getUiPreferences();
+		await nativeLink.getDefaultAutomaticFlags();
+		await nativeLink.getAnilistReleases({ days: 0, force: false });
+		await nativeLink.getMetadataCache("0");
+		await nativeLink.cancelTask("task_1");
+		await nativeLink.updateItemMarkedAsWatched("Default", "ep1", { markedAsWatched: true, watched: true });
+		await nativeLink.closeMpv("Default");
+
+		assert.ok(capturedNativeMessages.length >= 18, "Expected all nativeLink outbound actions to be captured");
+		for (const rawMsg of capturedNativeMessages) {
+			const snaked = toSnakeCase(rawMsg);
+			const res = validateContract(snaked);
+			assert.ok(
+				res.valid,
+				`nativeLink outbound payload for action '${rawMsg.action}' failed bridge contract: ${res.error}`,
+			);
+		}
+
+		// Also validate outbound messages emitted by MpvInterface.module.js that map to native actions
+		const { MpvInterface } = await import(pathToFileURL(path.join(__dirname, "../../utils/MpvInterface.module.js")).href);
+		const capturedUiMsgs = [];
+		global.window.MPV_INTERNAL.playbackStateManager = {
+			state: { isRunning: false, isLaunching: false, needsAppend: false, folderId: null },
+			setLoading: () => {},
+			setAppending: () => {},
+			update: () => {},
+		};
+		global.chrome.runtime.sendMessage = (payload, cb) => {
+			capturedUiMsgs.push(payload);
+			if (typeof cb === "function") cb({ success: true });
+		};
+
+		await MpvInterface.play("Default", { startPaused: false });
+		await MpvInterface.closeMpv("Default");
+		await MpvInterface.reorderLive("Default", ["ep1"]);
+		await MpvInterface.getSmartReorder("Default");
+		await MpvInterface.updateMarkedAsWatched("Default", "ep1", true);
+
+		for (const uiMsg of capturedUiMsgs) {
+			if (Object.hasOwn(ACTION_SCHEMAS, uiMsg.action)) {
+				const res = validateContract(toSnakeCase(uiMsg));
+				assert.ok(
+					res.valid,
+					`MpvInterface outbound payload for action '${uiMsg.action}' failed bridge contract: ${res.error}`,
+				);
+			}
+		}
+		console.log(`  [OK] Contract-validated ${capturedNativeMessages.length} real nativeLink + ${capturedUiMsgs.length} MpvInterface outbound payloads`);
+	} finally {
+		global.chrome = origChrome;
+	}
+
 	console.log("\nALL BRIDGE PROTOCOL TESTS PASSED! 🤝");
 }
 
-try {
-	runTests();
-} catch (err) {
-	console.error("\nTEST FAILED! ❌");
-	console.error(err);
-	process.exit(1);
-} finally {
-	global.window = savedWindow;
-}
+runTests()
+	.then(() => {
+		global.window = savedWindow;
+	})
+	.catch((err) => {
+		global.window = savedWindow;
+		console.error("\nTEST FAILED! ❌");
+		console.error(err);
+		process.exit(1);
+	});

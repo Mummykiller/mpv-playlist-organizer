@@ -33,9 +33,15 @@ class TaskManager:
 
     def update_job(self, job_id, progress=None, status=None, label=None):
         """Updates job state and broadcasts to the UI."""
+        job_snapshot = None
+        is_finished = False
         with self.lock:
             job = self.jobs.get(job_id)
             if not job:
+                return
+
+            # Ignore progress-only updates once cancellation has been requested
+            if job_id in self._cancelled_jobs and status is None:
                 return
 
             if progress is not None:
@@ -45,38 +51,42 @@ class TaskManager:
             if label is not None:
                 job["label"] = label
 
-            # Auto-cleanup on completion or failure
-            is_finished = job["status"] in ["completed", "failed", "cancelled"]
+            # Only clean up when the worker explicitly reports a terminal status
+            is_finished = status in ("completed", "failed", "cancelled")
+            job_snapshot = dict(job)
+            if is_finished:
+                self.jobs.pop(job_id, None)
+                self._cancelled_jobs.discard(job_id)
 
-        self._broadcast_task_update(job_id, removed=is_finished)
-
-        if is_finished:
-            with self.lock:
-                if job_id in self.jobs:
-                    del self.jobs[job_id]
-                if job_id in self._cancelled_jobs:
-                    self._cancelled_jobs.remove(job_id)
+        self._broadcast_task_update(job_id, removed=is_finished, job_snapshot=job_snapshot)
 
     def cancel_job(self, job_id):
         """Marks a job for cancellation."""
+        job_snapshot = None
         with self.lock:
-            if job_id in self.jobs:
+            job = self.jobs.get(job_id)
+            if job:
                 self._cancelled_jobs.add(job_id)
-                self.jobs[job_id]["status"] = "cancelled"
+                job["status"] = "cancelling"
+                job_snapshot = dict(job)
 
         # Immediate broadcast so UI can show "Cancelling..."
-        self._broadcast_task_update(job_id)
+        if job_snapshot is not None:
+            self._broadcast_task_update(job_id, job_snapshot=job_snapshot)
 
     def is_cancelled(self, job_id):
         """Thread-safe check to see if a job has been requested to stop."""
         with self.lock:
             return job_id in self._cancelled_jobs
 
-    def _broadcast_task_update(self, job_id, removed=False):
+    def _broadcast_task_update(self, job_id, removed=False, job_snapshot=None):
         """Sends the task state over the bridge."""
-        job_data = None
-        with self.lock:
-            job_data = self.jobs.get(job_id)
+        if job_snapshot is not None:
+            job_data = job_snapshot
+        else:
+            with self.lock:
+                job = self.jobs.get(job_id)
+                job_data = dict(job) if job is not None else None
 
         if not job_data and not removed:
             return

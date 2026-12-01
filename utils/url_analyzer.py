@@ -50,8 +50,10 @@ KWIK_RE = re.compile(r"(kwik\.cx|animepahe\.(com|org|si|ru))/(f|e|play)/[a-zA-Z0
 _COOKIES_CACHE = {
     "path": None,
     "browser": None,
-    "timestamp": 0
+    "timestamp": 0,
+    "failed_at": {},
 }
+_COOKIES_NEGATIVE_CACHE_TTL = 60.0
 _COOKIES_CACHE_LOCK = threading.Lock()
 
 def is_safe_url(url):
@@ -310,14 +312,19 @@ def get_cookies_file(browser, url, ignore_config=True, force_refresh=False):
     browser = browser.strip()
     now = time.time()
 
-    # Layer 1: In-memory cache check (1 hour)
+    # Layer 1: In-memory cache check (1 hour positive, 60s negative per browser)
     with _COOKIES_CACHE_LOCK:
         cached_path = _COOKIES_CACHE["path"]
         cached_browser = _COOKIES_CACHE["browser"]
         cached_ts = _COOKIES_CACHE["timestamp"]
+        failed_map = _COOKIES_CACHE.get("failed_at")
+        last_failed = failed_map.get(browser, 0) if isinstance(failed_map, dict) else 0
     if not force_refresh and cached_path and cached_browser == browser and (now - cached_ts < 3600):
         if os.path.exists(cached_path) and os.path.getsize(cached_path) > 0:
             return cached_path
+    if not force_refresh and last_failed and (now - last_failed < _COOKIES_NEGATIVE_CACHE_TTL):
+        logging.debug(f"Skipping cookie extraction for {browser}: negative cache active.")
+        return None
 
     try:
         # Use VOLATILE directory
@@ -374,12 +381,18 @@ def get_cookies_file(browser, url, ignore_config=True, force_refresh=False):
                 _COOKIES_CACHE["path"] = temp_path
                 _COOKIES_CACHE["browser"] = browser
                 _COOKIES_CACHE["timestamp"] = now
+                if isinstance(_COOKIES_CACHE.get("failed_at"), dict):
+                    _COOKIES_CACHE["failed_at"].pop(browser, None)
             logging.info(f"Cookies extracted to volatile storage: {temp_path}")
             return temp_path
         else:
+            with _COOKIES_CACHE_LOCK:
+                _COOKIES_CACHE.setdefault("failed_at", {})[browser] = time.time()
             logging.warning(f"All cookie extraction methods failed for {browser}.")
             return None
     except Exception as e:
+        with _COOKIES_CACHE_LOCK:
+            _COOKIES_CACHE.setdefault("failed_at", {})[browser] = time.time()
         logging.warning(f"Failed to extract cookies for MPV: {e}")
         return None
 
@@ -459,7 +472,7 @@ def run_bypass_logic(url, browser, youtube_enabled, user_agent_str, yt_use_cooki
         is_direct_vault = (".m3u8" in url.lower()) and ("owocdn" in url or "uwucdn" in url or VAULT_RE.search(url))
 
         # Anti-bot args for yt-dlp just in case it's used elsewhere (landing pages)
-        ytdl_args = r"extractor-args=generic:impersonate;youtube:player_client=android\,ios"
+        ytdl_args = "extractor-args=generic:impersonate;youtube:player_client=android+ios"
 
         return {
             "success": True,
@@ -537,8 +550,8 @@ def run_bypass_logic(url, browser, youtube_enabled, user_agent_str, yt_use_cooki
                     if '|' in line:
                         title, webpage_url = line.rsplit('|', 1)
                         title = file_io.sanitize_string(title.strip())
-                        webpage_url = webpage_url.strip()
-                        if not webpage_url.startswith(("http://", "https://")):
+                        webpage_url = file_io.sanitize_string(webpage_url.strip(), is_filename=False, is_url=True)
+                        if not security.is_safe_web_url(webpage_url):
                             continue
 
                         ytdl_opts = []
@@ -616,6 +629,22 @@ def run_bypass_logic(url, browser, youtube_enabled, user_agent_str, yt_use_cooki
         except Exception as e:
             logging.warning(f"YouTube analysis failed: {e}. Falling back to original URL.")
             return yt_fallback_response
+
+    # --- Non-HTTP(S) allowed schemes (file://, udp://, rtsp://, rtmp://, mms://) ---
+    # Short-circuit before invoking yt-dlp --get-url so local/stream schemes pass directly to MPV.
+    if not url.lower().startswith(security.ALLOWED_WEB_PROTOCOLS):
+        logging.info(f"Non-HTTP(S) allowed stream scheme detected: {url}. Skipping yt-dlp resolution.")
+        return {
+            "success": True,
+            "url": url,
+            "headers": None,
+            "ytdl_raw_options": None,
+            "use_ytdl_mpv": False,
+            "is_youtube": False,
+            "disable_http_persistent": False,
+            "cookies_file": None,
+            "cookies_browser": None,
+        }
 
     # --- Case 3: Other URLs (External resolution as fallback) ---
     try:

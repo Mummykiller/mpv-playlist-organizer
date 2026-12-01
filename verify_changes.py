@@ -8,7 +8,7 @@ sys.dont_write_bytecode = True
 
 def run_step(script_path, description, extra_args=None):
     """Runs a verification step, printing output directly so errors appear immediately."""
-    cmd = [sys.executable, script_path] + (extra_args or [])
+    cmd = [sys.executable, "-B", script_path] + (extra_args or [])
     try:
         subprocess.run(cmd, check=True)
         return True

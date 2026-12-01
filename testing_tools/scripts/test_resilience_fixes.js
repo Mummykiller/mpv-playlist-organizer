@@ -345,20 +345,24 @@ async function testCrossSideMpvYouTubeRegressionFixes() {
 	assert.strictEqual(sentCommands.length, 0, "handleGlobalKeydown must ignore shinkuWheelKey synthetic events");
 	assert.strictEqual(view.getEffectiveAddUrl(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
 
-	// 3. core_services cold-start pendingFullSync preservation
+	// 3. core_services cold-start pendingFullSync preservation (persisted in chrome.storage.local)
 	let resolveGet;
-	const sessionState = {
+	const localPendingState = {
 		mpv_pending_sync_state: { pendingFullSync: true, pendingSyncFolders: ["OldFolder"] },
 	};
 	global.chrome = {
 		runtime: { id: "test-ext-id", sendMessage: async () => ({}), onMessage: { addListener: () => {} } },
 		tabs: { query: async () => [] },
 		storage: {
-			local: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+			local: {
+				get: () => new Promise((r) => { resolveGet = () => r(structuredClone(localPendingState)); }),
+				set: async (obj) => { Object.assign(localPendingState, structuredClone(obj)); },
+				remove: async (k) => { delete localPendingState[k]; },
+			},
 			session: {
-				get: () => new Promise((r) => { resolveGet = () => r({ ...sessionState }); }),
-				set: async (obj) => { Object.assign(sessionState, obj); },
-				remove: async (k) => { delete sessionState[k]; },
+				get: async () => ({}),
+				set: async () => {},
+				remove: async () => {},
 			},
 			onChanged: { addListener: () => {} },
 		},
@@ -368,9 +372,9 @@ async function testCrossSideMpvYouTubeRegressionFixes() {
 	coreServices.debouncedSyncToNativeHostFile("NewFolder", false);
 	resolveGet();
 	await new Promise((r) => setTimeout(r, 30));
-	assert.strictEqual(sessionState.mpv_pending_sync_state.pendingFullSync, true, "Cold-start pendingFullSync preserved");
-	assert.ok(sessionState.mpv_pending_sync_state.pendingSyncFolders.includes("OldFolder"));
-	assert.ok(sessionState.mpv_pending_sync_state.pendingSyncFolders.includes("NewFolder"));
+	assert.strictEqual(localPendingState.mpv_pending_sync_state.pendingFullSync, true, "Cold-start pendingFullSync preserved");
+	assert.ok(localPendingState.mpv_pending_sync_state.pendingSyncFolders.includes("OldFolder"));
+	assert.ok(localPendingState.mpv_pending_sync_state.pendingSyncFolders.includes("NewFolder"));
 }
 
 async function testSleepWakeStalePlaybackReconciliation() {
@@ -808,7 +812,7 @@ async function testSystemLoggerConcurrentAsyncPersist() {
 
 	try {
 		logger.isPersisting = false;
-		logger.logCounts = {};
+		logger.logCounts.clear();
 		logger.globalLogCount = 0;
 		logger.globalWindowStart = 0;
 
@@ -848,6 +852,471 @@ async function testSystemLoggerConcurrentAsyncPersist() {
 	}
 }
 
+async function testSsrfIngestionAndScannerBlocks() {
+	const { isSafeUrl } = await import(pathToFileURL(path.join(ROOT, "utils/security.module.js")).href);
+	const { processPlaylistItem } = await import(pathToFileURL(path.join(ROOT, "utils/item_processor.js")).href);
+	const { findM3u8InUrl } = await import(pathToFileURL(path.join(ROOT, "background/handlers/m3u8_scanner.js")).href);
+
+	// Section 1.3 IPv4 & IPv6 SSRF parity
+	assert.strictEqual(isSafeUrl("udp://255.255.255.255:1234"), false, "Broadcast UDP must be blocked");
+	assert.strictEqual(isSafeUrl("udp://240.0.0.1:1234"), false, "Class E UDP must be blocked");
+	assert.strictEqual(isSafeUrl("udp://224.0.0.1:1234"), true, "Multicast UDP should remain allowed");
+	assert.strictEqual(isSafeUrl("http://192.0.0.1/"), false, "192.0.0.0/24 must be blocked");
+	assert.strictEqual(isSafeUrl("http://198.18.0.1/"), false, "198.18.0.0/15 must be blocked");
+	assert.strictEqual(isSafeUrl("http://[::127.0.0.1]/"), false, "IPv4-compatible IPv6 must be blocked");
+	assert.strictEqual(isSafeUrl("http://[64:ff9b::127.0.0.1]/"), false, "NAT64 IPv6 must be blocked");
+	assert.strictEqual(isSafeUrl("http://[2002:7f00:1::]/"), false, "6to4 IPv6 must be blocked");
+	assert.strictEqual(isSafeUrl("http://[2001:db8::1]/"), false, "Documentation IPv6 must be blocked");
+	assert.strictEqual(isSafeUrl("http://[2001:0::1]/"), false, "Teredo IPv6 must be blocked");
+
+	// processPlaylistItem must reject SSRF private/loopback URLs
+	assert.strictEqual(processPlaylistItem("http://127.0.0.1:8080/video.mp4"), null);
+	assert.strictEqual(processPlaylistItem({ url: "http://169.254.169.254/latest/meta-data", title: "Meta" }), null);
+	assert.strictEqual(processPlaylistItem("http://[64:ff9b::127.0.0.1]/a.mp4"), null);
+	assert.strictEqual(processPlaylistItem("file:///home/user/movie.mkv", { webOnly: true }), null);
+	assert.ok(processPlaylistItem("file:///home/user/movie.mkv"), "Local file:// remains valid when webOnly is false");
+	assert.ok(processPlaylistItem("https://example.com/video.mp4"), "Public HTTPS URL remains valid");
+
+	// findM3u8InUrl must reject unsafe targets BEFORE creating a scanner window
+	let windowCreated = false;
+	global.chrome = {
+		...global.chrome,
+		windows: {
+			create: async () => {
+				windowCreated = true;
+				return { tabs: [{ id: 1, windowId: 1 }] };
+			},
+			remove: async () => {},
+		},
+	};
+	await assert.rejects(() => findM3u8InUrl("http://127.0.0.1:8080/admin", null), /Security Block/);
+	await assert.rejects(() => findM3u8InUrl("file:///etc/passwd", null), /Security Block/);
+	assert.strictEqual(windowCreated, false, "Scanner must not open popup window for SSRF target");
+}
+
+async function testPlaybackStorageLockingAndResumeFlush() {
+	const localStore = {
+		mpv_storage_version: 2,
+		mpv_camel_migrated: true,
+		mpv_settings: {
+			lastUsedFolderId: "Anime",
+			uiPreferences: { global: { autoAppendOnAdd: false, duplicateUrlBehavior: "always" }, domains: {} },
+		},
+		mpv_folder_index: ["Anime"],
+		mpv_folder_data_Anime: {
+			playlist: [
+				{
+					id: "ep1",
+					url: "https://example.com/ep1.mp4",
+					title: "Ep 1",
+					resumeTime: 0,
+					lastModified: 1000,
+					currentlyPlaying: false,
+					watched: false,
+					markedAsWatched: false,
+				},
+			],
+			lastPlayedId: null,
+		},
+	};
+
+	global.chrome = {
+		...global.chrome,
+		runtime: { id: "test-ext-id", sendMessage: async () => ({}), onMessage: { addListener: () => {} } },
+		tabs: { query: async () => [], sendMessage: async () => ({}) },
+		alarms: { create: () => {}, clear: async () => true },
+		storage: {
+			local: {
+				get: async (keys) => {
+					if (keys === null) return structuredClone(localStore);
+					if (typeof keys === "string") return { [keys]: structuredClone(localStore[keys]) };
+					if (Array.isArray(keys)) {
+						const out = {};
+						for (const k of keys) if (Object.hasOwn(localStore, k)) out[k] = structuredClone(localStore[k]);
+						return out;
+					}
+					return structuredClone(localStore);
+				},
+				set: async (obj) => {
+					for (const [k, v] of Object.entries(obj)) localStore[k] = structuredClone(v);
+				},
+				remove: async (keys) => {
+					const arr = Array.isArray(keys) ? keys : [keys];
+					for (const k of arr) delete localStore[k];
+				},
+			},
+			session: {
+				get: async () => ({}),
+				set: async () => {},
+				remove: async () => {},
+			},
+			onChanged: { addListener: () => {} },
+		},
+	};
+
+	const { storage } = await import(pathToFileURL(path.join(ROOT, "background/storage_instance.js")).href);
+	const origGet = storage.get.bind(storage);
+	const origSet = storage.set.bind(storage);
+	const { nativeLink } = await import(pathToFileURL(path.join(ROOT, "utils/nativeLink.js")).href);
+	const origGetPlaybackStatus = nativeLink.getPlaybackStatus;
+	const origSyncToFile = nativeLink.syncToFile;
+
+	try {
+		storage._cache = null;
+		storage._initComplete = true;
+		storage.get = origGet;
+		storage.set = origSet;
+		nativeLink.getPlaybackStatus = async () => ({ success: true, isRunning: true, folderId: "Anime", sessionIds: ["ep1"] });
+		nativeLink.syncToFile = async () => ({ success: true });
+
+		const playback = await import(pathToFileURL(path.join(ROOT, "background/handlers/playback.js")).href);
+		playback.clearResumeTimeThrottle();
+
+		// 1. Simulate simultaneous playlist item add + handlePlaybackStatusChanged + handleUpdateItemResumeTime
+		const concurrentAdd = storage.withLock(async () => {
+			const data = await storage.get(true);
+			await new Promise((r) => setTimeout(r, 15));
+			data.folders.Anime.playlist.push({
+				id: "ep2",
+				url: "https://example.com/ep2.mp4",
+				title: "Ep 2",
+				resumeTime: 0,
+				lastModified: Date.now(),
+			});
+			await storage.set(data, "Anime");
+		});
+
+		const statusUpdate = playback.handlePlaybackStatusChanged({
+			folderId: "Anime",
+			isPaused: false,
+			isIdle: false,
+			lastPlayedId: "ep1",
+			sessionIds: ["ep1"],
+		});
+
+		const firstResumeTs = Date.now() + 10;
+		const resumeWrite1 = playback.handleUpdateItemResumeTime({
+			folderId: "Anime",
+			itemId: "ep1",
+			resumeTime: 45.5,
+			lastModified: firstResumeTs,
+		});
+
+		await Promise.all([concurrentAdd, statusUpdate, resumeWrite1]);
+
+		const afterFirst = await storage.get(true);
+		assert.strictEqual(afterFirst.folders.Anime.playlist.length, 2, "Concurrent add must not be clobbered by playback status/resume updates");
+		assert.strictEqual(afterFirst.folders.Anime.playlist[0].resumeTime, 45.5);
+
+		// 2. Within 10s throttle window, send a new resumeTime then pause -> must immediately flush trailing resumeTime
+		const trailingTs = firstResumeTs + 2000;
+		await playback.handleUpdateItemResumeTime({
+			folderId: "Anime",
+			itemId: "ep1",
+			resumeTime: 92.25,
+			lastModified: trailingTs,
+		});
+		// Before pause, throttled value is pending (not yet written)
+		const beforePause = await storage.get(true);
+		assert.strictEqual(beforePause.folders.Anime.playlist[0].resumeTime, 45.5);
+
+		await playback.handlePlaybackStatusChanged({
+			folderId: "Anime",
+			isPaused: true,
+			isIdle: false,
+			lastPlayedId: "ep1",
+			sessionIds: ["ep1"],
+		});
+		const afterPause = await storage.get(true);
+		assert.strictEqual(
+			afterPause.folders.Anime.playlist[0].resumeTime,
+			92.25,
+			"Pause within 10s throttle window must immediately flush pending resume timestamp",
+		);
+
+		// 3. handleSessionRestored LWW guard: stale diskItem.lastModified must NOT overwrite fresher browser resumeTime
+		await playback.handleSessionRestored({
+			wasStale: false,
+			folderId: "Anime",
+			lastPlayedId: "ep1",
+			playlist: [{ id: "ep1", resumeTime: 10.0, lastModified: 500 }],
+		});
+		const afterStaleRestore = await storage.get(true);
+		assert.strictEqual(
+			afterStaleRestore.folders.Anime.playlist[0].resumeTime,
+			92.25,
+			"Stale disk resumeTime must not overwrite fresher browser resumeTime",
+		);
+		playback.clearResumeTimeThrottle();
+	} finally {
+		storage.get = origGet;
+		storage.set = origSet;
+		nativeLink.getPlaybackStatus = origGetPlaybackStatus;
+		nativeLink.syncToFile = origSyncToFile;
+	}
+}
+
+async function testUiStatePrototypeGuardsAndPrivilegeBoundaries() {
+	const mockData = {
+		folders: { Default: { playlist: [] } },
+		folderOrder: ["Default"],
+		settings: {
+			lastUsedFolderId: "Default",
+			uiPreferences: {
+				global: { mode: "full", logVisible: true, mpvPath: "/usr/bin/mpv", restrictedDomains: [] },
+				domains: {},
+			},
+		},
+	};
+	const tabsBroadcasts = [];
+	global.chrome = {
+		...global.chrome,
+		runtime: { id: "test-ext-id", sendMessage: async () => ({}), onMessage: { addListener: () => {} } },
+		tabs: {
+			get: async (tabId) => {
+				if (tabId === 501) return { id: 501, url: "http://__proto__/evil" };
+				return { id: tabId, url: "https://example.com/watch" };
+			},
+			query: async () => [],
+			sendMessage: async (_id, msg) => { tabsBroadcasts.push(msg); },
+		},
+		contextMenus: { removeAll: async () => {}, create: () => {} },
+		storage: {
+			local: {
+				get: async () => ({ mpv_native_prefs_hydrated: true }),
+				set: async () => {},
+				remove: async () => {},
+			},
+			session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+			onChanged: { addListener: () => {} },
+		},
+	};
+
+	const { storage } = await import(pathToFileURL(path.join(ROOT, "background/storage_instance.js")).href);
+	const origGet = storage.get.bind(storage);
+	const origSet = storage.set.bind(storage);
+	const { nativeLink } = await import(pathToFileURL(path.join(ROOT, "utils/nativeLink.js")).href);
+	const origSetPrefs = nativeLink.setUiPreferences;
+
+	try {
+		storage.get = async () => mockData;
+		storage.set = async () => {};
+		nativeLink.setUiPreferences = async () => ({ success: true });
+
+		const uiState = await import(pathToFileURL(path.join(ROOT, "background/handlers/ui_state.js")).href);
+
+		// 1. http://__proto__/ must not pollute Object.prototype.minimized
+		await uiState.handleSetMinimizedState({ minimized: true, tabId: 501 }, {});
+		assert.strictEqual(({}).minimized, undefined, "domains['__proto__'] must not pollute Object.prototype");
+		assert.strictEqual(Object.hasOwn(mockData.settings.uiPreferences.domains, "__proto__"), false);
+
+		// 2. Content script caller (sender.tab present) cannot mutate mpvPath or restrictedDomains
+		await uiState.handleSetUiPreferences(
+			{
+				preferences: {
+					mpvPath: "/tmp/evil",
+					restrictedDomains: ["evil.com"],
+					ytdlpUpdateBehavior: "auto",
+					logVisible: false,
+					minimized: true,
+				},
+			},
+			{ tab: { id: 10, url: "https://example.com/page" }, origin: "https://example.com" },
+		);
+		assert.strictEqual(mockData.settings.uiPreferences.global.mpvPath, "/usr/bin/mpv", "Content script must not mutate mpvPath");
+		assert.deepStrictEqual(mockData.settings.uiPreferences.global.restrictedDomains, [], "Content script must not mutate restrictedDomains");
+		assert.strictEqual(mockData.settings.uiPreferences.global.logVisible, false, "Content script may still update allowed UI keys");
+		assert.strictEqual(mockData.settings.uiPreferences.domains["example.com"].minimized, true, "Content script may still update own domain prefs");
+
+		// 3. Section 5.3: handleReportPageUrl normalizes YouTube /shorts/ and /live/ URLs
+		const scanner = await import(pathToFileURL(path.join(ROOT, "background/handlers/m3u8_scanner.js")).href);
+		await uiState.handleReportPageUrl(
+			{ url: "https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track123&t=5" },
+			{ tab: { id: 777 } },
+		);
+		assert.strictEqual(
+			await scanner.handleGetDetectedUrlForTab(777),
+			"https://www.youtube.com/shorts/dQw4w9WgXcQ",
+			"handleReportPageUrl must normalize YouTube /shorts/ URLs",
+		);
+		await uiState.handleReportPageUrl(
+			{ url: "https://www.youtube.com/live/dQw4w9WgXcQ?pp=abc&t=12" },
+			{ tab: { id: 778 } },
+		);
+		assert.strictEqual(
+			await scanner.handleGetDetectedUrlForTab(778),
+			"https://www.youtube.com/live/dQw4w9WgXcQ",
+			"handleReportPageUrl must normalize YouTube /live/ URLs",
+		);
+	} finally {
+		storage.get = origGet;
+		storage.set = origSet;
+		nativeLink.setUiPreferences = origSetPrefs;
+	}
+}
+
+async function testModuleAuditFixes() {
+	// 1. debounce.cancel()
+	const comm = await import(pathToFileURL(path.join(ROOT, "utils/commUtils.module.js")).href);
+	let fired = false;
+	const deb = comm.debounce(() => { fired = true; }, 20);
+	deb();
+	assert.strictEqual(typeof deb.cancel, "function", "debounce must return a function with .cancel()");
+	deb.cancel();
+	await new Promise((r) => setTimeout(r, 40));
+	assert.strictEqual(fired, false, "debounce.cancel() must prevent execution");
+
+	// 2. SystemLogger unprefixed throttling & bounded 200-entry Map
+	const { logger } = await import(`${pathToFileURL(path.join(ROOT, "utils/SystemLogger.module.js")).href}?bounded=${Date.now()}`);
+	const prevSender = logger.nativeSender;
+	const sent = [];
+	try {
+		logger.logCounts.clear();
+		logger.globalLogCount = 0;
+		logger.globalWindowStart = 0;
+		logger.setNativeSender((p) => { sent.push(p); return Promise.resolve(); });
+		// Send 15 errors with identical unprefixed message but distinct requestIds -> must throttle at 10
+		for (let i = 0; i < 15; i++) {
+			logger.error("Same underlying failure", { requestId: `req_${i}` });
+		}
+		assert.strictEqual(sent.length, 9, "SystemLogger must throttle identical unprefixed messages across distinct requestIds");
+
+		// Insert >250 unique keys -> bounded Map must stay <= 200
+		logger.logCounts.clear();
+		for (let i = 0; i < 250; i++) {
+			logger.globalLogCount = 0;
+			logger._shouldThrottle(`unique_msg_${i}`);
+		}
+		assert.ok(logger.logCounts.size <= 200, `logCounts Map must stay bounded at <= 200 (got ${logger.logCounts.size})`);
+	} finally {
+		logger.setNativeSender(prevSender);
+	}
+
+	// 3. domUtils.module.js FIFO popup confirm queue, _closeModal hook, confirmStacked null return
+	const dom = new JSDOM(`<!DOCTYPE html><html><body>
+		<div id="popup-confirmation-modal" style="display:none">
+			<p id="popup-msg"></p>
+			<button id="popup-ok">OK</button>
+			<button id="popup-cancel">Cancel</button>
+		</div>
+	</body></html>`);
+	const prevWin = global.window;
+	const prevDoc = global.document;
+	global.window = dom.window;
+	global.document = dom.window.document;
+	try {
+		const { domUtils } = await import(`${pathToFileURL(path.join(ROOT, "utils/domUtils.module.js")).href}?fifo=${Date.now()}`);
+		const opts = { modalId: "popup-confirmation-modal", messageId: "popup-msg", confirmId: "popup-ok", cancelId: "popup-cancel" };
+		const pFirst = domUtils.confirm("First?", opts);
+		const pSecond = domUtils.confirm("Second?", opts);
+		assert.strictEqual(document.getElementById("popup-msg").textContent, "First?", "FIFO queue must display first modal first");
+		document.getElementById("popup-ok").click();
+		assert.strictEqual(await pFirst, true);
+		assert.strictEqual(document.getElementById("popup-msg").textContent, "Second?", "FIFO queue must advance to second modal");
+		document.getElementById("popup-cancel").click();
+		assert.strictEqual(await pSecond, false);
+
+		// confirmStacked returns null for non-matching folderId & attaches _closeModal
+		const pStack = domUtils.confirmStacked("FolderA", "Clear A?", { id: 1 });
+		const host = document.getElementById("mpv-page-level-modal-host");
+		assert.strictEqual(typeof host._closeModal, "function", "_closeModal cleanup hook must be attached");
+		const nonMatch = await domUtils.confirmStacked("FolderB", "Clear B?", { id: 2 });
+		assert.strictEqual(nonMatch, null, "confirmStacked must return null when another folder modal is open");
+		host._closeModal(false);
+		assert.strictEqual(await pStack, false);
+		assert.strictEqual(document.getElementById("mpv-page-level-modal-host"), null);
+	} finally {
+		global.window = prevWin;
+		global.document = prevDoc;
+	}
+
+	// 4. import_export shinkuLibrary thumbnail/url validation & 1000-entry cap
+	const ytLocalStore = { shinkuExtensionSettings: {}, shinkuLibrary: {} };
+	global.chrome = {
+		...global.chrome,
+		runtime: { id: "test-ext-id", sendMessage: async () => ({}), getManifest: () => ({ version: "1.0.0" }) },
+		storage: {
+			local: {
+				get: async (keys) => {
+					const out = {};
+					const arr = Array.isArray(keys) ? keys : [keys];
+					for (const k of arr) out[k] = structuredClone(ytLocalStore[k]);
+					return out;
+				},
+				set: async (obj) => { Object.assign(ytLocalStore, structuredClone(obj)); },
+				remove: async () => {},
+			},
+			session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+			onChanged: { addListener: () => {} },
+		},
+		tabs: { query: async () => [] },
+		contextMenus: { removeAll: async () => {}, create: () => {} },
+	};
+	const { handleImportFromFile } = await import(pathToFileURL(path.join(ROOT, "background/handlers/import_export.js")).href);
+	const { nativeLink } = await import(pathToFileURL(path.join(ROOT, "utils/nativeLink.js")).href);
+	const { storage } = await import(pathToFileURL(path.join(ROOT, "background/storage_instance.js")).href);
+	const origCall = nativeLink.call.bind(nativeLink);
+	const origGet = storage.get.bind(storage);
+	const origSet = storage.set.bind(storage);
+	const origRuntimeSend = global.chrome.runtime.sendMessage;
+	try {
+		const bigLibrary = {
+			goodVid0001: {
+				title: "Good",
+				url: "https://www.youtube.com/watch?v=goodVid0001",
+				thumbnail: "https://i.ytimg.com/vi/goodVid0001/hqdefault.jpg",
+				updatedAt: 9999999,
+			},
+			badFields01: {
+				title: "Evil Fields",
+				url: "https://evil.example.com/phish",
+				thumbnail: "https://evil.example.com/tracker.png",
+				updatedAt: 9999998,
+			},
+		};
+		for (let i = 0; i < 1010; i++) {
+			bigLibrary[`vid_${i}`] = {
+				title: `V${i}`,
+				url: `https://youtu.be/vid_${i}`,
+				thumbnail: `https://i9.ytimg.com/vi/vid_${i}/hq.jpg`,
+				done: i < 50,
+				updatedAt: i,
+			};
+		}
+		storage.get = async () => storage._getDefaultData();
+		storage.set = async () => {};
+		global.chrome.runtime.sendMessage = (_msg, cb) => {
+			if (typeof cb === "function") cb({ confirmed: true });
+		};
+		nativeLink.call = async (action) => {
+			if (action === "import_from_file") {
+				return {
+					success: true,
+					data: {
+						type: "mpv_playlist_organizer_settings",
+						settings: {},
+						youtubeTools: { library: bigLibrary },
+					},
+				};
+			}
+			return { success: true };
+		};
+		const res = await handleImportFromFile({ filename: "settings.json" }, {});
+		assert.strictEqual(res.success, true);
+		const importedLib = ytLocalStore.shinkuLibrary;
+		assert.ok(Object.keys(importedLib).length <= 1000, "shinkuLibrary must be capped at 1000 entries");
+		assert.strictEqual(importedLib.goodVid0001.thumbnail, "https://i.ytimg.com/vi/goodVid0001/hqdefault.jpg");
+		assert.strictEqual(importedLib.goodVid0001.url, "https://www.youtube.com/watch?v=goodVid0001");
+		assert.strictEqual(importedLib.badFields01.thumbnail, undefined, "Non-ytimg thumbnail must be stripped");
+		assert.strictEqual(importedLib.badFields01.url, undefined, "Non-YouTube URL must be stripped");
+	} finally {
+		nativeLink.call = origCall;
+		storage.get = origGet;
+		storage.set = origSet;
+		global.chrome.runtime.sendMessage = origRuntimeSend;
+	}
+}
+
 async function main() {
 	await testSystemLoggerPersistRejectionSafety();
 	await testPlaylistRendererClipboardFailureSafety();
@@ -861,6 +1330,10 @@ async function main() {
 	await testSecurityTrailingDotFqdnSsrf();
 	await testAnilistInFlightDeduplication();
 	await testSystemLoggerConcurrentAsyncPersist();
+	await testSsrfIngestionAndScannerBlocks();
+	await testPlaybackStorageLockingAndResumeFlush();
+	await testUiStatePrototypeGuardsAndPrivilegeBoundaries();
+	await testModuleAuditFixes();
 	console.log("All resilience fix tests passed!");
 }
 

@@ -1,5 +1,6 @@
 // background/handlers/m3u8_scanner.js
 
+import { isSafeWebUrl } from "../../utils/security.module.js";
 import { broadcastLog, broadcastToTabs } from "../messaging.js";
 import { storage } from "../storage_instance.js";
 
@@ -10,6 +11,8 @@ const _detectedUrlsState = {};
 let _onDetectionCallback = null;
 
 const SCANNER_STATE_KEY = "m3u8_scanner_state";
+const ACTIVE_SCANNER_WINDOWS_KEY = "m3u8_active_scanner_windows";
+export const SCANNER_CLEANUP_ALARM_PREFIX = "scanner-window-cleanup-";
 
 const getSessionStorage = () => {
 	if (typeof chrome !== "undefined" && chrome?.storage?.session) {
@@ -18,28 +21,169 @@ const getSessionStorage = () => {
 	return chrome?.storage?.local || null;
 };
 
+async function registerActiveScannerWindow(windowId, tabId, timeoutInSeconds) {
+	if (!windowId || !tabId) return;
+	const store = getSessionStorage();
+	const expiresAt = Date.now() + Math.max((timeoutInSeconds || 60) + 15, 30) * 1000;
+	if (store) {
+		try {
+			const res = await store.get(ACTIVE_SCANNER_WINDOWS_KEY);
+			const active =
+				res?.[ACTIVE_SCANNER_WINDOWS_KEY] && typeof res[ACTIVE_SCANNER_WINDOWS_KEY] === "object"
+					? { ...res[ACTIVE_SCANNER_WINDOWS_KEY] }
+					: {};
+			active[String(tabId)] = { windowId, tabId, expiresAt };
+			await store.set({ [ACTIVE_SCANNER_WINDOWS_KEY]: active });
+		} catch (e) {
+			console.debug("[Scanner] Failed to persist active scanner window:", e?.message || e);
+		}
+	}
+	if (typeof chrome !== "undefined" && chrome?.alarms?.create) {
+		try {
+			chrome.alarms.create(`${SCANNER_CLEANUP_ALARM_PREFIX}${tabId}`, { when: expiresAt });
+		} catch (e) {
+			console.debug("[Scanner] Failed to create scanner cleanup alarm:", e?.message || e);
+		}
+	}
+}
+
+export async function unregisterActiveScannerWindow(tabId) {
+	if (!tabId) return;
+	const store = getSessionStorage();
+	if (store) {
+		try {
+			const res = await store.get(ACTIVE_SCANNER_WINDOWS_KEY);
+			const active = res?.[ACTIVE_SCANNER_WINDOWS_KEY];
+			if (active && typeof active === "object" && Object.hasOwn(active, String(tabId))) {
+				const next = { ...active };
+				delete next[String(tabId)];
+				await store.set({ [ACTIVE_SCANNER_WINDOWS_KEY]: next });
+			}
+		} catch (e) {
+			console.debug("[Scanner] Failed to clear active scanner window:", e?.message || e);
+		}
+	}
+	if (typeof chrome !== "undefined" && chrome?.alarms?.clear) {
+		try {
+			chrome.alarms.clear(`${SCANNER_CLEANUP_ALARM_PREFIX}${tabId}`);
+		} catch (e) {
+			console.debug("[Scanner] Failed to clear scanner cleanup alarm:", e?.message || e);
+		}
+	}
+}
+
+export async function handleScannerCleanupAlarm(alarmName) {
+	if (typeof alarmName !== "string" || !alarmName.startsWith(SCANNER_CLEANUP_ALARM_PREFIX)) {
+		return;
+	}
+	const tabIdKey = alarmName.slice(SCANNER_CLEANUP_ALARM_PREFIX.length);
+	const store = getSessionStorage();
+	if (!store) return;
+	try {
+		const res = await store.get(ACTIVE_SCANNER_WINDOWS_KEY);
+		const active = res?.[ACTIVE_SCANNER_WINDOWS_KEY];
+		const entry = active && typeof active === "object" ? active[tabIdKey] : null;
+		if (entry?.windowId && chrome?.windows?.remove) {
+			await chrome.windows.remove(entry.windowId).catch(() => {});
+		}
+		if (active && typeof active === "object" && Object.hasOwn(active, tabIdKey)) {
+			const next = { ...active };
+			delete next[tabIdKey];
+			await store.set({ [ACTIVE_SCANNER_WINDOWS_KEY]: next });
+		}
+	} catch (e) {
+		console.debug("[Scanner] Cleanup alarm handler failed:", e?.message || e);
+	}
+}
+
+async function cleanupOrphanedScannerWindows(store) {
+	const now = Date.now();
+	const closedWindowIds = new Set();
+
+	// 1. Close expired or orphaned scanner windows tracked in session storage
+	if (store) {
+		try {
+			const res = await store.get(ACTIVE_SCANNER_WINDOWS_KEY);
+			const active = res?.[ACTIVE_SCANNER_WINDOWS_KEY];
+			if (active && typeof active === "object") {
+				const remaining = {};
+				let changed = false;
+				for (const [tabKey, entry] of Object.entries(active)) {
+					if (!entry || typeof entry !== "object") {
+						changed = true;
+						continue;
+					}
+					const hasLiveWaiter = Boolean(m3u8DetectionPromises[entry.tabId]);
+					const isExpired = typeof entry.expiresAt === "number" && now >= entry.expiresAt;
+					if (!hasLiveWaiter || isExpired) {
+						if (entry.windowId && chrome?.windows?.remove) {
+							chrome.windows.remove(entry.windowId).catch(() => {});
+							closedWindowIds.add(entry.windowId);
+						}
+						if (chrome?.alarms?.clear) {
+							chrome.alarms.clear(`${SCANNER_CLEANUP_ALARM_PREFIX}${tabKey}`);
+						}
+						changed = true;
+					} else {
+						remaining[tabKey] = entry;
+					}
+				}
+				if (changed) {
+					await store.set({ [ACTIVE_SCANNER_WINDOWS_KEY]: remaining });
+				}
+			}
+		} catch (e) {
+			console.debug("[Scanner] Failed to clean tracked scanner windows:", e?.message || e);
+		}
+	}
+
+	// 2. Sweep any remaining orphaned ?mpv_playlist_scanner=true popup windows
+	if (typeof chrome !== "undefined" && chrome?.windows?.getAll && chrome?.windows?.remove) {
+		try {
+			const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["popup"] });
+			if (Array.isArray(windows)) {
+				for (const win of windows) {
+					if (!win?.id || closedWindowIds.has(win.id) || !Array.isArray(win.tabs)) continue;
+					const hasOrphanScannerTab = win.tabs.some(
+						(t) =>
+							typeof t?.url === "string" &&
+							t.url.includes("mpv_playlist_scanner=true") &&
+							!m3u8DetectionPromises[t.id],
+					);
+					if (hasOrphanScannerTab) {
+						chrome.windows.remove(win.id).catch(() => {});
+					}
+				}
+			}
+		} catch (e) {
+			console.debug("[Scanner] Failed to sweep orphaned scanner popups:", e?.message || e);
+		}
+	}
+}
+
 export const scannerInitPromise = (async () => {
 	try {
 		const store = getSessionStorage();
 		if (!store) return;
 		const res = await store.get(SCANNER_STATE_KEY);
 		const saved = res?.[SCANNER_STATE_KEY];
-		if (!saved || typeof saved !== "object") return;
-
-		if (saved.detectedUrlsState && typeof saved.detectedUrlsState === "object") {
-			for (const [tabId, url] of Object.entries(saved.detectedUrlsState)) {
-				if (!(tabId in _detectedUrlsState) && typeof url === "string") {
-					_detectedUrlsState[tabId] = url;
+		if (saved && typeof saved === "object") {
+			if (saved.detectedUrlsState && typeof saved.detectedUrlsState === "object") {
+				for (const [tabId, url] of Object.entries(saved.detectedUrlsState)) {
+					if (!(tabId in _detectedUrlsState) && typeof url === "string") {
+						_detectedUrlsState[tabId] = url;
+					}
+				}
+			}
+			if (saved.lastDetectedUrls && typeof saved.lastDetectedUrls === "object") {
+				for (const [tabId, entry] of Object.entries(saved.lastDetectedUrls)) {
+					if (!(tabId in lastDetectedUrls) && entry && typeof entry.url === "string") {
+						lastDetectedUrls[tabId] = entry;
+					}
 				}
 			}
 		}
-		if (saved.lastDetectedUrls && typeof saved.lastDetectedUrls === "object") {
-			for (const [tabId, entry] of Object.entries(saved.lastDetectedUrls)) {
-				if (!(tabId in lastDetectedUrls) && entry && typeof entry.url === "string") {
-					lastDetectedUrls[tabId] = entry;
-				}
-			}
-		}
+		await cleanupOrphanedScannerWindows(store);
 	} catch (e) {
 		console.debug("[Scanner] Failed to rehydrate state:", e?.message || e);
 	}
@@ -98,29 +242,13 @@ function setupListeners() {
 			if (!isM3u8 && !isMp4) return;
 
 			const promiseInfo = m3u8DetectionPromises[details.tabId];
-			if (promiseInfo) {
-				// Respect user preference for timeout instead of hardcoded 15s
-				storage.get().then((data) => {
-					const activePromise = m3u8DetectionPromises[details.tabId];
-					if (!activePromise || activePromise !== promiseInfo) return;
-					const timeoutMs =
-						(data.settings.uiPreferences.global.streamScannerTimeout || 60) *
-						1000;
-					clearTimeout(activePromise.timeoutId);
-					activePromise.timeoutId = setTimeout(() => {
-						if (m3u8DetectionPromises[details.tabId]) {
-							m3u8DetectionPromises[details.tabId].reject(
-								new Error(
-									`Stream detection timed out after ${timeoutMs / 1000}s.`,
-								),
-							);
-						}
-					}, timeoutMs);
-				});
-			}
-
 			const detectedUrl = details.url;
 			const typeLabel = isM3u8 ? "M3U8" : "MP4";
+
+			// Resolve waiting scanner promise BEFORE duplicate-broadcast throttling so rapid repeats never hang
+			if (promiseInfo) {
+				promiseInfo.resolve(detectedUrl);
+			}
 
 			const now = Date.now();
 			const lastData = lastDetectedUrls[details.tabId];
@@ -150,11 +278,6 @@ function setupListeners() {
 				tabId: details.tabId,
 				url: detectedUrl,
 			});
-
-			if (promiseInfo) {
-				promiseInfo.resolve(detectedUrl);
-				return;
-			}
 		},
 		{
 			urls: ["<all_urls>"],
@@ -167,6 +290,7 @@ function setupListeners() {
 		delete _detectedUrlsState[tabId];
 		delete lastDetectedUrls[tabId];
 		persistScannerState();
+		unregisterActiveScannerWindow(tabId).catch(() => {});
 		if (m3u8DetectionPromises[tabId]) {
 			m3u8DetectionPromises[tabId].reject(new Error("Tab closed."));
 		}
@@ -438,6 +562,10 @@ async function _focusOriginalTab(originalTab) {
  * @returns {Promise<{url: string, title: string, scannerTab: chrome.tabs.Tab}>} A promise that resolves with the detected URL, title, and the scanner tab.
  */
 export async function findM3u8InUrl(url, originalTab) {
+	if (!isSafeWebUrl(url)) {
+		throw new Error("Security Block: Unsafe URL target for scanner.");
+	}
+
 	let scannerTab; // The tab inside the new window
 	let handoffWindow = false;
 
@@ -447,6 +575,7 @@ export async function findM3u8InUrl(url, originalTab) {
 			data.settings.uiPreferences.global.streamScannerTimeout || 60;
 
 		scannerTab = await _createScannerWindow(url);
+		await registerActiveScannerWindow(scannerTab.windowId, scannerTab.id, timeoutInSeconds);
 
 		if (scannerTab.status !== "complete") {
 			const loadTimeoutMs = Math.max(timeoutInSeconds, 15) * 1000;
@@ -548,6 +677,7 @@ export async function findM3u8InUrl(url, originalTab) {
 	} finally {
 		if (!handoffWindow && scannerTab?.windowId && chrome?.windows?.remove) {
 			chrome.windows.remove(scannerTab.windowId).catch(() => {});
+			await unregisterActiveScannerWindow(scannerTab.id);
 		}
 		await _focusOriginalTab(originalTab);
 	}

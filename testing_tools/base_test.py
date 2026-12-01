@@ -11,8 +11,10 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 # Add project root to path
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, PROJECT_ROOT)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
+import file_io
 from utils import logger
 
 class BaseTestCase(unittest.TestCase):
@@ -21,6 +23,14 @@ class BaseTestCase(unittest.TestCase):
     def setUp(self):
         # Create a clean temp directory for logs and data
         self.test_dir = tempfile.mkdtemp()
+        self.test_temp_dir = os.path.join(self.test_dir, "tmp")
+        os.makedirs(self.test_temp_dir, exist_ok=True)
+
+        # Isolate file_io paths so tests never touch live DATA_DIR or shared TEMP_DIR
+        self._orig_file_io_data_dir = file_io.DATA_DIR
+        self._orig_file_io_temp_dir = file_io.TEMP_DIR
+        file_io.TEMP_DIR = self.test_temp_dir
+        file_io.initialize_paths(self.test_dir)
 
         # Mock UI message sender
         self.sent_messages = []
@@ -38,7 +48,11 @@ class BaseTestCase(unittest.TestCase):
         self.browser_error_log = os.path.join(self.test_dir, "browser_errors.log")
 
     def tearDown(self):
+        logger.set_ui_sender(None)
         logger.shutdown()
+        file_io.TEMP_DIR = self._orig_file_io_temp_dir
+        file_io.initialize_paths(self._orig_file_io_data_dir)
+
         if os.path.exists(self.test_dir):
             for attempt in range(3):
                 try:

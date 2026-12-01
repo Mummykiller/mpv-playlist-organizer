@@ -8,15 +8,31 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 (() => {
 	const MPV = window.MPV_INTERNAL;
 
+	const ALLOWED_PAHE_DOMAINS = [
+		"kwik.cx",
+		"animepahe.com",
+		"animepahe.org",
+		"animepahe.si",
+		"animepahe.ru",
+	];
+
+	function isDomainOrSubdomain(hostname, domain) {
+		return hostname === domain || hostname.endsWith(`.${domain}`);
+	}
+
 	MPV.Janitor = class Janitor {
 		constructor() {
-			this.hostname = window.location.hostname;
+			this.hostname = (window.location.hostname || "").toLowerCase();
+			this._pollInterval = null;
+			this._isDestroyed = false;
 			this._initAutomations();
 		}
 
 		_initAutomations() {
 			// 1. Kwik / AnimePahe Auto-Clicker
-			if (this.hostname.includes("kwik.cx") || this.hostname.includes("animepahe")) {
+			if (
+				ALLOWED_PAHE_DOMAINS.some((d) => isDomainOrSubdomain(this.hostname, d))
+			) {
 				this._runPaheAutoClicker();
 			}
 		}
@@ -29,26 +45,45 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			let attempts = 0;
 			const maxAttempts = 50; // ~5 seconds of polling
 
-			const interval = setInterval(() => {
+			if (this._pollInterval !== null) {
+				clearInterval(this._pollInterval);
+				this._pollInterval = null;
+			}
+
+			this._pollInterval = setInterval(() => {
+				if (this._isDestroyed) {
+					this.destroy();
+					return;
+				}
 				attempts++;
 				const element = document.querySelector(targetSelector);
-				
+
 				if (element) {
-					console.log(`[Janitor] Found '${targetSelector}' on ${this.hostname}. Clicking...`);
+					console.log(
+						`[Janitor] Found '${targetSelector}' on ${this.hostname}. Clicking...`,
+					);
 					try {
 						element.click();
-						// We don't clear immediately because sometimes one click isn't enough 
+						// We don't clear immediately because sometimes one click isn't enough
 						// or the page takes a moment to react.
-						if (attempts > 5) clearInterval(interval); 
+						if (attempts > 5) this.destroy();
 					} catch (e) {
 						console.warn("[Janitor] Click failed:", e);
 					}
 				}
 
 				if (attempts >= maxAttempts) {
-					clearInterval(interval);
+					this.destroy();
 				}
 			}, 100);
+		}
+
+		destroy() {
+			this._isDestroyed = true;
+			if (this._pollInterval !== null) {
+				clearInterval(this._pollInterval);
+				this._pollInterval = null;
+			}
 		}
 	};
 })();

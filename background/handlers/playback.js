@@ -8,36 +8,28 @@ import { broadcastLog, broadcastToTabs } from "../messaging.js";
 import { storage } from "../storage_instance.js";
 import { createHandler } from "../handler_factory.js";
 import { playbackManager } from "../playback_manager.js";
-import { 
-	broadcastPlaylistState, 
-	broadcastPlaybackState, 
+import {
+	broadcastPlaylistState,
+	broadcastPlaybackState,
 	broadcastItemUpdate,
-	getVisualPlaybackState
+	getVisualPlaybackState,
 } from "../ui_broadcaster.js";
+import {
+	getCanonicalFolderId,
+	clearResumeTimeThrottle,
+	flushPendingResumeUpdates,
+	clearCurrentlyPlayingLocked,
+	syncSmartResumePlaylistLocked,
+	updateLastPlayedLocked,
+	updateItemResumeTime,
+	syncPlaybackStatusCurrentlyPlayingLocked,
+	updateItemMarkedAsWatchedLocked,
+	reconcileSessionRestoredLocked,
+} from "../playback_storage_sync.js";
+
+export { clearResumeTimeThrottle, flushPendingResumeUpdates };
 
 const MPV_PLAYLIST_COMPLETED_EXIT_CODE = 99;
-const RESUME_TIME_WRITE_THROTTLE_MS = 10000;
-const resumeTimeThrottles = new Map();
-
-export function clearResumeTimeThrottle(itemIds = null) {
-	if (itemIds === null) {
-		resumeTimeThrottles.clear();
-		return;
-	}
-	const list = Array.isArray(itemIds) ? itemIds : [itemIds];
-	for (const id of list) {
-		if (id) resumeTimeThrottles.delete(id);
-	}
-}
-
-function getCanonicalFolderId(storageData, folderId) {
-	if (!folderId || !storageData?.folders) return folderId;
-	return (
-		Object.keys(storageData.folders).find(
-			(id) => id.toLowerCase() === folderId.toLowerCase(),
-		) || folderId
-	);
-}
 
 /**
  * Filters out the currently active item from a list of IDs to prevent 
@@ -89,9 +81,6 @@ function getDirectionalFinishedIds(playlist, finishedIds, sessionWatchedIds = nu
  * Sends clear confirmation prompt to the active browser tab and stores pendingClear in session.
  */
 async function promptClearConfirmation(folderId, targetIds, folder, clearScope, isQuitting = false) {
-	const activeTab = await getActiveTab();
-	if (!activeTab?.id) return;
-
 	if (targetIds.length === 0) {
 		console.debug(`[Background]: No items from scope '${clearScope}' remain in playlist for '${folderId}'. Skipping prompt.`);
 		return;
@@ -111,6 +100,9 @@ async function promptClearConfirmation(folderId, targetIds, folder, clearScope, 
 		session.pendingClear = pendingClear;
 		playbackManager.persistSessions();
 	}
+
+	const activeTab = await getActiveTab();
+	if (!activeTab?.id) return;
 
 	chrome.tabs
 		.sendMessage(activeTab.id, {
@@ -266,6 +258,7 @@ export async function handleItemNaturalCompletion(data) {
 
 export async function handleMpvQuitting(data) {
 	await playbackManager.initPromise;
+	await flushPendingResumeUpdates();
 	const { folderId, isNaturalCompletion, playedIds, watchedIds, sessionIds } = data;
 	const storageData = folderId ? await storage.get() : null;
 	const actualFolderId = folderId ? getCanonicalFolderId(storageData, folderId) : folderId;
@@ -346,6 +339,7 @@ export async function handleMpvExited(data) {
 		session.isPlaying = false;
 		playbackManager.persistSessions();
 	}
+	await flushPendingResumeUpdates();
 	clearResumeTimeThrottle();
 
 	// Clear cache on exit before broadcasting state
@@ -383,22 +377,7 @@ export async function handleMpvExited(data) {
 		type: "info",
 	});
 
-	const storageData = await storage.get();
-	const actualFolderId = getCanonicalFolderId(storageData, folderId);
-	const folder = storageData.folders?.[actualFolderId];
-
-	if (folder && Array.isArray(folder.playlist)) {
-		let playingFlagCleared = false;
-		folder.playlist.forEach((item) => {
-			if (item.currentlyPlaying) {
-				item.currentlyPlaying = false;
-				playingFlagCleared = true;
-			}
-		});
-		if (playingFlagCleared) {
-			await storage.set(storageData, actualFolderId);
-		}
-	}
+	const { actualFolderId, folder, globalPrefs } = await clearCurrentlyPlayingLocked(folderId);
 
 	// Only attempt to clear if it wasn't already handled early AND it looks like a natural completion
 	if (!wasEarlyHandled) {
@@ -406,7 +385,6 @@ export async function handleMpvExited(data) {
 		const isNaturalCompletion = returnCode === MPV_PLAYLIST_COMPLETED_EXIT_CODE;
 
 		if (isNaturalCompletion && folder && folder.playlist) {
-			const globalPrefs = storageData.settings.uiPreferences.global;
 			const clearMode = globalPrefs.clearOnCompletion || "no";
 			
 			const watchedSet = new Set(data.watchedIds || data.playedIds || []);
@@ -449,7 +427,7 @@ export async function handleMpvExited(data) {
 
 				await promptClearConfirmation(actualFolderId, targetIds, folder, clearScope, true);
 			}
-		} else if (isNaturalCompletion === false && (storageData?.settings?.uiPreferences?.global?.clearOnCompletion || "no") !== "no") {
+		} else if (isNaturalCompletion === false && (globalPrefs.clearOnCompletion || "no") !== "no") {
 			broadcastLog({
 				text: `[Background]: MPV exited with code ${returnCode}. Playlist will not be cleared (requires natural completion).`,
 				type: "info",
@@ -916,19 +894,13 @@ async function _handlePlayM3ULogic(request, data) {
 		playbackManager.persistSessions();
 
 		if (response.playlistItems && folderId) {
-			const freshData = await storage.get();
-			const actualFolderId = getCanonicalFolderId(freshData, folderId);
-			if (freshData.folders?.[actualFolderId]) {
+			const synced = await syncSmartResumePlaylistLocked(folderId, response.playlistItems);
+			if (synced.updated) {
 				broadcastLog({
-					text: `[Background]: Syncing Smart Resume reordering for folder '${actualFolderId}'.`,
+					text: `[Background]: Syncing Smart Resume reordering for folder '${synced.actualFolderId}'.`,
 					type: "info",
 				});
-				freshData.folders[actualFolderId].playlist = response.playlistItems;
-				if (response.playlistItems.length > 0) {
-					freshData.folders[actualFolderId].lastPlayedId = response.playlistItems[0].id;
-				}
-				await storage.set(freshData, actualFolderId);
-				await broadcastPlaylistState(actualFolderId, response.playlistItems);
+				await broadcastPlaylistState(synced.actualFolderId, synced.playlist);
 			}
 		}
 
@@ -949,14 +921,12 @@ async function _handlePlayM3ULogic(request, data) {
 }
 
 export async function handleUpdateLastPlayed(data) {
-	let { folderId, itemId, isPending } = data;
+	const { folderId, itemId, isPending } = data;
 	if (!folderId || !itemId || itemId === -1 || itemId === "-1") return;
 
 	if (!isPending) {
-		const storageData = await storage.get();
-		
-		// Case-insensitive lookup for folder
-		const actualFolderId = getCanonicalFolderId(storageData, folderId);
+		const outcome = await updateLastPlayedLocked(folderId, itemId);
+		const actualFolderId = outcome.actualFolderId;
 
 		broadcastLog({
 			text: `[Background]: Tracker reported lastPlayedId update for folder '${actualFolderId}': ${itemId}`,
@@ -965,16 +935,7 @@ export async function handleUpdateLastPlayed(data) {
 			folderId: actualFolderId
 		});
 
-		if (storageData.folders[actualFolderId]) {
-			storageData.folders[actualFolderId].lastPlayedId = itemId;
-			
-			// Mutually Exclusive currentlyPlaying update
-			storageData.folders[actualFolderId].playlist.forEach(item => {
-				item.currentlyPlaying = (item.id === itemId);
-			});
-
-			await storage.set(storageData, actualFolderId);
-
+		if (outcome.found) {
 			const currentCache = (await chrome.storage.local.get("mpv_playback_cache")).mpv_playback_cache || {};
 			if (currentCache.folderId?.toLowerCase() === folderId.toLowerCase()) {
 				currentCache.isIdle = false;
@@ -986,41 +947,12 @@ export async function handleUpdateLastPlayed(data) {
 			debouncedSyncToNativeHostFile(null, true);
 		}
 		
-		await broadcastPlaylistState(actualFolderId, storageData.folders[actualFolderId]?.playlist);
+		await broadcastPlaylistState(actualFolderId, outcome.playlist);
 	}
 }
 
 export async function handleUpdateItemResumeTime(data) {
-	const { folderId, itemId, resumeTime, lastModified } = data;
-	if (!folderId || !itemId || itemId === -1 || itemId === "-1") return;
-
-	const storageData = await storage.get();
-	const actualFolderId = getCanonicalFolderId(storageData, folderId);
-
-	if (actualFolderId && storageData.folders?.[actualFolderId]) {
-		const folder = storageData.folders[actualFolderId];
-		const item = folder.playlist.find(i => i.id === itemId);
-		
-		if (item) {
-			item.resumeTime = resumeTime;
-			item.lastModified = lastModified || Date.now();
-			
-			const now = Date.now();
-			const lastWrite = resumeTimeThrottles.get(itemId) || 0;
-
-			// PERSISTENCE THROTTLE: Only write to storage/disk every 10 seconds
-			if (now - lastWrite >= RESUME_TIME_WRITE_THROTTLE_MS) {
-				resumeTimeThrottles.set(itemId, now);
-				await storage.set(storageData, actualFolderId);
-				debouncedSyncToNativeHostFile(actualFolderId, false);
-			}
-			
-			// REAL-TIME BROADCAST: Always send lightweight delta for UI progress bars (if any)
-			broadcastItemUpdate(actualFolderId, itemId, {
-				resumeTime: item.resumeTime
-			});
-		}
-	}
+	return updateItemResumeTime(data);
 }
 
 export async function handlePlaybackStatusChanged(data) {
@@ -1028,8 +960,8 @@ export async function handlePlaybackStatusChanged(data) {
 	const { folderId, isPaused, isIdle, sessionIds, watchedIds, lastPlayedId } = data;
 	if (!folderId) return;
 
-	const storageData = await storage.get();
-	const actualFolderId = getCanonicalFolderId(storageData, folderId);
+	const snapshot = await storage.get();
+	const actualFolderId = getCanonicalFolderId(snapshot, folderId);
 
 	const cacheData = {
 		folderId: actualFolderId,
@@ -1051,26 +983,15 @@ export async function handlePlaybackStatusChanged(data) {
 		playbackManager.persistSessions();
 	}
 
+	if (isPaused === true) {
+		await flushPendingResumeUpdates();
+	}
+
 	broadcastPlaybackState(actualFolderId);
 
-	const folder = storageData.folders[actualFolderId];
-	if (folder) {
-		// Sync currently_playing flag to storage so it survives browser-to-python syncs
-		if (lastPlayedId) {
-			let changed = false;
-			folder.playlist.forEach(item => {
-				const isCurrent = item.id === lastPlayedId;
-				if (item.currentlyPlaying !== isCurrent) {
-					item.currentlyPlaying = isCurrent;
-					item.lastModified = Date.now();
-					changed = true;
-				}
-			});
-			if (changed) {
-				await storage.set(storageData, actualFolderId);
-			}
-		}
-		await broadcastPlaylistState(actualFolderId, folder.playlist);
+	const synced = await syncPlaybackStatusCurrentlyPlayingLocked(actualFolderId, lastPlayedId);
+	if (synced.found) {
+		await broadcastPlaylistState(synced.actualFolderId, synced.playlist);
 	}
 }
 
@@ -1096,38 +1017,29 @@ export async function handleUpdateItemMarkedAsWatchedInternal(data, options = {}
 	const lastModified = data.lastModified ?? data.last_modified;
 	if (!folderId || !itemId || itemId === -1 || itemId === "-1") return;
 
-	const storageData = await storage.get();
-	const actualFolderId = getCanonicalFolderId(storageData, folderId);
+	const outcome = await updateItemMarkedAsWatchedLocked({
+		folderId,
+		itemId,
+		markedAsWatched,
+		watched,
+		lastModified,
+	});
 
-	if (actualFolderId && storageData.folders?.[actualFolderId]) {
-		const folder = storageData.folders[actualFolderId];
-		for (const item of folder.playlist) {
-			if (item.id === itemId) {
-				if (markedAsWatched !== undefined) item.markedAsWatched = markedAsWatched;
-				if (watched !== undefined) item.watched = watched;
-				item.lastModified = lastModified || Date.now();
-				
-				// Manual persistence here is needed if we want it to work for BOTH 
-				// the createHandler wrapper AND the raw native listener.
-				await storage.set(storageData, actualFolderId);
-				
-				// SYNC TO NATIVE: Ensure the native tracker knows about the manual update
-				// Guard: Only sync if the request DID NOT come from the native host itself
-				if (!options.isNative) {
-					nativeLink.updateItemMarkedAsWatched(actualFolderId, itemId, {
-						markedAsWatched: item.markedAsWatched,
-						watched: item.watched
-					}).catch(e => console.warn("[PlaybackHandler] Failed to sync watch status to native:", e));
-				}
-
-				// DELTA UPDATE: Notify UI to update just this item
-				broadcastItemUpdate(actualFolderId, itemId, {
-					watched: item.watched,
-					markedAsWatched: item.markedAsWatched
-				});
-				break;
-			}
+	if (outcome.found) {
+		// SYNC TO NATIVE: Ensure the native tracker knows about the manual update
+		// Guard: Only sync if the request DID NOT come from the native host itself
+		if (!options.isNative) {
+			nativeLink.updateItemMarkedAsWatched(outcome.actualFolderId, itemId, {
+				markedAsWatched: outcome.markedAsWatched,
+				watched: outcome.watched
+			}).catch(e => console.warn("[PlaybackHandler] Failed to sync watch status to native:", e));
 		}
+
+		// DELTA UPDATE: Notify UI to update just this item
+		broadcastItemUpdate(outcome.actualFolderId, itemId, {
+			watched: outcome.watched,
+			markedAsWatched: outcome.markedAsWatched
+		});
 	}
 }
 
@@ -1262,36 +1174,13 @@ export async function handleSessionRestored(request) {
 		};
 		await playbackManager.setPlaybackCache(cacheData);
 
-		const storageData = await storage.get();
-		const rawFolderId = result.folderId;
-		const folderId = getCanonicalFolderId(storageData, rawFolderId);
-		const folder = storageData.folders?.[folderId];
-
-		if (!folder) {
-			broadcastLog({ text: `[Background]: Restoration rejected. Folder '${folderId}' not found in browser storage.`, type: "warning" });
+		const reconciled = await reconcileSessionRestoredLocked(result.folderId, result);
+		if (!reconciled.found) {
+			broadcastLog({ text: `[Background]: Restoration rejected. Folder '${reconciled.folderId}' not found in browser storage.`, type: "warning" });
 			return;
 		}
 
-		broadcastLog({ text: `Reconnected to mpv playlist (${folder.name || folderId})`, type: "info" });
-
-		let needsSave = false;
-		if (result.lastPlayedId && result.lastPlayedId !== folder.lastPlayedId) {
-			folder.lastPlayedId = result.lastPlayedId;
-			needsSave = true;
-		}
-
-		if (result.playlist && Array.isArray(result.playlist)) {
-			const diskPlaylistMap = new Map(result.playlist.map((item) => [item.id, item]));
-			folder.playlist.forEach((item) => {
-				const diskItem = diskPlaylistMap.get(item.id);
-				if (diskItem && diskItem.resumeTime !== undefined && item.resumeTime !== diskItem.resumeTime) {
-					item.resumeTime = diskItem.resumeTime;
-					needsSave = true;
-				}
-			});
-		}
-
-		if (needsSave) await storage.set(storageData, folderId);
-		await broadcastPlaylistState(folderId, folder.playlist);
+		broadcastLog({ text: `Reconnected to mpv playlist (${reconciled.folderName})`, type: "info" });
+		await broadcastPlaylistState(reconciled.folderId, reconciled.playlist);
 	}
 }

@@ -200,7 +200,7 @@ class TestServerAndInstaller(BaseTestCase):
         self.assertEqual(result["shell_rc"], "~/.zshrc")
         expected_session = f'export PATH="$PATH:"{shlex.quote(special_dir)}'
         self.assertEqual(result["session_command"], expected_session)
-        self.assertIn(shlex.quote(expected_session), result["persist_command"])
+        self.assertIn(f"printf '%s\\n' {shlex.quote(expected_session)}", result["persist_command"])
         self.assertTrue(result["persist_command"].endswith(">> ~/.zshrc"))
         self.assertTrue(any(expected_session in line for line in logs))
         self.assertTrue(any("~/.zshrc" in line for line in logs))
@@ -218,12 +218,15 @@ class TestServerAndInstaller(BaseTestCase):
         fake_proc = MagicMock(returncode=0, stderr="", stdout="")
 
         with patch.object(installer_logic.services, "check_mpv_and_ytdlp_status", return_value=fake_status), \
-             patch.object(installer_logic.subprocess, "run", return_value=fake_proc):
+             patch.object(installer_logic.subprocess, "run", return_value=fake_proc) as mock_run:
             report, has_err = logic.run_diagnostics("brave")
 
         self.assertFalse(has_err)
         self.assertIn("yt-dlp found: 2026.01.01", report)
         self.assertIn("Cookie access successful for brave", report)
+        mock_run.assert_called_once()
+        self.assertIn("env", mock_run.call_args.kwargs)
+        self.assertNotIn("PYTHONPATH", mock_run.call_args.kwargs["env"])
         joined_logs = "\n".join(logs)
         self.assertIn("Checking yt-dlp...", joined_logs)
         self.assertIn("Checking mpv...", joined_logs)
@@ -231,6 +234,14 @@ class TestServerAndInstaller(BaseTestCase):
         self.assertIn("Checking Node.js...", joined_logs)
         self.assertIn("Testing browser cookie extraction for 'brave'...", joined_logs)
         self.assertIn("Diagnostics complete.", joined_logs)
+
+        # Invalid browser is rejected before spawning yt-dlp
+        with patch.object(installer_logic.services, "check_mpv_and_ytdlp_status", return_value=fake_status), \
+             patch.object(installer_logic.subprocess, "run") as mock_run_bad:
+            bad_report, bad_err = logic.run_diagnostics("not-a-browser;id")
+        self.assertTrue(bad_err)
+        self.assertIn("Unsupported browser", bad_report)
+        mock_run_bad.assert_not_called()
 
     # --- Docs-vs-code drift checks ---
 
@@ -496,8 +507,12 @@ class TestServerAndInstaller(BaseTestCase):
         self.assertTrue(os.path.islink(os.path.join(path_b, f"{installer_logic.HOST_NAME}.json")))
 
     def test_installer_ui_thread_safe_install_and_browser_selector_enabled(self):
-        """HostManagerApp reads Tk vars on main thread for install and keeps browser/diagnostics enabled."""
+        """HostManagerApp reads Tk vars on main thread for install, marks thread daemon=True, and supports Firefox-family browsers."""
         from installer_src import installer_ui
+
+        for ff_browser in ("firefox", "librewolf", "waterfox", "zen"):
+            self.assertIn(ff_browser, installer_logic.SUPPORTED_BROWSERS)
+            self.assertIn(ff_browser, security.ALLOWED_COOKIE_BROWSERS)
 
         app = installer_ui.HostManagerApp.__new__(installer_ui.HostManagerApp)
         app.extension_id_var = MagicMock()
@@ -509,6 +524,10 @@ class TestServerAndInstaller(BaseTestCase):
         app.enable_youtube_bypass_var = MagicMock()
         app.enable_youtube_bypass_var.get.return_value = True
         app.install_button = MagicMock()
+        app.uninstall_button = MagicMock()
+        app.cli_button = MagicMock()
+        app.path_button = MagicMock()
+        app.detect_id_btn = MagicMock()
         app.browser_combobox = MagicMock()
         app.diagnostics_btn = MagicMock()
         app.browser_label = MagicMock()
@@ -525,8 +544,284 @@ class TestServerAndInstaller(BaseTestCase):
         mock_thread.assert_called_once_with(
             target=app._install_thread,
             args=("abcdefghijklmnopabcdefghijklmnop", False, "chrome", True),
+            daemon=True,
         )
         mock_thread.return_value.start.assert_called_once()
+        # Action buttons should all be disabled while operation is running
+        app.install_button.config.assert_called_with(state=installer_ui.tk.DISABLED)
+        app.uninstall_button.config.assert_called_with(state=installer_ui.tk.DISABLED)
+        app.cli_button.config.assert_called_with(state=installer_ui.tk.DISABLED)
+
+        # Invalid browser is rejected before spawning a thread
+        app._operation_in_progress = False
+        app.browser_var.get.return_value = "evil_browser"
+        app.create_bypass_var.get.return_value = True
+        with patch.object(installer_ui.messagebox, "showerror") as mock_err, \
+             patch.object(installer_ui.threading, "Thread") as mock_thread2:
+            app.run_install()
+        mock_err.assert_called_once()
+        mock_thread2.assert_not_called()
+
+        # Dialog wait returns empty string promptly if root window was closed
+        app.root = MagicMock()
+        app.root.winfo_exists.return_value = False
+        app.root.after.return_value = None
+        self.assertEqual(app._ask_directory_sync("Pick folder"), "")
+
+    def test_installer_relaunch_pythonw_requires_gui_available(self):
+        """installer._should_relaunch_pythonw skips console-less pythonw.exe when Tkinter is unavailable."""
+        import installer
+
+        fake_bin_dir = os.path.join(self.test_dir, "pywin")
+        os.makedirs(fake_bin_dir, exist_ok=True)
+        fake_py = os.path.join(fake_bin_dir, "python.exe")
+        fake_pyw = os.path.join(fake_bin_dir, "pythonw.exe")
+        for p in (fake_py, fake_pyw):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("")
+
+        # Headless / missing Tkinter must NOT relaunch under pythonw.exe
+        self.assertIsNone(
+            installer._should_relaunch_pythonw(
+                gui_available=False, platform_name="win32", executable=fake_py, argv=["installer.py"]
+            )
+        )
+        # Explicit --cli flag must NOT relaunch
+        self.assertIsNone(
+            installer._should_relaunch_pythonw(
+                gui_available=True, platform_name="win32", executable=fake_py, argv=["installer.py", "--cli"]
+            )
+        )
+        # GUI available on win32 with python.exe returns pythonw.exe
+        self.assertEqual(
+            installer._should_relaunch_pythonw(
+                gui_available=True, platform_name="win32", executable=fake_py, argv=["installer.py"]
+            ),
+            fake_pyw,
+        )
+
+    def test_unix_install_preserves_custom_mpv_path_and_ask_file_fallback(self):
+        """UnixLogic.install preserves existing config mpv_path and falls back to ask_file before 'mpv'."""
+        fake_script = os.path.join(self.test_dir, installer_logic.SCRIPT_NAME)
+        with open(fake_script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n")
+        fake_data_dir = os.path.join(self.test_dir, "data")
+        os.makedirs(fake_data_dir, exist_ok=True)
+
+        custom_mpv = os.path.join(self.test_dir, "custom_mpv")
+        with open(custom_mpv, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(custom_mpv, 0o755)
+
+        fake_status = {
+            "ffmpeg": {"found": False, "path": None},
+            "node": {"found": False, "path": None},
+        }
+        valid_id = "abcdefghijklmnopabcdefghijklmnop"
+        saved_configs = []
+
+        # Case 1: not in PATH, valid custom mpv in config -> preserved
+        logic1 = installer_logic.LinuxLogic(lambda _m: None)
+        with patch.object(installer_logic, "INSTALL_DIR", self.test_dir), \
+             patch.object(installer_logic, "DATA_DIR", fake_data_dir), \
+             patch.object(installer_logic.file_io, "DATA_DIR", fake_data_dir), \
+             patch.object(installer_logic.shutil, "which", return_value=None), \
+             patch.object(installer_logic.file_io, "get_mpv_executable", return_value=custom_mpv), \
+             patch.object(installer_logic.file_io, "set_settings", side_effect=saved_configs.append), \
+             patch.object(installer_logic.services, "get_gpu_vendor", return_value="intel"), \
+             patch.object(installer_logic.services, "check_mpv_and_ytdlp_status", return_value=fake_status), \
+             patch.object(logic1, "get_browser_configs", return_value={}):
+            logic1.install(valid_id, True, "librewolf", False)
+
+        self.assertEqual(saved_configs[-1]["mpv_path"], custom_mpv)
+        self.assertEqual(saved_configs[-1]["browser_for_url_analysis"], "librewolf")
+
+        # Case 2: not in PATH, config has default 'mpv' -> prompts ask_file
+        picked_mpv = os.path.join(self.test_dir, "picked_mpv")
+        logic2 = installer_logic.LinuxLogic(lambda _m: None, ask_file_func=lambda _t, _ft: picked_mpv)
+        with patch.object(installer_logic, "INSTALL_DIR", self.test_dir), \
+             patch.object(installer_logic, "DATA_DIR", fake_data_dir), \
+             patch.object(installer_logic.file_io, "DATA_DIR", fake_data_dir), \
+             patch.object(installer_logic.shutil, "which", return_value=None), \
+             patch.object(installer_logic.file_io, "get_mpv_executable", return_value="mpv"), \
+             patch.object(installer_logic.file_io, "set_settings", side_effect=saved_configs.append), \
+             patch.object(installer_logic.services, "get_gpu_vendor", return_value="intel"), \
+             patch.object(installer_logic.services, "check_mpv_and_ytdlp_status", return_value=fake_status), \
+             patch.object(logic2, "get_browser_configs", return_value={}):
+            logic2.install(valid_id, False, "brave", False)
+
+        self.assertEqual(saved_configs[-1]["mpv_path"], picked_mpv)
+
+    def test_windows_logic_install_bat_percent_escaping_and_path_rstrip(self):
+        """WindowsLogic escapes '%' as '%%' in .bat paths and strips trailing ';' when updating PATH."""
+        fake_data_dir = os.path.join(self.test_dir, "win_data")
+        os.makedirs(fake_data_dir, exist_ok=True)
+        install_dir = os.path.join(self.test_dir, "dir%100%test")
+        os.makedirs(install_dir, exist_ok=True)
+        fake_py = os.path.join(self.test_dir, "py%PATH%dir", "pythonw.exe")
+        fake_mpv = os.path.join(self.test_dir, "mpv.exe")
+        with open(fake_mpv, "w", encoding="utf-8") as fh:
+            fh.write("")
+
+        registry_writes = []
+        path_writes = []
+
+        class FakeRegKey:
+            def __init__(self, path_val=None):
+                self.path_val = path_val
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        fake_winreg = MagicMock()
+        fake_winreg.HKEY_CURRENT_USER = "HKCU"
+        fake_winreg.REG_SZ = 1
+        fake_winreg.REG_EXPAND_SZ = 2
+        fake_winreg.KEY_READ = 1
+        fake_winreg.KEY_WRITE = 2
+        fake_winreg.CreateKey.side_effect = lambda _h, k: FakeRegKey(k)
+        fake_winreg.SetValue.side_effect = lambda key, _sub, _t, val: registry_writes.append((key.path_val, val))
+        fake_winreg.OpenKey.return_value = FakeRegKey("Environment")
+        fake_winreg.QueryValueEx.return_value = (r"C:\Windows\System32;", 2)
+        fake_winreg.SetValueEx.side_effect = lambda _k, name, _r, _t, val: path_writes.append((name, val))
+
+        fake_status = {
+            "ffmpeg": {"found": True, "path": r"C:\ffmpeg\ffmpeg.exe"},
+            "node": {"found": True, "path": r"C:\node\node.exe"},
+        }
+        valid_id = "abcdefghijklmnopabcdefghijklmnop"
+        logic = installer_logic.WindowsLogic(lambda _m: None)
+
+        with patch.object(installer_logic, "INSTALL_DIR", install_dir), \
+             patch.object(installer_logic, "DATA_DIR", fake_data_dir), \
+             patch.object(installer_logic.file_io, "DATA_DIR", fake_data_dir), \
+             patch.object(installer_logic, "winreg", fake_winreg), \
+             patch.object(installer_logic.sys, "executable", fake_py), \
+             patch.object(installer_logic.shutil, "which", return_value=fake_mpv), \
+             patch.object(installer_logic.file_io, "set_settings"), \
+             patch.object(installer_logic.services, "get_gpu_vendor", return_value="nvidia"), \
+             patch.object(installer_logic.services, "check_mpv_and_ytdlp_status", return_value=fake_status):
+            logic.install(valid_id, True, "firefox", False)
+            logic.install_cli()
+            add_res = logic.add_to_path()
+
+        with open(os.path.join(install_dir, "run_native_host.bat"), "r", encoding="utf-8") as fh:
+            host_bat = fh.read()
+        with open(os.path.join(install_dir, "mpv-cli.bat"), "r", encoding="utf-8") as fh:
+            cli_bat = fh.read()
+
+        # pythonw.exe converted to python.exe and '%' escaped as '%%' while keeping %~dp0 and %* intact
+        self.assertIn("py%%PATH%%dir", host_bat)
+        self.assertIn("python.exe", host_bat)
+        self.assertIn("%~dp0native_host.py", host_bat)
+        self.assertIn("%*", host_bat)
+        self.assertIn("dir%%100%%test", cli_bat)
+        self.assertIn("py%%PATH%%dir", cli_bat)
+
+        # Registry received native manifest entries
+        self.assertGreaterEqual(len(registry_writes), 6)
+        # add_to_path stripped trailing ';' so there is no ';;'
+        self.assertEqual(add_res, "Success")
+        self.assertEqual(path_writes[0][0], "Path")
+        self.assertNotIn(";;", path_writes[0][1])
+        self.assertEqual(path_writes[0][1], f"C:\\Windows\\System32;{install_dir}")
+
+    def test_macos_logic_configs_decoder_and_shell_rc(self):
+        """MacOSLogic targets ~/Library/Application Support, selects videotoolbox decoder, and uses printf."""
+        fake_script = os.path.join(self.test_dir, installer_logic.SCRIPT_NAME)
+        with open(fake_script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n")
+        fake_data_dir = os.path.join(self.test_dir, "mac_data")
+        os.makedirs(fake_data_dir, exist_ok=True)
+        fake_status = {"ffmpeg": {"found": False, "path": None}, "node": {"found": False, "path": None}}
+        saved_configs = []
+
+        logic = installer_logic.MacOSLogic(lambda _m: None)
+        configs = logic.get_browser_configs()
+        self.assertIn("Google Chrome", configs)
+        self.assertIn("Library/Application Support", configs["Google Chrome"])
+        self.assertIn("Library/Application Support", logic.get_browser_user_data_dir("brave"))
+
+        with patch.object(installer_logic, "INSTALL_DIR", self.test_dir), \
+             patch.object(installer_logic, "DATA_DIR", fake_data_dir), \
+             patch.object(installer_logic.file_io, "DATA_DIR", fake_data_dir), \
+             patch.object(installer_logic.platform, "system", return_value="Darwin"), \
+             patch.object(installer_logic.file_io, "set_settings", side_effect=saved_configs.append), \
+             patch.object(installer_logic.services, "get_gpu_vendor", return_value="apple"), \
+             patch.object(installer_logic.services, "check_mpv_and_ytdlp_status", return_value=fake_status), \
+             patch.object(logic, "get_browser_configs", return_value={}), \
+             patch.dict(os.environ, {"SHELL": "/bin/bash"}):
+            logic.install("abcdefghijklmnopabcdefghijklmnop", True, "zen", False)
+            path_info = logic.add_to_path()
+
+        self.assertEqual(saved_configs[-1]["mpv_decoder"], "videotoolbox")
+        self.assertEqual(saved_configs[-1]["browser_for_url_analysis"], "zen")
+        self.assertEqual(path_info["shell_rc"], "~/.bash_profile")
+        self.assertIn("printf '%s\\n'", path_info["persist_command"])
+
+    def test_installer_cli_browser_validation_and_workflows(self):
+        """CommandLineApp validates browsers against ALLOWED_COOKIE_BROWSERS and supports Firefox-family browsers."""
+        import installer_cli
+
+        app = installer_cli.CommandLineApp.__new__(installer_cli.CommandLineApp)
+        app.logic = MagicMock()
+        app.logic.check_dependencies.return_value = []
+        app.logic.run_diagnostics.return_value = ("OK", False)
+        app.logic.add_to_path.return_value = {
+            "status": "manual",
+            "directory": "/tmp/mpv",
+            "shell_rc": "~/.bashrc",
+            "persist_command": "printf '%s\\n' 'export PATH=\"$PATH:\"/tmp/mpv' >> ~/.bashrc",
+            "session_command": 'export PATH="$PATH:"/tmp/mpv',
+        }
+
+        valid_id = "abcdefghijklmnopabcdefghijklmnop"
+
+        # Invalid browser during install is rejected without invoking logic.install
+        with patch("builtins.input", side_effect=[valid_id, "y", "bogusbrowser"]), \
+             patch("sys.stdout", new_callable=io.StringIO) as out_bad:
+            app.perform_install()
+        self.assertIn("Unsupported browser", out_bad.getvalue())
+        app.logic.install.assert_not_called()
+
+        # Firefox-family browser ('waterfox') is accepted and forwarded
+        with patch("builtins.input", side_effect=[valid_id, "y", "waterfox", "n"]), \
+             patch("sys.stdout", new_callable=io.StringIO) as out_ok:
+            app.perform_install()
+        app.logic.install.assert_called_once_with(valid_id, True, "waterfox", False)
+        self.assertIn("SUCCESS", out_ok.getvalue())
+
+        # Diagnostics rejects invalid browser and runs valid Firefox-family browser
+        with patch("builtins.input", side_effect=["invalid_browser"]), \
+             patch("sys.stdout", new_callable=io.StringIO) as diag_bad:
+            app.perform_diagnostics()
+        self.assertIn("Unsupported browser", diag_bad.getvalue())
+        app.logic.run_diagnostics.assert_not_called()
+
+        with patch("builtins.input", side_effect=["firefox"]), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            app.perform_diagnostics()
+        app.logic.run_diagnostics.assert_called_once_with("firefox")
+
+        with patch("sys.stdout", new_callable=io.StringIO) as path_out:
+            app.perform_add_to_path()
+        self.assertIn("Manual PATH setup required", path_out.getvalue())
+
+    def test_run_suite_is_silent_pass_inspects_body_not_exception_type(self):
+        """run_suite._is_silent_pass ignores calls in handler_node.type so 'except get_exc(): pass' is flagged."""
+        import ast
+        import run_suite
+
+        tree = ast.parse("try:\n    x()\nexcept get_exc():\n    pass\n")
+        handler = next(n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler))
+        self.assertTrue(run_suite._is_silent_pass(handler))
+
+        tree_logged = ast.parse("try:\n    x()\nexcept ValueError as e:\n    log(e)\n")
+        handler_logged = next(n for n in ast.walk(tree_logged) if isinstance(n, ast.ExceptHandler))
+        self.assertFalse(run_suite._is_silent_pass(handler_logged))
 
 
 if __name__ == "__main__":

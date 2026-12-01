@@ -7,6 +7,8 @@ Usage:
 By default, ports from `yt-tools-standalone/` into the repository root.
 """
 
+from __future__ import annotations
+
 import os
 import sys
 
@@ -54,23 +56,35 @@ def validate_source_dir(source_dir: Path) -> None:
 		)
 
 
+YT_CSS_BEGIN = "/* BEGIN SHINKU YT TOOLS */"
+YT_CSS_END = "/* END SHINKU YT TOOLS */"
+
+
 def adapt_service_for_main(service_src: str) -> str:
 	"""Restore main-extension imports, icon paths, and title in background/yt_tools_service.js."""
 	target_import = 'import { logger } from "../utils/SystemLogger.module.js";'
 	adapted = service_src
 	if target_import not in adapted:
 		adapted = re.sub(
-			r"^const logger = console;[ \t]*$",
+			r"^const\s+logger\s*=\s*console;?[ \t]*$",
 			target_import,
 			adapted,
 			count=1,
 			flags=re.MULTILINE,
 		)
 	adapted = re.sub(
+		r"^const\s+IS_STANDALONE_BUILD\s*=\s*true;?[ \t]*$",
+		"const IS_STANDALONE_BUILD = false;",
+		adapted,
+		count=1,
+		flags=re.MULTILINE,
+	)
+	adapted = re.sub(
 		r"(const\s+YT_ACTION_ICONS\s*=\s*\{[^}]*\})",
 		lambda m: m.group(1).replace('"images/icon', '"yt-tools/icons/icon'),
 		adapted,
 		count=1,
+		flags=re.DOTALL,
 	)
 	adapted = adapted.replace(
 		'title: "Shinku\'s YouTube Tools",',
@@ -81,7 +95,11 @@ def adapt_service_for_main(service_src: str) -> str:
 
 def _find_settings_panel_span(html: str) -> tuple[int, int] | None:
 	"""Return (inner_start, inner_end) offsets for `#yt-tools-settings-panel` using balanced div matching."""
-	open_match = re.search(r'<div\s+id="yt-tools-settings-panel"[^>]*>', html)
+	open_match = re.search(
+		r'<div\b[^>]*\bid=["\']yt-tools-settings-panel["\'][^>]*>',
+		html,
+		re.IGNORECASE,
+	)
 	if not open_match:
 		return None
 	inner_start = open_match.end()
@@ -112,7 +130,11 @@ def sync_settings_panel_html(src_html: str, dst_html: str) -> str:
 
 
 def extract_yt_css_section(css_text: str) -> str:
-	"""Locate the YouTube Tools CSS section starting at the marker or `.yt-tools-header`."""
+	"""Locate the YouTube Tools CSS section using explicit delimiters or legacy markers."""
+	begin_idx = css_text.find(YT_CSS_BEGIN)
+	end_idx = css_text.find(YT_CSS_END, begin_idx) if begin_idx != -1 else -1
+	if begin_idx != -1 and end_idx != -1:
+		return css_text[begin_idx : end_idx + len(YT_CSS_END)]
 	marker = "/* ========================================================================\n   Shinku's YouTube Tools"
 	idx = css_text.find(marker)
 	if idx == -1:
@@ -125,6 +147,17 @@ def sync_popup_css(src_css: str, dst_css: str) -> str:
 	src_section = extract_yt_css_section(src_css)
 	if not src_section:
 		return dst_css
+
+	dst_begin = dst_css.find(YT_CSS_BEGIN)
+	dst_end = dst_css.find(YT_CSS_END, dst_begin) if dst_begin != -1 else -1
+	if dst_begin != -1 and dst_end != -1:
+		replacement = src_section.strip()
+		if not replacement.startswith(YT_CSS_BEGIN):
+			replacement = f"{YT_CSS_BEGIN}\n{replacement}"
+		if not replacement.endswith(YT_CSS_END):
+			replacement = f"{replacement}\n{YT_CSS_END}"
+		return dst_css[:dst_begin] + replacement + dst_css[dst_end + len(YT_CSS_END) :]
+
 	dst_marker_idx = dst_css.find(
 		"/* ========================================================================\n   Shinku's YouTube Tools"
 	)

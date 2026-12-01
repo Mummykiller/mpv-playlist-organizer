@@ -20,32 +20,49 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			const payload = { action, folderId, ...data, tabId: this.tabId };
 
 			return new Promise((resolve) => {
-				if (!chrome.runtime?.id) {
-					return resolve({
-						success: false,
-						error: "Extension context invalidated",
-					});
-				}
-
-				chrome.runtime.sendMessage(payload, (response) => {
-					if (this.isDestroyed) {
-						return resolve({ success: false, error: "Bridge destroyed" });
+				try {
+					if (typeof chrome === "undefined" || !chrome.runtime?.id) {
+						return resolve({
+							success: false,
+							error: "Extension context invalidated",
+						});
 					}
 
-					if (chrome.runtime.lastError) {
-						const err = chrome.runtime.lastError;
-						const msg = err.message || "Unknown runtime error";
-						if (!this._isReloadError(msg)) {
-							this.onLog({
-								text: `[Content]: Error sending '${action}': ${msg}`,
-								type: "error",
-							});
+					chrome.runtime.sendMessage(payload, (response) => {
+						if (this.isDestroyed) {
+							return resolve({ success: false, error: "Bridge destroyed" });
 						}
-						return resolve({ success: false, error: msg });
-					}
 
-					resolve(response || { success: false, error: "No response from background." });
-				});
+						if (chrome.runtime.lastError) {
+							const err = chrome.runtime.lastError;
+							const msg = err.message || "Unknown runtime error";
+							if (!this._isReloadError(msg)) {
+								this.onLog({
+									text: `[Content]: Error sending '${action}': ${msg}`,
+									type: "error",
+								});
+							}
+							return resolve({ success: false, error: msg });
+						}
+
+						resolve(
+							response || {
+								success: false,
+								error: "No response from background.",
+							},
+						);
+					});
+				} catch (e) {
+					const msg =
+						e?.message || String(e) || "Extension context invalidated";
+					if (!this._isReloadError(msg)) {
+						this.onLog({
+							text: `[Content]: Error sending '${action}': ${msg}`,
+							type: "error",
+						});
+					}
+					return resolve({ success: false, error: msg });
+				}
 			});
 		}
 

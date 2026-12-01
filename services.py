@@ -14,6 +14,7 @@ import subprocess
 import sys
 import uuid
 import json
+from urllib.parse import urlparse
 
 # Prevent __pycache__ generation
 sys.dont_write_bytecode = True
@@ -36,6 +37,13 @@ def create_handshake_file(flag_dir, folder_id, script_dir, item, settings,
     Returns (handshake_path, handshake_flag).
     """
     os.makedirs(flag_dir, exist_ok=True)
+    effective_item = dict(item) if isinstance(item, dict) else {}
+    if headers and not effective_item.get('headers'):
+        effective_item['headers'] = headers
+    if cookies_browser and not effective_item.get('cookies_browser'):
+        effective_item['cookies_browser'] = cookies_browser
+
+    lua_opts, _ = construct_lua_options(effective_item, settings, script_dir)
     handshake_data = {
         "folder_id": folder_id,
         "project_root": script_dir,
@@ -44,12 +52,12 @@ def create_handshake_file(flag_dir, folder_id, script_dir, item, settings,
         "playlist_start_index": playlist_start_index,
         "is_youtube": is_youtube,
         "use_ytdl_mpv": use_ytdl_mpv,
-        "title": item.get('title'),
-        "id": item.get('id'),
-        "original_url": sanitize_url(item.get('original_url') or item.get('url', '')),
-        "headers": headers or item.get('headers'),
-        "cookies_browser": cookies_browser or item.get('cookies_browser'),
-        "lua_options": construct_lua_options(item, settings, script_dir)[0],
+        "title": effective_item.get('title'),
+        "id": effective_item.get('id'),
+        "original_url": sanitize_url(effective_item.get('original_url') or effective_item.get('url', '')),
+        "headers": lua_opts.get("headers"),
+        "cookies_browser": lua_opts.get("cookies_browser"),
+        "lua_options": lua_opts,
         "is_unmanaged": is_unmanaged
     }
 
@@ -62,7 +70,7 @@ def create_handshake_file(flag_dir, folder_id, script_dir, item, settings,
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
         json.dump(handshake_data, f)
 
-    handshake_flag = f"--script-opts=mpv_organizer-handshake={handshake_path}"
+    handshake_flag = f"--script-opts-append=mpv_organizer-handshake={handshake_path}"
     return handshake_path, handshake_flag
 
 def get_gpu_vendor():
@@ -103,21 +111,36 @@ def force_sanitize_headers(url, headers):
     headers regardless of what metadata was stored in the item or sent by the browser.
     """
     if not url:
-        return headers
+        return dict(headers) if isinstance(headers, dict) else headers
 
-    # Standardize detection
-    url_low = str(url).lower()
-    is_pahe_cdn = (".owocdn.top" in url_low) or (".uwucdn.top" in url_low) or ("kwik.cx" in url_low)
+    try:
+        hostname = (urlparse(str(url)).hostname or "").lower().rstrip(".")
+    except ValueError:
+        hostname = ""
+
+    is_pahe_cdn = (
+        hostname == "owocdn.top"
+        or hostname.endswith(".owocdn.top")
+        or hostname == "uwucdn.top"
+        or hostname.endswith(".uwucdn.top")
+        or hostname == "kwik.cx"
+        or hostname.endswith(".kwik.cx")
+    )
 
     if is_pahe_cdn:
-        if not headers:
-            headers = {}
-        # Force the only working referer for these CDNs
-        headers["Referer"] = "https://kwik.cx/"
-        headers["Origin"] = "https://kwik.cx"
+        result = {}
+        if isinstance(headers, dict):
+            for k, v in headers.items():
+                if isinstance(k, str) and k.lower() in ("referer", "origin"):
+                    continue
+                result[k] = v
+        # Force the only working referer/origin for these CDNs
+        result["Referer"] = "https://kwik.cx/"
+        result["Origin"] = "https://kwik.cx"
         logging.debug(f"[PY][Services] Forced Kwik headers for: {url}")
+        return result
 
-    return headers
+    return dict(headers) if isinstance(headers, dict) else headers
 
 def construct_lua_options(item, settings, script_dir, index=None):
     """
@@ -219,7 +242,11 @@ def get_essential_ytdlp_flags(settings=None, bypass=False):
     # Handle JS Runtimes (Critical for YouTube)
     node_path = config.get("node_path")
     if node_path and os.path.exists(node_path) and security.is_safe_executable_path(node_path, "node_path"):
-        flags_list.append(f"js-runtimes=node:{node_path}")
+        if "," in node_path or "%" in node_path:
+            logging.warning("[PY][Services] Skipping configured node_path containing ',' or '%' in ytdl-raw-options; falling back to PATH 'node'.")
+            flags_list.append("js-runtimes=node")
+        else:
+            flags_list.append(f"js-runtimes=node:{node_path}")
     else:
         flags_list.append("js-runtimes=node")
 
@@ -246,7 +273,10 @@ def get_essential_ytdlp_flags(settings=None, bypass=False):
 
     ffmpeg_path = config.get("ffmpeg_path")
     if ffmpeg_path and os.path.exists(ffmpeg_path) and security.is_safe_executable_path(ffmpeg_path, "ffmpeg_path"):
-        flags_list.append(f"ffmpeg-location={ffmpeg_path}")
+        if "," in ffmpeg_path or "%" in ffmpeg_path:
+            logging.warning("[PY][Services] Skipping configured ffmpeg_path containing ',' or '%' in ytdl-raw-options.")
+        else:
+            flags_list.append(f"ffmpeg-location={ffmpeg_path}")
 
     return ",".join(flags_list)
 
@@ -281,7 +311,7 @@ def apply_bypass_script(url_item, send_message_func, settings=None, session=None
     is_youtube = "youtube.com/" in original_url or "youtu.be/" in original_url
     default_return_tuple = (original_url, None, None, False, is_youtube, None, False, None, False, None, None)
 
-    if original_url and "://" in original_url and not security.is_safe_url(original_url):
+    if not original_url or not security.is_safe_url(original_url):
         logging.warning(f"Security: Blocked unsafe URL in apply_bypass_script: {original_url}")
         return ("", None, None, False, False, None, False, None, False, None, None)
 
@@ -316,6 +346,9 @@ def apply_bypass_script(url_item, send_message_func, settings=None, session=None
         if not result.get("success", False):
             error_message = result.get("error", "Unknown error from URL analyzer.")
             logging.error(f"URL analysis indicated failure: {error_message}")
+            if "Security Block" in str(error_message) or not security.is_safe_url(original_url):
+                send_message_func({"action": "log_from_native_host", "log": {"text": f"URL blocked by security checks: {error_message}", "type": "error"}})
+                return ("", None, None, False, False, None, False, None, False, None, None)
             send_message_func({"action": "log_from_native_host", "log": {"text": f"URL analysis failed: {error_message}. Playing original URL.", "type": "error"}})
             return default_return_tuple
 

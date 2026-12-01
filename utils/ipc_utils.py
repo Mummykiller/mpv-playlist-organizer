@@ -61,10 +61,10 @@ def is_pid_running(pid):
             logging.debug(f"is_pid_running check failed for {pid}: {err}")
             return False
 
-def _pipe_has_data_windows(handle_or_file):
-    """Checks if a Windows named pipe handle has data available using PeekNamedPipe."""
+def _pipe_bytes_available_windows(handle_or_file):
+    """Returns bytes available on a Windows named pipe via PeekNamedPipe, or -1 if pipe is broken."""
     if platform.system() != "Windows":
-        return True
+        return 0
     try:
         import msvcrt
         import ctypes
@@ -76,11 +76,21 @@ def _pipe_has_data_windows(handle_or_file):
         bytes_avail = ctypes.c_ulong(0)
         res = ctypes.windll.kernel32.PeekNamedPipe(osf, None, 0, None, ctypes.byref(bytes_avail), None)
         if res:
-            return bytes_avail.value > 0
-        return False
+            return int(bytes_avail.value)
+        last_err = ctypes.windll.kernel32.GetLastError()
+        if last_err in (109, 233):  # ERROR_BROKEN_PIPE / ERROR_PIPE_NOT_CONNECTED
+            return -1
+        return 0
     except Exception as e:
         logging.debug(f"PeekNamedPipe check failed: {e}")
-        return False
+        return 0
+
+
+def _pipe_has_data_windows(handle_or_file):
+    """Checks if a Windows named pipe handle has data available using PeekNamedPipe."""
+    if platform.system() != "Windows":
+        return True
+    return _pipe_bytes_available_windows(handle_or_file) > 0
 
 def verify_mpv_process(pid, ipc_path=None):
     """
@@ -102,7 +112,7 @@ def verify_mpv_process(pid, ipc_path=None):
             probe_mgr = IPCSocketManager()
             if probe_mgr.connect(ipc_path, timeout=0.4, start_event_reader=False):
                 mpv_pid = probe_mgr.get_property("pid", timeout=0.4)
-                probe_mgr.close()
+                probe_mgr.close(sweep_stale=False)
                 if mpv_pid is not None and int(mpv_pid) == pid:
                     return True
         except Exception as e:
@@ -137,8 +147,9 @@ def verify_mpv_process(pid, ipc_path=None):
                     if is_mpv_bin:
                         if ipc_path:
                             ipc_basename = os.path.basename(ipc_path)
-                            if ipc_basename in cmd_str or ipc_path in cmd_str or "--input-ipc-server" in cmd_str:
+                            if ipc_basename in cmd_str or ipc_path in cmd_str:
                                 return True
+                            return False
                         else:
                             return True
         except Exception as e:
@@ -358,17 +369,25 @@ class IPCSocketManager:
                     continue
 
             try:
+                bytes_avail = 0
                 if self._system != "Windows" and sock_handle:
                     # Use select to check for data availability with a timeout on Unix
                     readable, _, _ = select.select([sock_handle], [], [], 0.1)
                     if sock_handle not in readable:
                         continue
                 elif self._system == "Windows" and reader_handle:
-                    if not _pipe_has_data_windows(reader_handle):
+                    bytes_avail = _pipe_bytes_available_windows(reader_handle)
+                    if bytes_avail < 0:
+                        ipc_logger.info("IPC event reader detected Windows pipe EOF. Signaling connection closure.")
+                        with self._buffer_lock:
+                            self._event_reader_running = False
+                            self._buffer_lock.notify_all()
+                        break
+                    if bytes_avail == 0:
                         time.sleep(0.05)
                         continue
 
-                # 3. Read raw bytes from Unix socket via recv(4096) to avoid BufferedReader stranding
+                # 3. Read raw bytes from Unix socket or Windows named pipe
                 chunk = None
                 used_recv = False
                 if self._system != "Windows" and sock_handle is not None:
@@ -380,6 +399,10 @@ class IPCSocketManager:
                         if isinstance(maybe_chunk, (bytes, bytearray)):
                             chunk = maybe_chunk
                             used_recv = True
+                elif self._system == "Windows" and reader_handle is not None and hasattr(reader_handle, "fileno"):
+                    read_size = min(bytes_avail, 65536) if bytes_avail > 0 else 4096
+                    chunk = os.read(reader_handle.fileno(), read_size)
+                    used_recv = True
 
                 if not used_recv:
                     if not reader_handle:
@@ -491,8 +514,29 @@ class IPCSocketManager:
                             if sock_file is None:
                                 break
                             if self._system == "Windows":
-                                if not _pipe_has_data_windows(sock_file):
+                                bytes_avail = _pipe_bytes_available_windows(sock_file)
+                                if bytes_avail < 0:
+                                    break
+                                if bytes_avail == 0:
                                     time.sleep(0.02)
+                                    continue
+                                if hasattr(sock_file, "fileno"):
+                                    chunk = os.read(sock_file.fileno(), min(bytes_avail, 65536))
+                                    if not chunk:
+                                        break
+                                    sync_buffer.extend(chunk)
+                                    while b"\n" in sync_buffer:
+                                        newline_idx = sync_buffer.find(b"\n")
+                                        raw_line = bytes(sync_buffer[:newline_idx])
+                                        del sync_buffer[:newline_idx + 1]
+                                        if not raw_line.strip():
+                                            continue
+                                        try:
+                                            resp = json.loads(raw_line.decode('utf-8'))
+                                        except json.JSONDecodeError:
+                                            continue
+                                        if resp.get("request_id") == req_id or ("event" not in resp and "request_id" not in resp):
+                                            return resp
                                     continue
                             line = sock_file.readline()
                             if not line:
@@ -652,10 +696,10 @@ class IPCSocketManager:
         except Exception as e:
             logging.debug(f"Error scanning IPC directory {cdir} for stale sockets: {e}")
 
-    def close(self, unlink_socket=None):
+    def close(self, unlink_socket=None, sweep_stale: bool = True):
         """
         Closes the IPC socket handle, shuts down the reader thread, and ensures no
-        socket descriptor or stale socket file leaks in /tmp/mpv_sockets, /dev/shm, etc.
+        socket descriptor or stale socket file leaks in our IPC directory.
         """
         # 1. Stop the reader thread first if it's running
         with self._buffer_lock:
@@ -720,8 +764,9 @@ class IPCSocketManager:
                 except OSError as e:
                     logging.debug(f"Failed to unlink IPC socket file {ipc_path}: {e}")
 
-        # 4. Audit and clean any orphaned/stale sockets in /tmp/mpv_sockets, /dev/shm, etc.
-        self.cleanup_stale_sockets()
+        # 4. Audit and clean any orphaned/stale sockets in our IPC directory
+        if sweep_stale:
+            self.cleanup_stale_sockets()
 
 def is_process_alive(pid, ipc_path):
     """
@@ -744,7 +789,7 @@ def is_process_alive(pid, ipc_path):
 
     # If connected, send a command to verify the PID.
     actual_pid = temp_manager.get_property("pid", timeout=1.0)
-    temp_manager.close() # Always close the temporary connection.
+    temp_manager.close(sweep_stale=False) # Always close the temporary connection.
 
     if actual_pid == pid:
         return True
@@ -764,16 +809,25 @@ else:
 
 PIPE_NAME_WINDOWS = "mpv-playlist-organizer-ipc"
 
-def get_ipc_path():
+_ipc_generation_lock = threading.Lock()
+_ipc_generation_counter = 0
+
+def get_ipc_path(session_generation=None):
     """Generates a unique, platform-specific path for the mpv IPC socket/pipe."""
-    # Use the process ID of the *current* python process
-    # This ensures a unique path for each native_host instance.
+    global _ipc_generation_counter
     pid = os.getpid()
+
+    if session_generation is not None:
+        gen = session_generation
+    else:
+        with _ipc_generation_lock:
+            _ipc_generation_counter += 1
+            gen = _ipc_generation_counter
 
     if platform.system() == "Windows":
         # Named pipes on Windows are global names.
-        # Format: \\.\pipe\<PipeName>
-        return f"\\\\.\\pipe\\{PIPE_NAME_WINDOWS}-{pid}"
+        # Format: \\.\pipe\<PipeName>-<pid>-<gen>
+        return f"\\\\.\\pipe\\{PIPE_NAME_WINDOWS}-{pid}-{gen}"
     else: # Linux/macOS
         # Unix domain sockets are file-system based.
         os.makedirs(IPC_DIR_LINUX, exist_ok=True)
@@ -781,4 +835,4 @@ def get_ipc_path():
             os.chmod(IPC_DIR_LINUX, 0o700)
         except OSError as e:
             logging.debug(f"Could not chmod IPC dir {IPC_DIR_LINUX}: {e}")
-        return os.path.join(IPC_DIR_LINUX, f"mpv-socket-{pid}")
+        return os.path.join(IPC_DIR_LINUX, f"mpv-socket-{pid}-{gen}")

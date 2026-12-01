@@ -187,6 +187,21 @@
 	cursor: not-allowed;
 }
 
+.anilist-error {
+	color: var(--text-error, var(--accent-danger));
+	text-align: center;
+	padding: 12px 8px;
+	font-size: 13px;
+}
+
+.anilist-empty-message {
+	color: var(--text-secondary);
+	text-align: center;
+	font-style: italic;
+	padding: 12px 8px;
+	font-size: 13px;
+}
+
 @keyframes spin {
 	0% {
 		transform: rotate(0deg);

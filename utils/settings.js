@@ -363,31 +363,35 @@ export class OptionsManager {
 			{ key: "ultraFbo", elementId: "ultra-fbo-checkbox", type: "checkbox" },
 		];
 
-		this.debouncedSaveAllPreferences = this._debounce(
+		this._inFlightSaves = 0;
+		this._lastKnownPrefs = {};
+		this._flushListenersBound = false;
+		this.debouncedSaveAllPreferences = settingsUi.createFlushableDebounce(
 			this.saveAllPreferences.bind(this),
 			200,
 		);
 	}
 
-	_debounce(func, wait) {
-		let timeout;
-		return (...args) => {
-			const later = () => {
-				clearTimeout(timeout);
-				func.apply(this, args);
-			};
-			clearTimeout(timeout);
-			timeout = setTimeout(later, wait);
-		};
+	flushPendingSaves() {
+		return this.debouncedSaveAllPreferences.flush();
+	}
+
+	isRecording() {
+		return Boolean(this.activeRecorder);
 	}
 
 	updateAllPreferencesUI(prefs) {
+		if (!prefs || typeof prefs !== "object") return;
+		this._lastKnownPrefs = { ...this._lastKnownPrefs, ...prefs };
+		const isSaveBusy =
+			this.debouncedSaveAllPreferences.isPending() || this._inFlightSaves > 0;
+
 		const isCustom = prefs.launchGeometry === "custom";
 		const isUltra = prefs.performanceProfile === "ultra";
 		const ultraOptionsContainer = document.getElementById(
 			"ultra-options-container",
 		);
-		if (ultraOptionsContainer) {
+		if (ultraOptionsContainer && !isSaveBusy) {
 			ultraOptionsContainer.style.display = isUltra ? "" : "none";
 		}
 
@@ -395,7 +399,7 @@ export class OptionsManager {
 			"enable-display-sync-checkbox",
 		);
 		const interpSelect = document.getElementById("ultra-interpolation-select");
-		if (videoSyncCheckbox && interpSelect) {
+		if (videoSyncCheckbox && interpSelect && !isSaveBusy) {
 			const isSyncEnabled = !!prefs.enableDisplaySync;
 			interpSelect.disabled = !isSyncEnabled;
 			interpSelect.parentElement.style.opacity = isSyncEnabled ? "1" : "0.5";
@@ -405,6 +409,7 @@ export class OptionsManager {
 			if (mapping.type === "custom") return;
 			const el = document.getElementById(mapping.elementId);
 			if (el) {
+				if (document.activeElement === el || isSaveBusy) return;
 				const value = prefs[mapping.key];
 				if (mapping.type === "checkbox") {
 					el.checked = !!value;
@@ -417,14 +422,14 @@ export class OptionsManager {
 		const customGeometryContainer = document.getElementById(
 			"custom-geometry-container",
 		);
-		if (customGeometryContainer) {
+		if (customGeometryContainer && !isSaveBusy) {
 			customGeometryContainer.style.display = isCustom ? "flex" : "none";
 		}
 		const enableAnilist = prefs.enableAnilistIntegration ?? true;
 		const anilistOptionsContainer = document.getElementById(
 			"anilist-options-container",
 		);
-		if (anilistOptionsContainer) {
+		if (anilistOptionsContainer && !isSaveBusy) {
 			anilistOptionsContainer.style.display = enableAnilist
 				? ""
 				: "none";
@@ -432,14 +437,14 @@ export class OptionsManager {
 		const sharedAnilistSection = document.getElementById(
 			"shared-anilist-section",
 		);
-		if (sharedAnilistSection) {
+		if (sharedAnilistSection && !isSaveBusy) {
 			sharedAnilistSection.style.display = enableAnilist ? "block" : "none";
 		}
 
 		const networkMasterToggle = document.getElementById(
 			"disable-network-overrides-checkbox",
 		);
-		if (networkMasterToggle) {
+		if (networkMasterToggle && !isSaveBusy) {
 			this._updateNetworkingSectionState(networkMasterToggle.checked);
 		}
 
@@ -450,7 +455,7 @@ export class OptionsManager {
 		const ytIgnoreConfigToggle = document.getElementById(
 			"yt-ignore-config-checkbox",
 		);
-		if (ytCookiesToggle) {
+		if (ytCookiesToggle && !isSaveBusy) {
 			if (ytMarkWatchedToggle) {
 				ytMarkWatchedToggle.disabled = !ytCookiesToggle.checked;
 				ytMarkWatchedToggle.parentElement.style.opacity =
@@ -463,24 +468,26 @@ export class OptionsManager {
 			}
 		}
 
-		const customFlagsRaw = prefs.customMpvFlags || [];
-		const customFlags = Array.isArray(customFlagsRaw)
-			? customFlagsRaw
-			: typeof customFlagsRaw === "string"
-				? customFlagsRaw.match(/(?:[^\s"]+|"[^"]*")+/g) || []
-				: [];
+		if (!isSaveBusy) {
+			const customFlagsRaw = prefs.customMpvFlags || [];
+			const customFlags = Array.isArray(customFlagsRaw)
+				? customFlagsRaw
+				: typeof customFlagsRaw === "string"
+					? customFlagsRaw.match(/(?:[^\s"]+|"[^"]*")+/g) || []
+					: [];
 
-		const normalizedCustomFlags = customFlags.map((f) =>
-			typeof f === "string" ? { flag: f, enabled: true } : f,
-		);
-		this._renderMpvFlagsList(normalizedCustomFlags);
+			const normalizedCustomFlags = customFlags.map((f) =>
+				typeof f === "string" ? { flag: f, enabled: true } : f,
+			);
+			this._renderMpvFlagsList(normalizedCustomFlags);
 
-		const automaticFlags = prefs.automaticMpvFlags || [];
-		this._renderAutomaticMpvFlagsList(automaticFlags);
+			const automaticFlags = prefs.automaticMpvFlags || [];
+			this._renderAutomaticMpvFlagsList(automaticFlags);
 
-		this._updateAnilistImageSize(prefs.anilistImageHeight || 126);
-		this._updatePopupWidth(prefs.popupWidth || 600);
-		this._updatePopupWidthLock(prefs.popupWidthLocked === true);
+			this._updateAnilistImageSize(prefs.anilistImageHeight ?? 126);
+			this._updatePopupWidth(prefs.popupWidth ?? 600);
+			this._updatePopupWidthLock(prefs.popupWidthLocked === true);
+		}
 
 		this._renderScraperFilterList(prefs.scraperFilterWords || []);
 		this._renderRestrictedDomainsList(prefs.restrictedDomains || []);
@@ -488,9 +495,15 @@ export class OptionsManager {
 		this._renderDependencyStatus(prefs.dependencyStatus);
 
 		const bufferingPresetSelect = document.getElementById("buffering-preset-select");
-		if (bufferingPresetSelect) {
+		if (
+			bufferingPresetSelect &&
+			!isSaveBusy &&
+			document.activeElement !== bufferingPresetSelect
+		) {
 			bufferingPresetSelect.value = this._detectBufferingPreset(prefs);
 		}
+
+		settingsUi.reapplyActiveFilter(this);
 	}
 
 	_renderRestrictedDomainsList(domains = []) {
@@ -539,6 +552,7 @@ export class OptionsManager {
 	}
 
 	saveAllPreferences() {
+		this.debouncedSaveAllPreferences.cancel();
 		const preferences = {};
 
 		this.preferenceMappings.forEach((mapping) => {
@@ -551,11 +565,19 @@ export class OptionsManager {
 				} else {
 					value = el.value;
 				}
-				preferences[mapping.key] = mapping.transform
-					? mapping.transform(value)
-					: typeof value === "string"
-						? value.trim()
-						: value;
+				if (Object.hasOwn(settingsUi.NUMERIC_PREF_CONSTRAINTS, mapping.key)) {
+					preferences[mapping.key] = settingsUi.clampNumericPreference(
+						mapping.key,
+						value,
+						this._lastKnownPrefs[mapping.key],
+					);
+				} else {
+					preferences[mapping.key] = mapping.transform
+						? mapping.transform(value)
+						: typeof value === "string"
+							? value.trim()
+							: value;
+				}
 			}
 		});
 
@@ -588,13 +610,15 @@ export class OptionsManager {
 			preferences.automaticMpvFlags = [];
 		}
 
-		preferences.streamScannerTimeout =
-			Number(preferences.streamScannerTimeout) || 60;
+		this._lastKnownPrefs = { ...this._lastKnownPrefs, ...preferences };
+		this._inFlightSaves++;
 
-		this.sendMessageAsync({
-			action: "set_ui_preferences",
-			preferences: preferences,
-		})
+		return Promise.resolve(
+			this.sendMessageAsync({
+				action: "set_ui_preferences",
+				preferences: preferences,
+			}),
+		)
 			.then((response) => {
 				if (!response?.success) {
 					this.showStatus("Failed to save settings.", true);
@@ -603,13 +627,19 @@ export class OptionsManager {
 			.catch((err) => {
 				console.error("[SettingsManager] Failed to save settings:", err);
 				this.showStatus("Failed to save settings.", true);
+			})
+			.finally(() => {
+				this._inFlightSaves = Math.max(0, this._inFlightSaves - 1);
 			});
 	}
 
 	_updateAnilistImageSize(height) {
 		const baseWidth = 50;
 		const defaultHeight = 70;
-		const effectiveHeight = Number(height || defaultHeight);
+		const effectiveHeight = settingsUi.clampNumericPreference(
+			"anilistImageHeight",
+			height,
+		);
 		const scalingFactor = effectiveHeight / defaultHeight;
 		const effectiveWidth = Math.round(baseWidth * scalingFactor);
 
@@ -628,8 +658,10 @@ export class OptionsManager {
 	}
 
 	_updatePopupWidth(width) {
-		let effectiveWidth = Number(width || 600);
-		if (effectiveWidth > 780) effectiveWidth = 780;
+		const effectiveWidth = settingsUi.clampNumericPreference(
+			"popupWidth",
+			width,
+		);
 
 		document.documentElement.style.width = `${effectiveWidth}px`;
 		document.body.style.width = `${effectiveWidth}px`;
@@ -697,16 +729,41 @@ export class OptionsManager {
 	}
 
 	initializeEventListeners() {
+		if (!this._flushListenersBound) {
+			this._flushListenersBound = true;
+			window.addEventListener("pagehide", () => this.flushPendingSaves());
+			document.addEventListener("visibilitychange", () => {
+				if (document.visibilityState === "hidden") {
+					this.flushPendingSaves();
+				}
+			});
+		}
+
 		this.preferenceMappings.forEach((mapping) => {
+			if (mapping.type === "custom") return;
 			const control = document.getElementById(mapping.elementId);
 			if (control) {
-				const eventType =
+				const isContinuous =
 					mapping.type === "textarea" ||
 					mapping.type === "input" ||
-					mapping.type === "slider"
-						? "input"
-						: "change";
-				control.addEventListener(eventType, this.debouncedSaveAllPreferences);
+					mapping.type === "slider";
+				if (isContinuous) {
+					control.addEventListener("input", this.debouncedSaveAllPreferences);
+					control.addEventListener("change", () => {
+						if (Object.hasOwn(settingsUi.NUMERIC_PREF_CONSTRAINTS, mapping.key)) {
+							control.value = String(
+								settingsUi.clampNumericPreference(
+									mapping.key,
+									control.value,
+									this._lastKnownPrefs[mapping.key],
+								),
+							);
+						}
+						this.saveAllPreferences();
+					});
+				} else {
+					control.addEventListener("change", () => this.saveAllPreferences());
+				}
 
 				if (mapping.elementId === "disable-network-overrides-checkbox") {
 					control.addEventListener("change", () =>
@@ -778,7 +835,6 @@ export class OptionsManager {
 					customGeoContainer.style.display =
 						geometrySelect.value === "custom" ? "flex" : "none";
 				}
-				this.debouncedSaveAllPreferences();
 			});
 		}
 

@@ -29,6 +29,7 @@ const IDLE_VISUAL_STATE = Object.freeze({
  */
 export async function getVisualPlaybackState(folderId, playlist = null) {
 	try {
+		await playbackManager.initPromise;
 		// 1. Try to get real-time status with a tight timeout
 		const statusResponse = await nativeLink.getPlaybackStatus().catch(() => null);
 		const hasAuthoritativeStatus = Boolean(statusResponse && statusResponse.success !== false);

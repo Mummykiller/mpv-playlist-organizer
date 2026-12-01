@@ -1,4 +1,8 @@
 import { normalizeKeys } from "./commUtils.module.js";
+import { SECURITY_LIMITS } from "./security.module.js";
+
+const FORBIDDEN_FOLDER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_FOLDER_NAME_LENGTH = SECURITY_LIMITS.MAX_FOLDER_NAME_LENGTH;
 
 function generateUuid() {
 	return typeof crypto !== "undefined" && crypto.randomUUID
@@ -299,8 +303,10 @@ export class StorageManager {
 	}
 
 	_validateFolder(id, folder) {
-		if (id.length > 64)
-			throw new Error(`Folder ID '${id}' exceeds 64 characters`);
+		if (FORBIDDEN_FOLDER_KEYS.has(id))
+			throw new Error(`Malicious folder ID detected: '${id}'`);
+		if (id.length > MAX_FOLDER_NAME_LENGTH)
+			throw new Error(`Folder ID '${id}' exceeds ${MAX_FOLDER_NAME_LENGTH} characters`);
 		if (!folder || !folder.playlist || !Array.isArray(folder.playlist))
 			throw new Error(`Folder '${id}' must have a playlist array`);
 
@@ -314,43 +320,50 @@ export class StorageManager {
 	}
 
 	async runJanitorTasks(fromInit = false) {
-		const data = await this.get(false, fromInit);
-		let modified = false;
-		const folderIds = Object.keys(data.folders);
-		const orderedIds = data.folderOrder || [];
+		const executeJanitor = async () => {
+			const data = await this.get(!fromInit, fromInit);
+			let modified = false;
+			const folderIds = Object.keys(data.folders);
+			const orderedIds = data.folderOrder || [];
 
-		const validOrder = orderedIds.filter((id) => data.folders[id]);
-		if (validOrder.length !== orderedIds.length) {
-			data.folderOrder = validOrder;
-			modified = true;
-		}
-
-		folderIds.forEach((id) => {
-			if (!data.folderOrder.includes(id)) {
-				data.folderOrder.push(id);
+			const validOrder = orderedIds.filter((id) => Object.hasOwn(data.folders, id));
+			if (validOrder.length !== orderedIds.length) {
+				data.folderOrder = validOrder;
 				modified = true;
 			}
-		});
 
-		if (chrome.storage?.local?.get && chrome.storage?.local?.remove) {
-			try {
-				const allStorage = await chrome.storage.local.get(null);
-				if (allStorage && typeof allStorage === "object") {
-					const orphanedKeys = Object.keys(allStorage).filter((key) => {
-						if (!key.startsWith("mpv_folder_data_")) return false;
-						const fid = key.substring("mpv_folder_data_".length);
-						return !Object.prototype.hasOwnProperty.call(data.folders, fid);
-					});
-					if (orphanedKeys.length > 0) {
-						await chrome.storage.local.remove(orphanedKeys);
-					}
+			folderIds.forEach((id) => {
+				if (!data.folderOrder.includes(id)) {
+					data.folderOrder.push(id);
+					modified = true;
 				}
-			} catch (e) {
-				console.debug("[Storage] Failed to clean orphaned folder shards:", e);
-			}
-		}
+			});
 
-		if (modified) await this.set(data);
+			if (chrome.storage?.local?.get && chrome.storage?.local?.remove) {
+				try {
+					const allStorage = await chrome.storage.local.get(null);
+					if (allStorage && typeof allStorage === "object") {
+						const orphanedKeys = Object.keys(allStorage).filter((key) => {
+							if (!key.startsWith("mpv_folder_data_")) return false;
+							const fid = key.substring("mpv_folder_data_".length);
+							return !Object.prototype.hasOwnProperty.call(data.folders, fid);
+						});
+						if (orphanedKeys.length > 0) {
+							await chrome.storage.local.remove(orphanedKeys);
+						}
+					}
+				} catch (e) {
+					console.debug("[Storage] Failed to clean orphaned folder shards:", e);
+				}
+			}
+
+			if (modified) await this.set(data);
+		};
+
+		if (fromInit) {
+			return executeJanitor();
+		}
+		return this.withLock(executeJanitor);
 	}
 
 	_getDefaultData() {
@@ -499,8 +512,8 @@ export class StorageManager {
 
 		// Validate folders
 		for (const [id, folder] of Object.entries(data.folders)) {
-			if (id.length > 64)
-				throw new Error(`Folder ID '${id}' exceeds 64 characters`);
+			if (id.length > MAX_FOLDER_NAME_LENGTH)
+				throw new Error(`Folder ID '${id}' exceeds ${MAX_FOLDER_NAME_LENGTH} characters`);
 			if (!folder.playlist || !Array.isArray(folder.playlist))
 				throw new Error(`Folder '${id}' must have a playlist array`);
 

@@ -259,6 +259,8 @@ def query_bug_patterns(
     params: list[Any] = []
 
     if category is not None:
+        if not isinstance(category, str):
+            return {"ok": False, "error": f"Invalid category '{category}'. Use one of: {sorted(VALID_CATEGORIES)}"}
         cat = category.strip().lower()
         if cat not in VALID_CATEGORIES:
             return {"ok": False, "error": f"Invalid category '{category}'. Use one of: {sorted(VALID_CATEGORIES)}"}
@@ -266,13 +268,20 @@ def query_bug_patterns(
         params.append(cat)
 
     if severity is not None:
+        if not isinstance(severity, str):
+            return {"ok": False, "error": f"Invalid severity '{severity}'. Use one of: {sorted(VALID_SEVERITIES)}"}
         sev = severity.strip().lower()
         if sev not in VALID_SEVERITIES:
             return {"ok": False, "error": f"Invalid severity '{severity}'. Use one of: {sorted(VALID_SEVERITIES)}"}
         clauses.append("p.severity = ?")
         params.append(sev)
 
+    if not isinstance(include_graduated, bool):
+        return {"ok": False, "error": "Invalid include_graduated: must be a boolean"}
+
     if status is not None:
+        if not isinstance(status, str):
+            return {"ok": False, "error": f"Invalid status '{status}'. Use one of: {sorted(VALID_STATUSES)}"}
         st = status.strip().lower()
         if st not in VALID_STATUSES:
             return {"ok": False, "error": f"Invalid status '{status}'. Use one of: {sorted(VALID_STATUSES)}"}
@@ -282,6 +291,8 @@ def query_bug_patterns(
         clauses.append("p.status != 'graduated'")
 
     if min_hits is not None:
+        if isinstance(min_hits, bool):
+            return {"ok": False, "error": "Invalid min_hits: must be an integer"}
         try:
             mh = int(min_hits)
         except (TypeError, ValueError):
@@ -289,16 +300,25 @@ def query_bug_patterns(
         clauses.append("p.hits >= ?")
         params.append(mh)
 
-    if search is not None and search.strip():
-        like = f"%{_escape_like(search.strip())}%"
-        clauses.append(
-            "(p.slug LIKE ? ESCAPE '\\' OR p.title LIKE ? ESCAPE '\\' "
-            "OR EXISTS (SELECT 1 FROM bug_occurrences o WHERE o.pattern_slug = p.slug AND o.location LIKE ? ESCAPE '\\'))"
-        )
-        params.extend([like, like, like])
+    if search is not None:
+        if not isinstance(search, str):
+            return {"ok": False, "error": "Invalid search: must be a string"}
+        if search.strip():
+            like = f"%{_escape_like(search.strip())}%"
+            clauses.append(
+                "(p.slug LIKE ? ESCAPE '\\' OR p.title LIKE ? ESCAPE '\\' "
+                "OR EXISTS (SELECT 1 FROM bug_occurrences o WHERE o.pattern_slug = p.slug AND o.location LIKE ? ESCAPE '\\'))"
+            )
+            params.extend([like, like, like])
 
-    clamped_limit = max(1, min(100, int(limit) if isinstance(limit, int) else 30))
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return {"ok": False, "error": "Invalid limit: must be an integer"}
+    clamped_limit = max(1, min(100, limit))
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    resolved_db = _resolve_db_path(db_path)
+    if not os.path.isfile(resolved_db):
+        return {"ok": True, "count": 0, "items": []}
 
     sql = f"""
         SELECT
@@ -318,7 +338,7 @@ def query_bug_patterns(
     """
     params.append(clamped_limit)
 
-    with closing(_connect(db_path)) as conn:
+    with closing(_connect(resolved_db)) as conn:
         rows = conn.execute(sql, params).fetchall()
 
     items: list[dict[str, Any]] = []
@@ -345,7 +365,11 @@ def get_bug_pattern(slug: str, db_path: str | None = None) -> dict[str, Any]:
     if err or clean_slug is None:
         return {"ok": False, "error": err or "Invalid slug"}
 
-    with closing(_connect(db_path)) as conn:
+    resolved_db = _resolve_db_path(db_path)
+    if not os.path.isfile(resolved_db):
+        return {"ok": False, "error": f"Bug pattern '{clean_slug}' not found"}
+
+    with closing(_connect(resolved_db)) as conn:
         row = conn.execute(
             """
             SELECT slug, title, category, severity, hits, status, details, suggested_check, test_ref, created_at, updated_at
@@ -412,7 +436,11 @@ def graduate_bug_pattern(
     clean_note = note.strip()[:1000] if isinstance(note, str) else ""
     now = _utc_now()
 
-    with closing(_connect(db_path)) as conn:
+    resolved_db = _resolve_db_path(db_path)
+    if not os.path.isfile(resolved_db):
+        return {"ok": False, "error": f"Bug pattern '{clean_slug}' not found"}
+
+    with closing(_connect(resolved_db)) as conn:
         with _write_tx(conn):
             row = conn.execute(
                 "SELECT slug, hits, details FROM bug_patterns WHERE slug = ?",
@@ -458,7 +486,11 @@ def remove_bug_pattern(
     clean_reason = reason.strip()[:300] if isinstance(reason, str) else ""
     now = _utc_now()
 
-    with closing(_connect(db_path)) as conn:
+    resolved_db = _resolve_db_path(db_path)
+    if not os.path.isfile(resolved_db):
+        return {"ok": False, "error": f"Bug pattern '{clean_slug}' not found"}
+
+    with closing(_connect(resolved_db)) as conn:
         with _write_tx(conn):
             row = conn.execute(
                 "SELECT slug, status FROM bug_patterns WHERE slug = ?",

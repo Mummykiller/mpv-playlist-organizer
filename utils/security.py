@@ -167,20 +167,20 @@ YTDLP_SAFE_FLAGS_ALLOWLIST = {
     'min-filesize', 'max-filesize', 'date', 'datebefore', 'dateafter',
     'min-views', 'max-views', 'min-downloads', 'max-downloads', 'min-likes',
     'max-likes', 'min-dislikes', 'max-dislikes', 'match-title', 'reject-title',
-    'id', 'I', 'socket-timeout', 'source-address', 'force-ipv4', '4',
+    'id', 'I', 'socket-timeout', 'force-ipv4', '4',
     'force-ipv6', '6', 'geo-bypass',
     'geo-bypass-country', 'geo-bypass-ip-block', 'flat-playlist',
     'no-flat-playlist', 'live-from-start', 'wait-for-video', 'no-wait-for-video',
-    'ignore-config', 'no-ignore-config', 'extractor-args',
+    'ignore-config', 'extractor-args',
     'no-warnings', 'dump-user-agent', 'version', 'verbose', 'v',
-    'quiet', 'q', 'prefer-insecure'
+    'quiet', 'q',
 }
 
 # Dangerous flags restricted to trusted settings only (never accepted from item payloads)
 YTDLP_SETTINGS_ONLY_FLAGS = {
     'proxy', 'ffmpeg-location', 'js-runtimes', 'remote-components', 'alias',
     'update', 'print', 'no-check-certificate', 'geo-verification-proxy',
-    'compat-options'
+    'compat-options', 'source-address',
 }
 
 YTDLP_ALL_ALLOWED_FLAGS = YTDLP_SAFE_FLAGS_ALLOWLIST | YTDLP_SETTINGS_ONLY_FLAGS
@@ -199,6 +199,10 @@ SAFE_MPV_FLAGS_ALLOWLIST = {
     '--terminal', '--input-terminal', '--no-config', '--load-scripts', '--ytdl',
     '--ytdl-format', '--user-agent', '--referrer', '--idle'
 }
+
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPAT_NETWORK = ipaddress.ip_network("::/96")
+
 
 def is_safe_url(url, web_only=False):
     """
@@ -249,8 +253,21 @@ def is_safe_url(url, web_only=False):
             return False
 
         def _is_unsafe_ip(ip_obj):
-            if ip_obj.version == 6 and ip_obj.ipv4_mapped:
-                ip_obj = ip_obj.ipv4_mapped
+            if ip_obj.version == 6:
+                if ip_obj.ipv4_mapped:
+                    return _is_unsafe_ip(ip_obj.ipv4_mapped)
+                if ip_obj.sixtofour and _is_unsafe_ip(ip_obj.sixtofour):
+                    return True
+                if ip_obj.teredo and any(_is_unsafe_ip(t_ip) for t_ip in ip_obj.teredo):
+                    return True
+                if ip_obj in _NAT64_NETWORK:
+                    embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+                    if _is_unsafe_ip(embedded_v4):
+                        return True
+                if ip_obj in _IPV4_COMPAT_NETWORK and int(ip_obj) > 1:
+                    embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+                    if _is_unsafe_ip(embedded_v4):
+                        return True
 
             if (
                 ip_obj.is_private
@@ -433,7 +450,7 @@ def is_safe_executable_path(path: str, setting_key: str = None) -> bool:
 # --- Canonical Settings & Preferences Key Allowlist ---
 ALLOWED_SETTINGS_KEYS = {
     # Backend application settings
-    "os_platform", "mpv_path", "ffmpeg_path", "node_path", "ytdlp_path", "terminal_emulator",
+    "mpv_path", "ffmpeg_path", "node_path", "ytdlp_path", "terminal_emulator",
     "enable_url_analysis", "browser_for_url_analysis", "enable_youtube_analysis",
     "user_agent_string", "enable_smart_resume", "enable_precise_resume",
     "enable_active_item_highlight", "yt_use_cookies", "yt_mark_watched",
@@ -441,10 +458,10 @@ ALLOWED_SETTINGS_KEYS = {
     "targeted_defaults", "enable_cache", "http_persistence", "demuxer_max_bytes",
     "demuxer_max_back_bytes", "cache_secs", "demuxer_readahead_secs",
     "stream_buffer_size", "ytdlp_concurrent_fragments", "ytdl_quality",
-    "performance_profile", "ultra_scalers", "ultra_video_sync", "enable_display_sync",
+    "performance_profile", "ultra_scalers", "enable_display_sync",
     "override_display_fps", "ultra_interpolation", "ultra_deband", "ultra_fbo",
     "enable_reconnect", "reconnect_delay", "mpv_decoder", "automatic_mpv_flags",
-    "live_removal", "enable_per_item_mark_watched", "clear_on_item_finish",
+    "live_removal",
     # UI preferences & state synchronization keys
     "minimized", "mode", "log_visible", "pinned", "position", "top", "left", "right", "bottom",
     "anilist_panel_visible", "lock_anilist_panel", "force_panel_attached", "anilist_attach_on_open",
@@ -453,10 +470,10 @@ ALLOWED_SETTINGS_KEYS = {
     "show_play_new_button", "duplicate_url_behavior", "sync_global_removals", "sync_global_removals_live",
     "auto_append_on_add", "auto_add_inactivity_timeout", "auto_add_auto_off", "confirm_remove_folder",
     "confirm_clear_playlist", "confirm_close_mpv", "confirm_play_new", "confirm_folder_switch",
-    "clear_on_completion", "clear_scope", "enable_dblclick_copy", "anilist_image_height", "popup_width",
+    "clear_on_completion", "clear_on_item_finish", "clear_scope", "enable_dblclick_copy", "anilist_image_height", "popup_width",
     "show_watched_status_gui", "show_minimized_stub", "one_click_add", "restricted_domains",
     "kb_add_playlist", "kb_play_playlist", "kb_toggle_controller", "kb_switch_playlist", "kb_open_popup",
-    "force_terminal", "volume", "speed",
+    "force_terminal",
     "stream_scanner_timeout", "autofocus_new_folder", "show_copy_title_button",
     "enable_anilist_integration", "disable_anilist_cache", "ytdlp_update_behavior",
     "popup_width_locked", "scraper_filter_words",
@@ -523,47 +540,27 @@ def sanitize_ytdlp_options(options_str, allow_settings_flags=False):
     Enforces an allowlist of yt-dlp flags.
     By default (allow_settings_flags=False), dangerous flags (proxy, ffmpeg-location,
     js-runtimes, remote-components, alias, update, print, no-check-certificate,
-    compat-options) are stripped from untrusted item payloads.
+    compat-options, source-address) are stripped from untrusted item payloads.
+    Splits unconditionally on ',' and strips ',', '\\', and '%' from values to
+    prevent option-boundary desynchronization with MPV's OPT_KEYVALUELIST parser.
     """
     if not options_str or not isinstance(options_str, str):
         return ""
 
     allowed_set = YTDLP_ALL_ALLOWED_FLAGS if allow_settings_flags else YTDLP_SAFE_FLAGS_ALLOWLIST
     safe_options = []
-    parts = re.split(r'(?<!\\),', options_str)
-    last_clean_key = None
+    parts = options_str.split(',')
 
     for part in parts:
         part = part.strip()
-        if not part:
-            continue
-        if '=' not in part:
-            if (
-                last_clean_key == 'extractor-args'
-                and safe_options
-                and part.lower().lstrip('-') not in YTDLP_ALL_ALLOWED_FLAGS
-            ):
-                clean_cont = (
-                    part.replace('"', '')
-                    .replace("'", "")
-                    .replace('&', '')
-                    .replace('|', '')
-                    .replace('`', '')
-                    .replace('\n', '')
-                    .replace('\r', '')
-                )
-                safe_options[-1] = f"{safe_options[-1]}\\,{clean_cont}"
-            else:
-                last_clean_key = None
+        if not part or '=' not in part:
             continue
 
         key, value = part.split('=', 1)
         clean_key = key.strip().lower().lstrip('-')
-        last_clean_key = clean_key
 
         if clean_key in allowed_set:
-            # Sanitize value to prevent shell injection or option breaking
-            # We strip characters that could be used to chain commands or break out of strings
+            # Sanitize value to prevent shell injection, comma splitting, or MPV %len% escaping
             clean_value = (
                 value.replace('"', '')
                 .replace("'", "")
@@ -572,6 +569,9 @@ def sanitize_ytdlp_options(options_str, allow_settings_flags=False):
                 .replace('`', '')
                 .replace('\n', '')
                 .replace('\r', '')
+                .replace(',', '')
+                .replace('\\', '')
+                .replace('%', '')
             )
             if clean_key != 'extractor-args':
                 clean_value = clean_value.replace(';', '')
@@ -579,18 +579,15 @@ def sanitize_ytdlp_options(options_str, allow_settings_flags=False):
                 clean_value = clean_value.strip()
                 if not is_safe_cookie_file(clean_value):
                     logging.warning("Security: Removed unsafe yt-dlp cookies path.")
-                    last_clean_key = None
                     continue
             elif clean_key == 'cookies-from-browser':
                 clean_value = clean_value.strip()
                 if not is_safe_cookie_browser(clean_value):
                     logging.warning("Security: Removed unsafe yt-dlp cookies-from-browser spec.")
-                    last_clean_key = None
                     continue
             safe_options.append(f"{key.strip()}={clean_value}")
         else:
             logging.warning(f"Security: Removed unsafe or disallowed yt-dlp flag '{clean_key}'")
-            last_clean_key = None
 
     return ",".join(safe_options)
 
@@ -678,16 +675,23 @@ def mask_path(text, data_dir=None, script_dir=None, home_dir=None):
     if home_dir is None:
         home_dir = os.path.expanduser("~")
 
-    replacements = [
-        (path, tag) for path, tag in [
-            (data_dir, "<DATA_DIR>"),
-            (script_dir, "<APP_DIR>"),
-            (home_dir, "<HOME>")
-        ] if path
-    ]
+    replacements = []
+    seen = set()
+    for path, tag in [
+        (data_dir, "<DATA_DIR>"),
+        (script_dir, "<APP_DIR>"),
+        (home_dir, "<HOME>")
+    ]:
+        if not path:
+            continue
+        for variant in (path, path.replace("\\", "/")):
+            if variant and (variant, tag) not in seen:
+                seen.add((variant, tag))
+                replacements.append((variant, tag))
     # Replace longest paths first to avoid partial masking
     for original, placeholder in sorted(replacements, key=lambda x: len(x[0]), reverse=True):
-        if original: text = text.replace(original, placeholder)
+        if original:
+            text = text.replace(original, placeholder)
     # Redact any M3U server authentication tokens embedded in URLs
     text = re.sub(r'([?&]token=)[^&\s\'"]+', r'\1[REDACTED]', text)
     return text

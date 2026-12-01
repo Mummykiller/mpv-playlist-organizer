@@ -15,14 +15,21 @@ def generate_m3u_content(items):
     """Generates M3U content from a list of items."""
     m3u_lines = ["#EXTM3U"]
     for item in items:
-        raw_title = item.get('title', item['url'])
+        raw_url = item.get('url') or ''
+        raw_title = item.get('title', raw_url)
         safe_title = file_io.sanitize_string(str(raw_title))
 
-        url_to_use = item['url']
+        url_to_use = raw_url
         if item.get('is_youtube') and item.get('original_url'):
             url_to_use = item['original_url']
 
-        if item.get('id'):
+        # Strip #mpv_organizer_id=... before validating URL safety (Section 1.2)
+        stripped_url = re.sub(r'[#&]mpv_organizer_id=[^#&]+', '', str(url_to_use or ''))
+        if not stripped_url or not security.is_safe_url(stripped_url):
+            logging.warning(f"[PY][Session] Skipping unsafe URL in generate_m3u_content: {security.mask_path(stripped_url)[:80]}")
+            continue
+
+        if item.get('id') and f"mpv_organizer_id={item['id']}" not in str(url_to_use):
             separator = "#" if "#" not in url_to_use else "&"
             url_to_use = f"{url_to_use}{separator}mpv_organizer_id={item['id']}"
 
@@ -85,11 +92,13 @@ def sync_playlist_from_mpv(session):
                     "id": found_id or generated_id
                 })
 
-        session.playlist = synced_playlist
-        logging.info(f"[PY][Session] Reality Sync: {len(session.playlist)} items tracked.")
+        with session.sync_lock:
+            session.playlist = synced_playlist
+            tracker = session.playlist_tracker
+        logging.info(f"[PY][Session] Reality Sync: {len(synced_playlist)} items tracked.")
 
-        if session.playlist_tracker:
-            session.playlist_tracker.update_playlist_order(session.playlist)
+        if tracker:
+            tracker.update_playlist_order(synced_playlist)
 
         return True
     except Exception as e:
@@ -289,6 +298,12 @@ def remove_item(session, item_id, folder_id):
             if session.playlist_tracker:
                 session.playlist_tracker.remove_item_internal(item_id)
 
+            removed_id = str(removed_item.get('id') or item_id or '')
+            session.ipc_manager.send(
+                {"command": ["script-message", "remove_item", str(index_to_remove), removed_id]},
+                expect_response=False,
+            )
+
             title = services.sanitize_url(removed_item.get('title') or "Item")
             if len(title) > 60:
                 title = title[:57] + "..."
@@ -305,54 +320,88 @@ def reorder_playlist(session, folder_id, new_order_ids):
         if not session.is_alive or not session.ipc_manager:
             return {"success": False, "error": "No active session."}
 
-        if not session.owner_folder_id or session.owner_folder_id.lower() != folder_id.lower():
+        if not session.owner_folder_id or not folder_id or session.owner_folder_id.lower() != folder_id.lower():
             return {"success": False, "error": "Folder mismatch for live reorder."}
 
-        session._sync_playlist_from_mpv()
-        logging.info(f"[PY][Session] Reordering live playlist for '{folder_id}'. New order size: {len(new_order_ids)}")
+        ipc_mgr = session.ipc_manager
+        snap_gen = getattr(session, "session_generation", 0)
+        script_dir = session.SCRIPT_DIR
 
-        moves_made = 0
-        current_playlist = list(session.playlist)
-        actual_mpv_index = 0
+    # Sync from MPV and read settings outside sync_lock to avoid holding lock across disk/IPC I/O
+    session._sync_playlist_from_mpv()
+    settings = file_io.get_settings()
 
-        for entry in (new_order_ids or []):
-            target_id = entry.get('id') if isinstance(entry, dict) else entry
-            if not target_id:
-                continue
+    with session.sync_lock:
+        if (
+            not session.is_alive
+            or getattr(session, "session_generation", 0) != snap_gen
+            or session.ipc_manager is not ipc_mgr
+        ):
+            return {"success": False, "error": "Session changed during live reorder."}
+        current_playlist = list(session.playlist or [])
 
-            current_idx = -1
-            for i, itm in enumerate(current_playlist):
-                if itm.get('id') == target_id:
-                    current_idx = i
-                    break
+    logging.info(f"[PY][Session] Reordering live playlist for '{folder_id}'. New order size: {len(new_order_ids or [])}")
 
-            if current_idx != -1:
-                if current_idx != actual_mpv_index:
-                    res = session.ipc_manager.send({"command": ["playlist-move", current_idx, actual_mpv_index]})
-                    if res and res.get("error") == "success":
-                        item = current_playlist.pop(current_idx)
-                        current_playlist.insert(actual_mpv_index, item)
-                        moves_made += 1
-                    else:
-                        logging.warning(f"[PY][Session] Failed to move item {target_id} from {current_idx} to {actual_mpv_index}: {res}")
-                actual_mpv_index += 1
+    moves_made = 0
+    actual_mpv_index = 0
+    timed_out = False
 
-        if moves_made > 0:
-            session.playlist = current_playlist
-            logging.info(f"[PY][Session] Live reorder complete. Performed {moves_made} moves.")
-            if session.playlist_tracker:
-                session.playlist_tracker.update_playlist_order(session.playlist)
+    for entry in (new_order_ids or []):
+        target_id = entry.get('id') if isinstance(entry, dict) else entry
+        if not target_id:
+            continue
 
-            if session.ipc_manager and session.ipc_manager.is_connected():
-                settings = file_io.get_settings()
-                for idx, item in enumerate(session.playlist):
-                    lua_options, item_url = services.construct_lua_options(
-                        item, settings, session.SCRIPT_DIR, index=idx
+        current_idx = -1
+        for i, itm in enumerate(current_playlist):
+            if itm.get('id') == target_id:
+                current_idx = i
+                break
+
+        if current_idx != -1:
+            if current_idx != actual_mpv_index:
+                res = ipc_mgr.send({"command": ["playlist-move", current_idx, actual_mpv_index]})
+                if res is None:
+                    logging.warning(
+                        f"[PY][Session] Aborting live reorder after IPC timeout moving item {target_id} "
+                        f"from {current_idx} to {actual_mpv_index}."
                     )
-                    session.ipc_manager.send({"command": ["script-message", "set_url_options", item_url, json.dumps(lua_options), str(idx)]}, expect_response=False)
-                session.ipc_manager.send({"command": ["show-text", f"Playlist reordered ({moves_made} moves)", 2000]}, expect_response=False)
+                    timed_out = True
+                    break
+                if res.get("error") == "success":
+                    item = current_playlist.pop(current_idx)
+                    current_playlist.insert(actual_mpv_index, item)
+                    moves_made += 1
+                else:
+                    logging.warning(f"[PY][Session] Failed to move item {target_id} from {current_idx} to {actual_mpv_index}: {res}")
+            actual_mpv_index += 1
 
-        return {"success": True, "moves": moves_made}
+    if moves_made > 0:
+        tracker = None
+        should_refresh_lua = False
+        with session.sync_lock:
+            if session.is_alive and getattr(session, "session_generation", 0) == snap_gen:
+                session.playlist = current_playlist
+                tracker = session.playlist_tracker
+                should_refresh_lua = True
+
+        logging.info(f"[PY][Session] Live reorder applied {moves_made} moves (timed_out={timed_out}).")
+        if tracker:
+            tracker.update_playlist_order(current_playlist)
+
+        if should_refresh_lua and not timed_out and ipc_mgr and ipc_mgr.is_connected():
+            for idx, item in enumerate(current_playlist):
+                lua_options, item_url = services.construct_lua_options(
+                    item, settings, script_dir, index=idx
+                )
+                ipc_mgr.send(
+                    {"command": ["script-message", "set_url_options", item_url, json.dumps(lua_options), str(idx)]},
+                    expect_response=False,
+                )
+            ipc_mgr.send({"command": ["show-text", f"Playlist reordered ({moves_made} moves)", 2000]}, expect_response=False)
+
+    if timed_out:
+        return {"success": False, "error": "IPC timeout during live reorder.", "moves": moves_made}
+    return {"success": True, "moves": moves_made}
 
 
 def clear_live_playlist(session, folder_id):
@@ -385,14 +434,23 @@ def clear_live_playlist(session, folder_id):
         if session.playlist_tracker:
             session.playlist_tracker.update_playlist_order(session.playlist)
 
+        session.ipc_manager.send(
+            {"command": ["script-message", "clear_live_playlist", str(current_id or "")]},
+            expect_response=False,
+        )
         session.ipc_manager.send({"command": ["show-text", "Playlist cleared", 2000]}, expect_response=True)
         return {"success": True, "message": "Live playlist cleared."}
 
 
 def hot_swap_item(session, launch_item, folder_id, settings, url_items_list):
-    """Performs a non-destructive hot swap to launch_item in an active session (caller holds sync_lock)."""
+    """Performs a non-destructive hot swap to launch_item in an active session."""
     logging.info("[PY][Session] Same folder active. Attempting hot swap.")
-    if not (session.ipc_manager and session.ipc_manager.is_connected()):
+    with session.sync_lock:
+        ipc_mgr = session.ipc_manager
+        snap_gen = getattr(session, "session_generation", 0)
+        script_dir = session.SCRIPT_DIR
+
+    if not (ipc_mgr and ipc_mgr.is_connected()):
         logging.info(f"[PY][Session] Session already active for folder '{folder_id}' but IPC disconnected. Returning already_active=True.")
         return {
             "success": True,
@@ -403,9 +461,10 @@ def hot_swap_item(session, launch_item, folder_id, settings, url_items_list):
         }
 
     logging.info(f"Hot Swap: Switching active session to item: {launch_item.get('title')}")
+    # Single playlist sync replaces the duplicate get_property("playlist") query
     session._sync_playlist_from_mpv()
-    logging.info("[PY][Session] hot-swap - Getting MPV playlist.")
-    mpv_playlist_urls = session.ipc_manager.get_property("playlist", default=[])
+    with session.sync_lock:
+        playlist_snapshot = list(session.playlist or [])
 
     target_url = services.sanitize_url(launch_item['url'])
     if launch_item.get('is_youtube') and launch_item.get('original_url'):
@@ -419,13 +478,16 @@ def hot_swap_item(session, launch_item, folder_id, settings, url_items_list):
     target_index = -1
     clean_target_url = target_url.split('#')[0].split('&mpv_organizer_id=')[0]
 
-    for idx, mpv_item in enumerate(mpv_playlist_urls):
-        fname = mpv_item.get('filename', '')
-        if item_id and f"mpv_organizer_id={item_id}" in fname:
+    for idx, live_item in enumerate(playlist_snapshot):
+        if item_id and live_item.get('id') == item_id:
             target_index = idx
             break
-        clean_fname = fname.split('#')[0].split('&mpv_organizer_id=')[0]
-        if clean_fname == clean_target_url:
+        live_url = str(live_item.get('url') or '')
+        if live_url.split('#')[0].split('&mpv_organizer_id=')[0] == clean_target_url:
+            target_index = idx
+            break
+        live_orig = str(live_item.get('original_url') or '')
+        if live_orig and live_orig.split('#')[0].split('&mpv_organizer_id=')[0] == clean_target_url:
             target_index = idx
             break
 
@@ -439,52 +501,55 @@ def hot_swap_item(session, launch_item, folder_id, settings, url_items_list):
         raw_opts = f"{raw_opts},{browser_opt}" if raw_opts else browser_opt
     final_item_raw_opts = file_io.merge_ytdlp_options(raw_opts, essential_flags, allow_settings_flags=True)
 
-    lua_options, _ = services.construct_lua_options(launch_item, settings, session.SCRIPT_DIR)
+    lua_options, _ = services.construct_lua_options(launch_item, settings, script_dir)
 
     logging.info("[PY][Session] hot-swap - Setting properties.")
-    session.ipc_manager.send({"command": ["set_property", "user-data/hot-swap-options", json.dumps(lua_options)]})
+    ipc_mgr.send({"command": ["set_property", "user-data/hot-swap-options", json.dumps(lua_options)]}, expect_response=False)
     orig_url = launch_item.get('original_url') or launch_item.get('url', '')
-    session.ipc_manager.send({"command": ["set_property", "user-data/original-url", services.sanitize_url(orig_url)]})
-    session.ipc_manager.send({"command": ["set_property", "user-data/id", item_id or ""]})
-    session.ipc_manager.send({"command": ["set_property", "ytdl", "yes" if launch_item.get('is_youtube') or launch_item.get('use_ytdl_mpv') else "no"]})
-    session.ipc_manager.send({"command": ["set_property", "ytdl-raw-options", final_item_raw_opts]})
+    ipc_mgr.send({"command": ["set_property", "user-data/original-url", services.sanitize_url(orig_url)]}, expect_response=False)
+    ipc_mgr.send({"command": ["set_property", "user-data/id", item_id or ""]}, expect_response=False)
+    ipc_mgr.send({"command": ["set_property", "ytdl", "yes" if launch_item.get('is_youtube') or launch_item.get('use_ytdl_mpv') else "no"]}, expect_response=False)
+    ipc_mgr.send({"command": ["set_property", "ytdl-raw-options", final_item_raw_opts]}, expect_response=False)
 
     raw_cookies_file = launch_item.get('cookies_file')
     if raw_cookies_file and security.is_safe_cookie_file(raw_cookies_file):
-        session.ipc_manager.send({"command": ["set_property", "cookies-file", raw_cookies_file]})
+        ipc_mgr.send({"command": ["set_property", "cookies-file", raw_cookies_file]}, expect_response=False)
 
     if lua_options.get('headers') and isinstance(lua_options['headers'], dict):
         safe_headers = security.sanitize_http_headers(lua_options['headers'])
         ua = safe_headers.get('User-Agent')
         ref = safe_headers.get('Referer')
         if ua:
-            session.ipc_manager.send({"command": ["set_property", "user-agent", ua]})
+            ipc_mgr.send({"command": ["set_property", "user-agent", ua]}, expect_response=False)
         if ref:
-            session.ipc_manager.send({"command": ["set_property", "referrer", ref]})
+            ipc_mgr.send({"command": ["set_property", "referrer", ref]}, expect_response=False)
 
     if settings.get('enable_precise_resume', True):
         try:
             start_time = int(float(lua_options.get('resume_time') or 0))
             if start_time > 0:
-                session.ipc_manager.send({"command": ["set_property", "user-data/primed-resume-time", str(start_time)]})
+                ipc_mgr.send({"command": ["set_property", "user-data/primed-resume-time", str(start_time)]}, expect_response=False)
         except (ValueError, TypeError) as e:
             logging.debug(f"[PY][Session] Failed to parse primed resume time: {e}")
 
     if target_index != -1:
         logging.info(f"Hot Swap: Item exists at index {target_index}. Jumping.")
-        session.ipc_manager.send({"command": ["set_property", "playlist-pos", target_index]})
+        ipc_mgr.send({"command": ["set_property", "playlist-pos", target_index]})
     else:
         logging.info("Hot Swap: Item not in MPV. Appending and jumping.")
-        session.ipc_manager.send({"command": ["loadfile", target_url, "append"]})
+        ipc_mgr.send({"command": ["loadfile", target_url, "append"]})
+        # Sleep outside sync_lock so CONTROL_ACTIONS remain responsive
         time.sleep(0.1)
 
-        new_count = session.ipc_manager.get_property("playlist-count", default=1)
-        session.ipc_manager.send({"command": ["set_property", "playlist-pos", new_count - 1]})
+        new_count = ipc_mgr.get_property("playlist-count", default=1)
+        ipc_mgr.send({"command": ["set_property", "playlist-pos", new_count - 1]})
 
-        if session.playlist is not None:
-            session.playlist.append(launch_item)
-            if session.playlist_tracker:
-                session.playlist_tracker.add_item(launch_item)
+        with session.sync_lock:
+            if session.is_alive and getattr(session, "session_generation", 0) == snap_gen:
+                if session.playlist is not None:
+                    session.playlist.append(launch_item)
+                    if session.playlist_tracker:
+                        session.playlist_tracker.add_item(launch_item)
 
     return {
         "success": True,

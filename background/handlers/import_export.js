@@ -1,6 +1,7 @@
 // background/handlers/import_export.js
 
 import { sanitizeString, promptUserConfirmation, normalizeKeys } from "../../utils/commUtils.module.js";
+import { SECURITY_LIMITS } from "../../utils/security.module.js";
 import { nativeLink } from "../../utils/nativeLink.js";
 import { createHandler } from "../handler_factory.js";
 import { processPlaylist } from "../../utils/item_processor.js";
@@ -8,7 +9,82 @@ import { UI_ONLY_KEYS } from "./ui_state.js";
 import { setYtToolsEnabled } from "../yt_tools_service.js";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_FOLDER_ID_LENGTH = 64;
+const MAX_FOLDER_ID_LENGTH = SECURITY_LIMITS.MAX_FOLDER_NAME_LENGTH;
+const MAX_YT_LIBRARY_ENTRIES = 1000;
+const VALID_YT_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function isValidYtLibraryThumbnail(val) {
+	if (typeof val !== "string" || !val || val.length > 256) return false;
+	try {
+		const parsed = new URL(val);
+		if (parsed.protocol !== "https:") return false;
+		const host = parsed.hostname.toLowerCase();
+		return host === "i.ytimg.com" || host === "i9.ytimg.com";
+	} catch {
+		return false;
+	}
+}
+
+function isValidYtLibraryUrl(val) {
+	if (typeof val !== "string" || !val || val.length > 512) return false;
+	try {
+		const parsed = new URL(val);
+		if (parsed.protocol !== "https:") return false;
+		const host = parsed.hostname.toLowerCase();
+		return (
+			host === "youtube.com" ||
+			host === "www.youtube.com" ||
+			host === "m.youtube.com" ||
+			host === "youtu.be"
+		);
+	} catch {
+		return false;
+	}
+}
+
+function sanitizeYtLibraryEntry(vid, rawEntry) {
+	if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return null;
+	const clean = {};
+	for (const key in rawEntry) {
+		if (!Object.hasOwn(rawEntry, key) || isForbiddenKey(key)) continue;
+		if (key === "thumbnail") {
+			if (isValidYtLibraryThumbnail(rawEntry.thumbnail)) {
+				clean.thumbnail = rawEntry.thumbnail;
+			}
+			continue;
+		}
+		if (key === "url") {
+			if (isValidYtLibraryUrl(rawEntry.url)) {
+				clean.url = rawEntry.url;
+			}
+			continue;
+		}
+		clean[key] = rawEntry[key];
+	}
+	clean.id = vid;
+	clean.videoId = vid;
+	return clean;
+}
+
+function capYtLibraryEntries(libraryObj) {
+	const entries = Object.entries(libraryObj);
+	if (entries.length <= MAX_YT_LIBRARY_ENTRIES) return libraryObj;
+	// Evict oldest done entries first, then oldest updatedAt
+	entries.sort(([, a], [, b]) => {
+		const aDone = a?.done ? 0 : 1;
+		const bDone = b?.done ? 0 : 1;
+		if (aDone !== bDone) return aDone - bDone;
+		const aTs = typeof a?.updatedAt === "number" ? a.updatedAt : 0;
+		const bTs = typeof b?.updatedAt === "number" ? b.updatedAt : 0;
+		return aTs - bTs;
+	});
+	const kept = entries.slice(entries.length - MAX_YT_LIBRARY_ENTRIES);
+	const capped = {};
+	for (const [k, v] of kept) {
+		capped[k] = v;
+	}
+	return capped;
+}
 
 function isForbiddenKey(key) {
 	return typeof key !== "string" || FORBIDDEN_KEYS.has(key);
@@ -254,15 +330,20 @@ async function _importSettingsLogic(importedData, storageInstance) {
 					existingYt.shinkuLibrary && typeof existingYt.shinkuLibrary === "object" && !Array.isArray(existingYt.shinkuLibrary)
 						? existingYt.shinkuLibrary
 						: {};
-				const mergedLib = { ...prevLib };
+				const mergedLib = {};
+				for (const vid in prevLib) {
+					if (!Object.hasOwn(prevLib, vid) || isForbiddenKey(vid) || !VALID_YT_VIDEO_ID_RE.test(vid)) continue;
+					const sanitizedPrev = sanitizeYtLibraryEntry(vid, prevLib[vid]);
+					if (sanitizedPrev) mergedLib[vid] = sanitizedPrev;
+				}
 				for (const vid in ytBackup.library) {
-					if (!Object.hasOwn(ytBackup.library, vid) || isForbiddenKey(vid)) continue;
-					const entry = ytBackup.library[vid];
-					if (entry && typeof entry === "object") {
-						mergedLib[vid] = entry;
+					if (!Object.hasOwn(ytBackup.library, vid) || isForbiddenKey(vid) || !VALID_YT_VIDEO_ID_RE.test(vid)) continue;
+					const sanitized = sanitizeYtLibraryEntry(vid, ytBackup.library[vid]);
+					if (sanitized) {
+						mergedLib[vid] = sanitized;
 					}
 				}
-				toWrite.shinkuLibrary = mergedLib;
+				toWrite.shinkuLibrary = capYtLibraryEntries(mergedLib);
 			}
 			if (Object.keys(toWrite).length > 0) {
 				await chrome.storage.local.set(toWrite);

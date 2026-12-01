@@ -320,11 +320,12 @@ class TestPlaybackIPCConcurrency(BaseTestCase):
 
         mock_session = MagicMock()
         mock_session.SCRIPT_DIR = "/tmp/mpv_scripts"
+        mock_session.sync_lock = threading.RLock()
+        mock_session.is_alive = True
+        mock_session.session_generation = 1
+        mock_session.playlist = [{"id": "item1", "url": "https://example.com/1"}]
         mock_session.ipc_manager.is_connected.return_value = True
-        mock_session.ipc_manager.get_property.side_effect = [
-            [{"filename": "https://example.com/1"}],  # playlist
-            2,  # playlist-count
-        ]
+        mock_session.ipc_manager.get_property.return_value = 2  # playlist-count
 
         # Case 1: resume_time == 0 -> must NOT send primed-resume-time
         item_zero = {"id": "item2", "url": "https://example.com/2", "title": "Item 2", "resume_time": 0}
@@ -343,10 +344,8 @@ class TestPlaybackIPCConcurrency(BaseTestCase):
 
         # Case 2: resume_time == 42.7 -> must send primed-resume-time "42"
         mock_session.ipc_manager.send.reset_mock()
-        mock_session.ipc_manager.get_property.side_effect = [
-            [{"filename": "https://example.com/1"}],
-            2,
-        ]
+        mock_session.playlist = [{"id": "item1", "url": "https://example.com/1"}]
+        mock_session.ipc_manager.get_property.return_value = 2
         item_pos = {"id": "item2", "url": "https://example.com/2", "title": "Item 2", "resume_time": 42.7}
         session_ipc_ops.hot_swap_item(
             mock_session,
@@ -499,6 +498,10 @@ class TestPlaybackIPCConcurrency(BaseTestCase):
         session.ipc_path = "/tmp/fake.sock"
         session.owner_folder_id = "Anime"
         session.session_generation = 1
+        session.dispatched_exit_generations = set()
+        session.manual_quit = False
+        session.is_closing = False
+        session.FLAG_DIR = os.path.join(self.test_dir, "flags")
         session.health_watcher_thread = None
         session.ipc_manager = MagicMock()
         session.ipc_manager.get_property.return_value = None
@@ -506,6 +509,7 @@ class TestPlaybackIPCConcurrency(BaseTestCase):
         def on_clear(**_kwargs):
             session.is_alive = False
             clear_called.set()
+            return {}
 
         session.clear.side_effect = on_clear
 
@@ -519,7 +523,12 @@ class TestPlaybackIPCConcurrency(BaseTestCase):
             self.assertTrue(clear_called.wait(timeout=2.0), "Watcher must stay alive after first dead tick and clear once verify_mpv_process is False")
             session.health_watcher_thread.join(timeout=2.0)
 
-        session.clear.assert_called_once_with(session_generation=1)
+        session.clear.assert_called_once_with(mpv_return_code=-1, session_generation=1)
+        exited_msgs = [
+            c[0][0] for c in session.send_message.call_args_list
+            if c[0] and isinstance(c[0][0], dict) and c[0][0].get("action") == "mpv_exited"
+        ]
+        self.assertEqual(len(exited_msgs), 1)
 
     def test_is_mpv_running_clears_zombie_or_reused_pid_when_ipc_fails(self):
         """Regression: handle_is_mpv_running clears session if IPC ping fails and PID is no longer verified as MPV."""
@@ -643,7 +652,7 @@ class TestPlaybackIPCConcurrency(BaseTestCase):
 
         cache_file = os.path.join(self.test_dir, "anilist_cache.json")
 
-        def fake_fetch(_self, is_ping, days=0):
+        def fake_fetch(_self, is_ping=False, days=0):
             return {"success": True, "output": json.dumps({"day": days, "raw_schedules_for_cache": []})}
 
         with patch.object(anilist_service.AniListCache, "_fetch_from_anilist_script", fake_fetch):
@@ -1019,6 +1028,461 @@ class TestPlaybackIPCConcurrency(BaseTestCase):
 
         mgr.clear(mpv_return_code=0)
         self.assertIsNone(mgr.create_time)
+
+    def test_generate_m3u_content_skips_unsafe_urls(self):
+        """Section 1.2: generate_m3u_content skips unsafe URLs even when tagged with #mpv_organizer_id."""
+        from utils import session_ipc_ops
+
+        items = [
+            {"id": "bad1", "url": "http://169.254.169.254/latest/meta-data", "title": "Metadata"},
+            {"id": "bad2", "url": "file:/etc/passwd", "title": "BadFile"},
+            {"id": "bad3", "url": "javascript:alert(1)", "title": "JS"},
+            {"id": "good1", "url": "https://example.com/video.mp4", "title": "Good Video"},
+        ]
+        m3u = session_ipc_ops.generate_m3u_content(items)
+        self.assertIn("https://example.com/video.mp4#mpv_organizer_id=good1", m3u)
+        self.assertNotIn("169.254.169.254", m3u)
+        self.assertNotIn("/etc/passwd", m3u)
+        self.assertNotIn("javascript:", m3u)
+
+    def test_handle_append_preserves_request_id_contextvar(self):
+        """Section 2.1: handle_append propagates ContextVars (request_id) into ThreadPoolExecutor workers."""
+        from utils import logger as logger_mod, native_link
+        from utils.handlers.playback_handler import PlaybackHandler
+
+        ctx = MagicMock()
+        ctx.io = file_io
+        ctx.script_dir = self.test_dir
+        ctx.temp_playlists_dir = os.path.join(self.test_dir, "temp_playlists")
+        ctx.mpv.sync_lock = threading.RLock()
+        ctx.mpv.is_alive = True
+        ctx.mpv.owner_folder_id = "Anime"
+        ctx.mpv.playlist = []
+        ctx.mpv.append_batch.return_value = {"success": True, "message": "Added"}
+        ctx.mpv.get_pause_state.return_value = False
+        ctx.task_manager.create_job.return_value = "job-ctx"
+        ctx.task_manager.is_cancelled.return_value = False
+
+        seen_req_ids = []
+
+        def fake_enrich(item, *_args, **_kwargs):
+            seen_req_ids.append(logger_mod.request_id_var.get())
+            return [item]
+
+        handler = PlaybackHandler(ctx)
+        handler.item_processor.enrich_single_item = MagicMock(side_effect=fake_enrich)
+
+        token = logger_mod.request_id_var.set("req_ctx_42")
+        try:
+            req = native_link.PlaybackRequest(
+                action="append",
+                folder_id="Anime",
+                url_items=[
+                    {"id": "a1", "url": "https://example.com/1.mp4"},
+                    {"id": "a2", "url": "https://example.com/2.mp4"},
+                ],
+            )
+            with patch.object(file_io, "update_shard", return_value=True):
+                res = handler.handle_append(req)
+        finally:
+            logger_mod.request_id_var.reset(token)
+
+        self.assertTrue(res.get("success"))
+        self.assertEqual(seen_req_ids, ["req_ctx_42", "req_ctx_42"])
+
+    def test_trim_oversized_reply_tail_truncates_diagnostic_logs(self):
+        """Section 2.3: trim_oversized_reply tail-truncates nativeLog/ipcLog/browserLog under budget."""
+        from utils import session_health
+
+        payload = {
+            "success": True,
+            "nativeLog": ("OLD_NATIVE_LINE\n" * 4000) + "LATEST_NATIVE_MARKER",
+            "ipcLog": ("OLD_IPC_LINE\n" * 4000) + "LATEST_IPC_MARKER",
+            "browserLog": ("OLD_BROWSER_LINE\n" * 4000) + "LATEST_BROWSER_MARKER",
+        }
+        trimmed = session_health.trim_oversized_reply(payload, max_bytes=16 * 1024, camel_case=True)
+        self.assertTrue(trimmed.get("payloadTruncated"))
+        encoded_size = len(json.dumps(trimmed, default=str).encode("utf-8"))
+        self.assertLessEqual(encoded_size, 16 * 1024)
+        self.assertIn("LATEST_NATIVE_MARKER", trimmed["nativeLog"])
+
+    def test_exit_finalization_race_health_watcher_vs_process_waiter_preserves_stats_and_code_99(self):
+        """Section 3.1: health_watcher winning exit race emits mpv_exited once with tracker stats and code 99."""
+        from utils import session_health
+
+        sent_messages = []
+        deps = {
+            "get_all_folders_from_file": lambda: {},
+            "get_mpv_executable": lambda: "mpv",
+            "log_stream": MagicMock(),
+            "send_message": sent_messages.append,
+            "SCRIPT_DIR": self.test_dir,
+            "TEMP_PLAYLISTS_DIR": os.path.join(self.test_dir, "temp_playlists"),
+            "metadata_cache": None,
+            "task_manager": None,
+        }
+        mgr = MpvSessionManager(os.path.join(self.test_dir, "session_race.json"), deps)
+        mgr.session_generation = 4
+        mgr.is_alive = True
+        mgr.pid = 44444
+        mgr.ipc_path = "/tmp/fake-44444.sock"
+        mgr.owner_folder_id = "Anime"
+        mgr.ipc_manager = MagicMock()
+        mgr.ipc_manager.get_property.return_value = None
+
+        fake_tracker = MagicMock()
+        fake_tracker.stop_tracking.return_value = {
+            "played_ids": ["ep1", "ep2"],
+            "watched_ids": ["ep1"],
+            "session_ids": ["ep1", "ep2"],
+        }
+        mgr.playlist_tracker = fake_tracker
+
+        # Create natural completion flag for PID 44444
+        os.makedirs(mgr.FLAG_DIR, exist_ok=True)
+        flag_path = os.path.join(mgr.FLAG_DIR, "mpv_natural_completion_44444.flag")
+        with open(flag_path, "w", encoding="utf-8") as fh:
+            fh.write("Reached end of playlist")
+
+        with patch.object(session_health.ipc_utils, "is_pid_running", return_value=False), \
+             patch.object(session_health.ipc_utils, "verify_mpv_process", return_value=False), \
+             patch.object(session_health.time, "sleep", return_value=None):
+            session_health.start_health_watcher(mgr)
+            mgr.health_watcher_thread.join(timeout=2.0)
+
+        # Now process_waiter also calls finalize_session_exit for the same generation
+        session_health.finalize_session_exit(mgr, 4, 44444, "Anime", mpv_return_code=0)
+
+        exited_msgs = [m for m in sent_messages if m.get("action") == "mpv_exited"]
+        self.assertEqual(len(exited_msgs), 1)
+        self.assertEqual(exited_msgs[0]["return_code"], 99)
+        self.assertEqual(exited_msgs[0]["played_ids"], ["ep1", "ep2"])
+        self.assertEqual(exited_msgs[0]["watched_ids"], ["ep1"])
+        self.assertEqual(exited_msgs[0]["session_ids"], ["ep1", "ep2"])
+        fake_tracker.stop_tracking.assert_called_once()
+
+    def test_restored_process_watcher_handles_zombie_pid_with_completion_flag(self):
+        """Section 3.1: start_restored_process_watcher finalizes zombie/reused PID and honors flag code 99."""
+        sent_messages = []
+        deps = {
+            "get_all_folders_from_file": lambda: {},
+            "get_mpv_executable": lambda: "mpv",
+            "log_stream": MagicMock(),
+            "send_message": sent_messages.append,
+            "SCRIPT_DIR": self.test_dir,
+            "TEMP_PLAYLISTS_DIR": os.path.join(self.test_dir, "temp_playlists"),
+            "metadata_cache": None,
+            "task_manager": None,
+        }
+        mgr = MpvSessionManager(os.path.join(self.test_dir, "session_zombie.json"), deps)
+        mgr.session_generation = 2
+        mgr.is_alive = True
+        mgr.pid = 55555
+        mgr.ipc_path = "/tmp/fake-55555.sock"
+        mgr.owner_folder_id = "Movies"
+
+        fake_tracker = MagicMock()
+        fake_tracker.stop_tracking.return_value = {
+            "played_ids": ["m1"],
+            "watched_ids": ["m1"],
+            "session_ids": ["m1"],
+        }
+        mgr.playlist_tracker = fake_tracker
+
+        os.makedirs(mgr.FLAG_DIR, exist_ok=True)
+        with open(os.path.join(mgr.FLAG_DIR, "mpv_natural_completion_55555.flag"), "w", encoding="utf-8") as fh:
+            fh.write("completed")
+
+        done_evt = threading.Event()
+        orig_send = mgr.send_message
+
+        def spy_send(msg):
+            orig_send(msg)
+            if msg.get("action") == "mpv_exited":
+                done_evt.set()
+
+        mgr.send_message = spy_send
+
+        # PID still appears in process table (zombie/reused), but verify_mpv_process returns False
+        with patch.object(ipc_utils, "is_pid_running", return_value=True), \
+             patch.object(ipc_utils, "verify_mpv_process", return_value=False), \
+             patch.object(session_services.time, "sleep", return_value=None):
+            mgr.launcher.start_restored_process_watcher(55555, "/tmp/fake-55555.sock", "Movies", session_generation=2)
+            self.assertTrue(done_evt.wait(timeout=2.0))
+
+        exited_msgs = [m for m in sent_messages if m.get("action") == "mpv_exited"]
+        self.assertEqual(len(exited_msgs), 1)
+        self.assertEqual(exited_msgs[0]["return_code"], 99)
+        self.assertEqual(exited_msgs[0]["watched_ids"], ["m1"])
+
+    def test_verify_mpv_process_requires_exact_ipc_path_on_linux_cmdline(self):
+        """Section 3.1: verify_mpv_process does not match unrelated mpv with different --input-ipc-server."""
+        from unittest.mock import mock_open
+
+        fake_cmdline = b"/usr/bin/mpv\x00--input-ipc-server=/tmp/other-socket\x00https://example.com/a.mp4\x00"
+        fake_status = "Name:\tmpv\nState:\tS (sleeping)\n"
+
+        def open_side_effect(path, mode="r", *args, **kwargs):
+            if path.endswith("/status"):
+                return mock_open(read_data=fake_status)()
+            if path.endswith("/cmdline"):
+                return mock_open(read_data=fake_cmdline)()
+            raise FileNotFoundError(path)
+
+        with patch.object(ipc_utils, "is_pid_running", return_value=True), \
+             patch.object(ipc_utils.platform, "system", return_value="Linux"), \
+             patch.object(ipc_utils.IPCSocketManager, "connect", return_value=False), \
+             patch("os.path.exists", return_value=True), \
+             patch("builtins.open", side_effect=open_side_effect):
+            self.assertFalse(ipc_utils.verify_mpv_process(12345, ipc_path="/tmp/our-socket"))
+            self.assertTrue(ipc_utils.verify_mpv_process(12345, ipc_path="/tmp/other-socket"))
+
+    def test_tracker_on_time_pos_nonblocking_cookie_extraction_and_retry_cap(self):
+        """Section 3.2: _on_time_pos returns <10ms even when get_cookies_file sleeps/fails, and caps retries at 2."""
+        import time
+
+        mock_file_io = MagicMock()
+        mock_file_io.is_youtube_url.return_value = True
+        mock_file_io.update_shard.return_value = True
+
+        item = {
+            "id": "yt_1",
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "title": "YT Video",
+            "is_youtube": True,
+            "mark_watched": True,
+            "cookies_browser": "firefox",
+            "watched": True,  # Pre-marked locally so test isolates external cookie extraction
+        }
+        tracker = PlaylistTracker("YT", [item], mock_file_io, {"browser_for_url_analysis": "firefox"}, "/tmp/fake.sock", MagicMock())
+        tracker.current_id = "yt_1"
+        tracker.current_session_duration = 31.0
+        tracker.last_time_pos = 31.0
+        tracker.is_tracking = True
+
+        extract_calls = []
+        extract_done = threading.Event()
+
+        def slow_failing_extract(browser, url, force_refresh=False):
+            extract_calls.append((browser, url))
+            time.sleep(0.08)
+            extract_done.set()
+            return None
+
+        with patch.object(url_analyzer, "get_cookies_file", side_effect=slow_failing_extract):
+            t0 = time.monotonic()
+            tracker._on_time_pos(31.5)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 10.0, f"_on_time_pos blocked for {elapsed_ms:.2f}ms")
+
+            self.assertTrue(extract_done.wait(timeout=2.0))
+            for t in list(tracker.pending_threads):
+                t.join(timeout=2.0)
+
+            # Trigger attempt 2 by resetting cooldown timestamp
+            extract_done.clear()
+            tracker.last_mark_try_time["yt_1"] = 0
+            tracker._on_time_pos(32.5)
+            self.assertTrue(extract_done.wait(timeout=2.0))
+            for t in list(tracker.pending_threads):
+                t.join(timeout=2.0)
+
+            # Attempt 3 must be suppressed by the 2-attempt cap
+            tracker.last_mark_try_time["yt_1"] = 0
+            tracker._on_time_pos(33.5)
+            for t in list(tracker.pending_threads):
+                t.join(timeout=2.0)
+
+        self.assertEqual(len(extract_calls), 2)
+        self.assertEqual(tracker.mark_watched_attempts.get("yt_1"), 2)
+
+    def test_update_item_watch_status_suppresses_ui_echo(self):
+        """Section 3.2: mpv_session.update_item_watch_status updates tracker without echoing to UI."""
+        sent = []
+        deps = {
+            "get_all_folders_from_file": lambda: {},
+            "get_mpv_executable": lambda: "mpv",
+            "log_stream": MagicMock(),
+            "send_message": sent.append,
+            "SCRIPT_DIR": self.test_dir,
+            "TEMP_PLAYLISTS_DIR": os.path.join(self.test_dir, "temp_playlists"),
+            "metadata_cache": None,
+            "task_manager": None,
+        }
+        mgr = MpvSessionManager(os.path.join(self.test_dir, "session_echo.json"), deps)
+        mgr.owner_folder_id = "Anime"
+        mgr.playlist_tracker = PlaylistTracker(
+            "Anime",
+            [{"id": "ep1", "url": "https://example.com/1.mp4"}],
+            MagicMock(),
+            {},
+            "/tmp/fake.sock",
+            sent.append,
+        )
+
+        res = mgr.update_item_watch_status("ep1", "Anime", marked_as_watched=True, watched=True)
+        self.assertTrue(res.get("success"))
+        self.assertEqual(sent, [])
+        self.assertTrue(mgr.playlist_tracker.playlist[0]["watched"])
+        self.assertTrue(mgr.playlist_tracker.playlist[0]["marked_as_watched"])
+
+    def test_launch_cancelled_race_and_close_while_launching(self):
+        """Section 3.4: concurrent start() cannot clear launch_cancelled while _is_launching; close() terminates launching proc."""
+        deps = {
+            "get_all_folders_from_file": lambda: {},
+            "get_mpv_executable": lambda: "mpv",
+            "log_stream": MagicMock(),
+            "send_message": MagicMock(),
+            "SCRIPT_DIR": self.test_dir,
+            "TEMP_PLAYLISTS_DIR": os.path.join(self.test_dir, "temp_playlists"),
+            "metadata_cache": None,
+            "task_manager": None,
+        }
+        mgr = MpvSessionManager(os.path.join(self.test_dir, "session_cancel.json"), deps)
+        mgr._is_launching = True
+        mgr.launch_cancelled = True
+
+        # Concurrent start while another launch is active must be rejected and preserve launch_cancelled=True
+        res = mgr.start([{"id": "1", "url": "https://example.com/1.mp4"}], "Anime", {}, file_io)
+        self.assertFalse(res.get("success"))
+        self.assertTrue(mgr.launch_cancelled)
+
+        # LauncherService.close() must terminate process spawned during _is_launching even before is_alive=True
+        fake_proc = MagicMock()
+        fake_proc.pid = 61234
+        fake_proc.wait.return_value = 0
+        mgr.process = fake_proc
+        mgr.is_alive = False
+        mgr.pid = None
+        mgr.ipc_path = None
+        mgr.ipc_manager = None
+
+        close_res = mgr.launcher.close()
+        self.assertTrue(close_res.get("success"))
+        fake_proc.wait.assert_called()
+
+    def test_restore_session_supports_adhoc_missing_folder_shard(self):
+        """Section 3.4: restore_session succeeds when file_io.get_folder_data returns None (ad-hoc/play_m3u)."""
+        deps = {
+            "get_all_folders_from_file": lambda: {},
+            "get_mpv_executable": lambda: "mpv",
+            "log_stream": MagicMock(),
+            "send_message": MagicMock(),
+            "SCRIPT_DIR": self.test_dir,
+            "TEMP_PLAYLISTS_DIR": os.path.join(self.test_dir, "temp_playlists"),
+            "metadata_cache": None,
+            "task_manager": None,
+        }
+        session_file = os.path.join(self.test_dir, "session_adhoc.json")
+        with open(session_file, "w", encoding="utf-8") as fh:
+            json.dump({"pid": 77771, "ipc_path": "/tmp/adhoc.sock", "owner_folder_id": "adhoc-uuid-123"}, fh)
+
+        mgr = MpvSessionManager(session_file, deps)
+        fake_ipc = MagicMock()
+        fake_ipc.connect.return_value = True
+        fake_ipc.is_connected.return_value = True
+        fake_ipc.get_property.side_effect = lambda prop, **_kw: (
+            77771 if prop == "pid"
+            else [{"filename": "https://example.com/live.mp4#mpv_organizer_id=adhoc1"}] if prop == "playlist"
+            else "adhoc1" if prop == "user-data/id"
+            else False
+        )
+
+        with patch.object(ipc_utils, "IPCSocketManager", return_value=fake_ipc), \
+             patch("file_io.get_folder_data", return_value=None), \
+             patch("playlist_tracker.PlaylistTracker") as mock_tracker_cls, \
+             patch.object(mgr, "_start_health_watcher"), \
+             patch.object(mgr.launcher, "start_restored_process_watcher"):
+            mock_tracker_cls.return_value.lock = threading.RLock()
+            res = mgr.restore()
+
+        self.assertIsNotNone(res)
+        self.assertFalse(res.get("was_stale"))
+        self.assertEqual(res.get("folder_id"), "adhoc-uuid-123")
+        self.assertTrue(mgr.is_alive)
+        self.assertEqual(mgr.pid, 77771)
+
+    def test_reorder_playlist_aborts_on_first_ipc_timeout(self):
+        """Section 3.4: reorder_playlist aborts immediately when playlist-move times out (returns None)."""
+        from utils import session_ipc_ops
+
+        session = MagicMock()
+        session.sync_lock = threading.RLock()
+        session.is_alive = True
+        session.session_generation = 1
+        session.owner_folder_id = "Anime"
+        session.SCRIPT_DIR = self.test_dir
+        session.playlist = [
+            {"id": "a", "url": "https://example.com/a.mp4"},
+            {"id": "b", "url": "https://example.com/b.mp4"},
+            {"id": "c", "url": "https://example.com/c.mp4"},
+        ]
+        session.ipc_manager = MagicMock()
+        session.ipc_manager.send.return_value = None  # Timeout on very first move
+
+        res = session_ipc_ops.reorder_playlist(session, "Anime", ["c", "b", "a"])
+        self.assertFalse(res.get("success"))
+        self.assertEqual(session.ipc_manager.send.call_count, 1)
+
+    def test_get_ipc_path_monotonic_and_close_sweep_stale_false(self):
+        """Section 3.6: get_ipc_path produces unique monotonic paths; close(sweep_stale=False) skips directory sweep."""
+        fake_ipc_dir = os.path.join(self.test_dir, "ipc_dir")
+        with patch.object(ipc_utils, "IPC_DIR_LINUX", fake_ipc_dir):
+            p1 = ipc_utils.get_ipc_path()
+            p2 = ipc_utils.get_ipc_path()
+            self.assertNotEqual(p1, p2)
+            p_gen = ipc_utils.get_ipc_path(session_generation=99)
+            self.assertTrue(p_gen.endswith(f"-{os.getpid()}-99"))
+
+        mgr = ipc_utils.IPCSocketManager()
+        with patch.object(ipc_utils.IPCSocketManager, "cleanup_stale_sockets") as mock_sweep:
+            mgr.close(sweep_stale=False)
+            mock_sweep.assert_not_called()
+            mgr.close(sweep_stale=True)
+            mock_sweep.assert_called_once()
+
+    def test_unmanaged_launch_uses_temp_m3u_and_cleans_up_on_spawn_error(self):
+        """Section 3.3: _launch_unmanaged_mpv writes 0o600 M3U for multi-item launches and cleans up on Popen error."""
+        from utils.handlers.playback_handler import PlaybackHandler
+
+        ctx = MagicMock()
+        ctx.io = file_io
+        ctx.script_dir = self.test_dir
+        ctx.temp_playlists_dir = os.path.join(self.test_dir, "temp_playlists")
+        os.makedirs(os.path.join(self.test_dir, "flags"), exist_ok=True)
+        handler = PlaybackHandler(ctx)
+
+        hs_file = os.path.join(self.test_dir, "flags", "handshake_unmanaged_test.json")
+        with open(hs_file, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+
+        captured_url = {}
+
+        def fake_construct_cmd(**kwargs):
+            captured_url["url"] = kwargs.get("url")
+            return (["mpv", kwargs.get("url")], False)
+
+        ctx.services.create_handshake_file.return_value = (hs_file, {})
+        ctx.services.construct_mpv_command.side_effect = fake_construct_cmd
+        ctx.services.get_mpv_popen_kwargs.return_value = {}
+        handler.item_processor.enrich_single_item = MagicMock(side_effect=lambda itm, **_kw: [itm])
+
+        playlist = [
+            {"id": "u1", "url": "https://example.com/1.mp4", "title": "One"},
+            {"id": "u2", "url": "https://example.com/2.mp4", "title": "Two"},
+        ]
+
+        with patch("subprocess.Popen", side_effect=OSError("spawn failed")):
+            res = handler._launch_unmanaged_mpv(playlist, None, None, None, None, None, settings={}, folder_id="F1")
+
+        self.assertFalse(res.get("success"))
+        self.assertIsInstance(captured_url.get("url"), str)
+        self.assertTrue(captured_url["url"].startswith("file://"))
+        self.assertTrue(captured_url["url"].endswith(".m3u"))
+        # Both handshake and temp .m3u must have been cleaned up on spawn failure
+        self.assertFalse(os.path.exists(hs_file))
+        remaining_m3us = [f for f in os.listdir(ctx.temp_playlists_dir) if f.endswith(".m3u")]
+        self.assertEqual(remaining_m3us, [])
 
 if __name__ == '__main__':
     unittest.main()

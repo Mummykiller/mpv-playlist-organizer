@@ -25,10 +25,26 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 
 		updateDynamicStyles() {
 			if (!this.shadowRoot) return;
+			const isDragDisabled = this.isLocked || this.forceAttached;
 			const dragHandle = this.shadowRoot.querySelector(".anilist-panel-header");
 			if (dragHandle) {
-				dragHandle.style.cursor = this.isLocked ? "default" : "grab";
-				dragHandle.title = this.isLocked ? "Locked" : "Click and hold to drag";
+				dragHandle.classList.toggle("locked", isDragDisabled);
+				dragHandle.style.cursor = isDragDisabled ? "default" : "grab";
+				dragHandle.title = this.isLocked
+					? "Locked"
+					: this.forceAttached
+						? "Attached to controller"
+						: "Click and hold to drag";
+			}
+			const delayInfo = this.shadowRoot.querySelector(
+				".anilist-release-delay-info",
+			);
+			if (delayInfo) {
+				delayInfo.style.cursor = isDragDisabled ? "default" : "grab";
+			}
+			const pinBtn = this.shadowRoot.getElementById("btn-pin-anilist-panel");
+			if (pinBtn) {
+				pinBtn.classList.toggle("pinned", Boolean(this.isLocked));
 			}
 		}
 
@@ -112,23 +128,26 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			}
 		}
 
-		toggleVisibility(forceState, savePref = true) {
+		toggleVisibility(forceState, savePref = true, syncState = true) {
 			if (!this.panelHost) return;
 			let shouldBeVisible =
 				typeof forceState === "boolean"
 					? forceState
 					: this.panelHost.style.display === "none";
 			const isControllerMinimized =
-				this.uiManager.controllerHost.style.display === "none";
+				this.uiManager.controllerHost?.style?.display === "none";
 			if (
 				shouldBeVisible &&
 				(!this.isEnabled || (this.forceAttached && isControllerMinimized))
 			)
 				shouldBeVisible = false;
-			const leftBtn = this.controllerShadowRoot.getElementById(
+			if (syncState) {
+				this.controller.state?.update?.({ anilistVisible: shouldBeVisible }, true);
+			}
+			const leftBtn = this.controllerShadowRoot?.getElementById(
 				"btn-toggle-anilist-left",
 			);
-			const rightBtn = this.controllerShadowRoot.getElementById(
+			const rightBtn = this.controllerShadowRoot?.getElementById(
 				"btn-toggle-anilist-right",
 			);
 			if (shouldBeVisible) {
@@ -149,7 +168,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				leftBtn?.classList.remove("active-toggle");
 				rightBtn?.classList.remove("active-toggle");
 			}
-			this.controller.updateAdaptiveElements();
+			this.controller.updateAdaptiveElements?.();
 		}
 
 		snapToController() {
@@ -165,7 +184,8 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			const panelWidth = this.panelHost.offsetWidth;
 			const gap = 10;
 			const controllerCenter = controllerRect.left + controllerRect.width / 2;
-			const screenCenter = window.innerWidth / 2;
+			const vw = document.documentElement?.clientWidth || window.innerWidth;
+			const screenCenter = vw / 2;
 			const newLeft =
 				controllerCenter < screenCenter
 					? controllerRect.right + gap
@@ -236,17 +256,23 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				const { offsetWidth, offsetHeight, offsetLeft, offsetTop } =
 					this.panelHost;
 				if (offsetWidth === 0 || offsetHeight === 0) return;
+				const vw =
+					document.documentElement?.clientWidth || window.innerWidth;
+				const vh =
+					document.documentElement?.clientHeight || window.innerHeight;
 				const newLeft = Math.min(
-					window.innerWidth - offsetWidth,
+					Math.max(0, vw - offsetWidth),
 					Math.max(0, offsetLeft),
 				);
 				const newTop = Math.min(
-					window.innerHeight - offsetHeight,
+					Math.max(0, vh - offsetHeight),
 					Math.max(0, offsetTop),
 				);
 				if (newLeft !== offsetLeft || newTop !== offsetTop) {
 					this.panelHost.style.left = `${newLeft}px`;
 					this.panelHost.style.top = `${newTop}px`;
+					this.panelHost.style.right = "auto";
+					this.panelHost.style.bottom = "auto";
 				}
 			}, 20);
 		}

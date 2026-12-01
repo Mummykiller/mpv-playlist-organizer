@@ -20,9 +20,56 @@ const _nativeInfoCache = {
 	decoder: null,
 	ffmpegPath: null,
 	nodePath: null,
+	enableUrlAnalysis: undefined,
+	browserForUrlAnalysis: undefined,
+	enableYoutubeAnalysis: undefined,
+	userAgentString: undefined,
 	timestamp: 0,
 };
 const CACHE_TTL_MS = 600000; // 10 minutes
+const NATIVE_HYDRATED_KEYS = [
+	"enableUrlAnalysis",
+	"browserForUrlAnalysis",
+	"enableYoutubeAnalysis",
+	"userAgentString",
+];
+const NATIVE_HYDRATED_STORAGE_KEY = "mpv_native_prefs_hydrated";
+let _nativePrefsHydrated = false;
+
+const FORBIDDEN_DOMAIN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const CONTENT_SCRIPT_ALLOWED_GLOBAL_PREFS = new Set([
+	"logVisible",
+	"anilistPanelVisible",
+	"lockAnilistPanel",
+	"showMinimizedStub",
+]);
+
+function getSafeDomainPrefs(domains, domain) {
+	if (
+		!domain ||
+		FORBIDDEN_DOMAIN_KEYS.has(domain) ||
+		!domains ||
+		typeof domains !== "object" ||
+		!Object.hasOwn(domains, domain)
+	) {
+		return {};
+	}
+	const entry = domains[domain];
+	return entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {};
+}
+
+function setSafeDomainPrefs(uiPreferences, domain, nextPrefs) {
+	if (!domain || FORBIDDEN_DOMAIN_KEYS.has(domain)) return;
+	if (!uiPreferences.domains || typeof uiPreferences.domains !== "object") {
+		uiPreferences.domains = {};
+	}
+	Object.defineProperty(uiPreferences.domains, domain, {
+		value: nextPrefs,
+		writable: true,
+		enumerable: true,
+		configurable: true,
+	});
+}
 
 // Helper to get current popup port (assigned by background.js)
 let popupPort = null;
@@ -41,18 +88,11 @@ export async function handleContentScriptInit(request, sender) {
 		const data = await storage.get();
 		const globalPrefs = data.settings.uiPreferences.global;
 
-		let domain = null;
-		if (origin && (origin.startsWith("http:") || origin.startsWith("https:"))) {
-			try {
-				domain = new URL(origin).hostname;
-			} catch (e) {
-				console.debug("[UiState] Invalid origin URL:", origin, e);
-			}
-		}
+		const domain = extractHttpHostname(origin);
 
 		// Defensive check for domains object
 		const domains = data.settings.uiPreferences.domains || {};
-		const domainPrefs = domain ? domains[domain] || {} : {};
+		const domainPrefs = getSafeDomainPrefs(domains, domain);
 
 		let isMinimized;
 		if (typeof domainPrefs.minimized === "boolean") {
@@ -127,27 +167,20 @@ export async function handleContentScriptInit(request, sender) {
 	}
 }
 
-export const handleGetUiStateForTab = createHandler(async ({ request }) => {
-	const tabId = request.tabId;
+export const handleGetUiStateForTab = createHandler(async ({ request, sender }) => {
+	const tabId = sender?.tab?.id ?? request.tabId;
 	const tab = await chrome.tabs.get(tabId);
 	const data = await storage.get();
 	const globalPrefs = data.settings.uiPreferences.global;
 
-	let domain = null;
-	if (tab.url && (tab.url.startsWith("http:") || tab.url.startsWith("https:"))) {
-		try {
-			domain = new URL(tab.url).hostname;
-		} catch (e) {
-			console.debug("[UiState] Invalid tab URL:", tab.url, e);
-		}
-	}
+	const domain = extractHttpHostname(tab?.url);
 
 	const domains = data.settings.uiPreferences.domains || {};
-	const domainPrefsRaw = domain ? domains[domain] || {} : {};
+	const domainPrefsRaw = getSafeDomainPrefs(domains, domain);
 	
 	const domainPrefs = {};
 	DOMAIN_SPECIFIC_KEYS.forEach(key => {
-		if (domainPrefsRaw[key] !== undefined) {
+		if (Object.hasOwn(domainPrefsRaw, key) && domainPrefsRaw[key] !== undefined) {
 			domainPrefs[key] = domainPrefsRaw[key];
 		}
 	});
@@ -173,10 +206,22 @@ export async function handleReportPageUrl(request, sender) {
 	let urlToReport = request.url;
 
 	if (isYouTubeUrl(urlToReport)) {
-		const isWatchPage = urlToReport.includes("/watch") || urlToReport.includes("youtu.be/");
-		const isPlaylistPage = urlToReport.includes("/playlist");
+		let isTargetYouTubePage = false;
+		try {
+			const parsed = new URL(urlToReport);
+			const host = parsed.hostname.toLowerCase();
+			const path = parsed.pathname;
+			isTargetYouTubePage =
+				host === "youtu.be" ||
+				path === "/watch" ||
+				path.startsWith("/shorts/") ||
+				path.startsWith("/live/") ||
+				path.replace(/\/+$/, "") === "/playlist";
+		} catch (e) {
+			console.debug("[UiState] Invalid YouTube URL in report_page_url:", urlToReport, e);
+		}
 
-		if (isWatchPage || isPlaylistPage) {
+		if (isTargetYouTubePage) {
 			urlToReport = normalizeYouTubeUrl(urlToReport);
 			const currentState = await m3u8_scanner_handlers.handleGetDetectedUrlForTab(tabId);
 
@@ -253,6 +298,8 @@ export const UI_ONLY_KEYS = [
 	"confirmCloseMpv",
 	"confirmPlayNew",
 	"confirmFolderSwitch",
+	"clearOnCompletion",
+	"clearOnItemFinish",
 	"clearScope",
 	"enableDblclickCopy",
 	"anilistImageHeight",
@@ -287,7 +334,9 @@ function extractHttpHostname(url) {
 	try {
 		const parsed = new URL(url);
 		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-		return parsed.hostname || null;
+		const hostname = parsed.hostname;
+		if (!hostname || FORBIDDEN_DOMAIN_KEYS.has(hostname.toLowerCase())) return null;
+		return hostname;
 	} catch (e) {
 		console.debug("[UiState] Invalid URL:", url, e);
 		return null;
@@ -304,6 +353,9 @@ async function resolveTabDomain(request, sender) {
 	const fromSender = extractHttpHostname(sender?.url);
 	if (fromSender) return fromSender;
 
+	// Never let content scripts spoof another tab's domain via untrusted request.tabId
+	if (sender?.tab) return null;
+
 	if (request?.tabId) {
 		try {
 			const tab = await chrome.tabs.get(request.tabId);
@@ -317,14 +369,45 @@ async function resolveTabDomain(request, sender) {
 	return null;
 }
 
+async function isNativePrefsHydrated() {
+	if (_nativePrefsHydrated) return true;
+	if (typeof chrome !== "undefined" && chrome?.storage?.local?.get) {
+		try {
+			const res = await chrome.storage.local.get(NATIVE_HYDRATED_STORAGE_KEY);
+			if (res?.[NATIVE_HYDRATED_STORAGE_KEY]) {
+				_nativePrefsHydrated = true;
+				return true;
+			}
+		} catch (e) {
+			console.debug("[UiState] Failed to read hydration flag:", e?.message || e);
+		}
+	}
+	return false;
+}
+
+async function markNativePrefsHydrated() {
+	_nativePrefsHydrated = true;
+	if (typeof chrome !== "undefined" && chrome?.storage?.local?.set) {
+		await chrome.storage.local.set({ [NATIVE_HYDRATED_STORAGE_KEY]: true }).catch(() => {});
+	}
+}
+
 export const handleGetUiPreferences = createHandler(async ({ request, data, sender }) => {
 	const globalPrefs = { ...data.settings.uiPreferences.global };
+	const hydrated = await isNativePrefsHydrated();
 
 	const now = Date.now();
 	if (_nativeInfoCache.timestamp && now - _nativeInfoCache.timestamp < CACHE_TTL_MS) {
 		if (_nativeInfoCache.decoder) globalPrefs.mpvDecoder = _nativeInfoCache.decoder;
 		if (_nativeInfoCache.ffmpegPath && !globalPrefs.ffmpegPath) globalPrefs.ffmpegPath = _nativeInfoCache.ffmpegPath;
 		if (_nativeInfoCache.nodePath && !globalPrefs.nodePath) globalPrefs.nodePath = _nativeInfoCache.nodePath;
+		if (!hydrated) {
+			for (const key of NATIVE_HYDRATED_KEYS) {
+				if (_nativeInfoCache[key] !== undefined) {
+					globalPrefs[key] = _nativeInfoCache[key];
+				}
+			}
+		}
 	} else {
 		try {
 			const nativeSettings = await nativeLink.getUiPreferences();
@@ -342,6 +425,14 @@ export const handleGetUiPreferences = createHandler(async ({ request, data, send
 					if (!globalPrefs.nodePath) globalPrefs.nodePath = np.nodePath;
 					_nativeInfoCache.nodePath = np.nodePath;
 				}
+				for (const key of NATIVE_HYDRATED_KEYS) {
+					if (Object.hasOwn(np, key) && np[key] !== undefined) {
+						_nativeInfoCache[key] = np[key];
+						if (!hydrated) {
+							globalPrefs[key] = np[key];
+						}
+					}
+				}
 				_nativeInfoCache.timestamp = now;
 			}
 		} catch (e) {
@@ -353,12 +444,12 @@ export const handleGetUiPreferences = createHandler(async ({ request, data, send
 
 	if (domain) {
 		const domains = data.settings.uiPreferences.domains || {};
-		const domainPrefsRaw = domains[domain] || {};
+		const domainPrefsRaw = getSafeDomainPrefs(domains, domain);
 		
 		// Only merge allowed domain-specific overrides
 		const domainPrefs = {};
 		DOMAIN_SPECIFIC_KEYS.forEach(key => {
-			if (domainPrefsRaw[key] !== undefined) {
+			if (Object.hasOwn(domainPrefsRaw, key) && domainPrefsRaw[key] !== undefined) {
 				domainPrefs[key] = domainPrefsRaw[key];
 			}
 		});
@@ -371,24 +462,37 @@ export const handleGetUiPreferences = createHandler(async ({ request, data, send
 });
 
 export const handleSetUiPreferences = createHandler(async ({ request, data, sender }) => {
-	const newPreferences = request.preferences || {};
+	const rawPreferences = request.preferences && typeof request.preferences === "object" && !Array.isArray(request.preferences)
+		? request.preferences
+		: {};
+	const isContentScript = Boolean(sender?.tab);
 	const domain = await resolveTabDomain(request, sender);
 
 	const domainPrefs = {};
 	const globalPrefs = {};
+	const acceptedPreferences = {};
 
-	// Categorize preferences based on whether they are domain-specific or global
-	for (const [key, value] of Object.entries(newPreferences)) {
+	// Categorize preferences based on whether they are domain-specific or global,
+	// enforcing content-script privilege boundaries.
+	for (const [key, value] of Object.entries(rawPreferences)) {
+		if (FORBIDDEN_DOMAIN_KEYS.has(key)) continue;
+
 		if (DOMAIN_SPECIFIC_KEYS.includes(key)) {
 			if (domain) {
 				domainPrefs[key] = value;
-			} else if (key === "mode") {
+				acceptedPreferences[key] = value;
+			} else if (!isContentScript && key === "mode") {
 				// Global startup mode saved from popup (no domain context)
 				globalPrefs[key] = value;
+				acceptedPreferences[key] = value;
 			}
 			// Never let other domain-specific keys spill into globalPrefs
 		} else {
+			if (isContentScript && !CONTENT_SCRIPT_ALLOWED_GLOBAL_PREFS.has(key)) {
+				continue;
+			}
 			globalPrefs[key] = value;
+			acceptedPreferences[key] = value;
 		}
 	}
 
@@ -401,37 +505,81 @@ export const handleSetUiPreferences = createHandler(async ({ request, data, send
 		_nativeInfoCache.decoder = null;
 		_nativeInfoCache.ffmpegPath = null;
 		_nativeInfoCache.nodePath = null;
+		for (const key of NATIVE_HYDRATED_KEYS) {
+			_nativeInfoCache[key] = undefined;
+		}
 		_nativeInfoCache.timestamp = 0;
 	}
 
 	// Update Domain Preferences
 	if (domain && Object.keys(domainPrefs).length > 0) {
-		if (!data.settings.uiPreferences.domains) data.settings.uiPreferences.domains = {};
-		const existingDomainPrefs = data.settings.uiPreferences.domains[domain] || {};
-		data.settings.uiPreferences.domains[domain] = { 
-			...existingDomainPrefs, 
-			...domainPrefs 
-		};
+		const existingDomainPrefs = getSafeDomainPrefs(data.settings.uiPreferences.domains, domain);
+		setSafeDomainPrefs(data.settings.uiPreferences, domain, {
+			...existingDomainPrefs,
+			...domainPrefs,
+		});
 	}
 
-	return { success: true, domain, newPreferences, globalPrefs, domainPrefs };
+	return { success: true, domain, newPreferences: acceptedPreferences, globalPrefs, domainPrefs };
 }, {
 	onSuccess: async (result, { data }) => {
-		broadcastToTabs({
-			action: "preferences_changed",
-			preferences: result.newPreferences,
-			domain: result.domain,
-		});
+		if (Object.keys(result.newPreferences || {}).length > 0) {
+			broadcastToTabs({
+				action: "preferences_changed",
+				preferences: result.newPreferences,
+				domain: result.domain,
+			});
+		}
 		if (Object.keys(result.globalPrefs || {}).length > 0) {
 			try {
 				const syncPrefs = {};
-				const globalPrefs = data.settings.uiPreferences.global;
+				const globalPrefs = { ...(data.settings.uiPreferences.global || {}) };
 
-				// Sync all global keys that are not UI-exclusive
-				for (const key in globalPrefs) {
-					if (!UI_ONLY_KEYS.includes(key)) {
-						syncPrefs[key] = globalPrefs[key];
+				// Hydrate installer-configured keys from native host before first push
+				// so cold JS defaults never clobber config.json values.
+				let hydratedOk = await isNativePrefsHydrated();
+				if (!hydratedOk) {
+					const nativeSettings = await nativeLink.getUiPreferences().catch(() => null);
+					if (nativeSettings?.success && nativeSettings.preferences) {
+						const np = nativeSettings.preferences;
+						const hydratedUpdates = {};
+						for (const key of NATIVE_HYDRATED_KEYS) {
+							if (
+								!Object.hasOwn(result.globalPrefs, key) &&
+								Object.hasOwn(np, key) &&
+								np[key] !== undefined
+							) {
+								globalPrefs[key] = np[key];
+								hydratedUpdates[key] = np[key];
+							}
+						}
+						if (Object.keys(hydratedUpdates).length > 0) {
+							const runLocked = (fn) =>
+								typeof storage.withLock === "function" ? storage.withLock(fn) : fn();
+							await runLocked(async () => {
+								const freshData = await storage.get();
+								freshData.settings.uiPreferences.global = {
+									...freshData.settings.uiPreferences.global,
+									...hydratedUpdates,
+								};
+								await storage.set(freshData);
+							});
+						}
+						await markNativePrefsHydrated();
+						hydratedOk = true;
 					}
+				}
+
+				// Sync all global keys that are not UI-exclusive. If initial native hydration failed,
+				// omit unedited NATIVE_HYDRATED_KEYS so cold defaults cannot overwrite config.json.
+				for (const key in globalPrefs) {
+					if (!Object.hasOwn(globalPrefs, key) || UI_ONLY_KEYS.includes(key)) {
+						continue;
+					}
+					if (!hydratedOk && NATIVE_HYDRATED_KEYS.includes(key) && !Object.hasOwn(result.globalPrefs, key)) {
+						continue;
+					}
+					syncPrefs[key] = globalPrefs[key];
 				}
 
 				if (Object.keys(syncPrefs).length > 0) await nativeLink.setUiPreferences(syncPrefs);
@@ -460,19 +608,22 @@ export const handleGetDefaultAutomaticFlags = createHandler(async () => {
 	manualPersistence: true,
 });
 
-export const handleSetMinimizedState = createHandler(async ({ request, data }) => {
-	const { minimized, tabId } = request;
+export const handleSetMinimizedState = createHandler(async ({ request, data, sender }) => {
+	const { minimized } = request;
+	const tabId = sender?.tab?.id ?? request.tabId;
 	let domain = null;
 	
 	// PERSISTENCE: If we have a tabId, update the domain preference
 	if (tabId) {
 		try {
 			const tab = await chrome.tabs.get(tabId);
-			if (tab?.url && (tab.url.startsWith("http:") || tab.url.startsWith("https:"))) {
-				domain = new URL(tab.url).hostname;
-				if (!data.settings.uiPreferences.domains) data.settings.uiPreferences.domains = {};
-				if (!data.settings.uiPreferences.domains[domain]) data.settings.uiPreferences.domains[domain] = {};
-				data.settings.uiPreferences.domains[domain].minimized = minimized;
+			domain = extractHttpHostname(tab?.url);
+			if (domain) {
+				const existingDomainPrefs = getSafeDomainPrefs(data.settings.uiPreferences.domains, domain);
+				setSafeDomainPrefs(data.settings.uiPreferences, domain, {
+					...existingDomainPrefs,
+					minimized,
+				});
 				console.log(`[Background]: Persisted minimized=${minimized} for domain: ${domain}`);
 			}
 		} catch (e) {

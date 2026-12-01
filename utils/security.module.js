@@ -153,7 +153,10 @@ export function isSafeUrl(urlString, options = {}) {
 			if (a === 169 && b === 254) return true; // Link-local & Cloud Metadata (169.254.169.254)
 			if (a === 0) return true; // 0.0.0.0/8 (current network / Linux local)
 			if (a === 100 && b >= 64 && b <= 127) return true; // Carrier-Grade NAT (RFC 6598)
-			if (a >= 224 && protocol !== "udp:") return true; // Multicast / Broadcast (except UDP streams)
+			if (a >= 240) return true; // Class E reserved & broadcast (240.0.0.0/4, 255.255.255.255)
+			if (a === 192 && b === 0 && c === 0) return true; // IETF Protocol Assignments (192.0.0.0/24)
+			if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark testing (198.18.0.0/15)
+			if (a >= 224 && protocol !== "udp:") return true; // Multicast (except UDP streams)
 			return false;
 		};
 
@@ -207,13 +210,21 @@ export function isSafeUrl(urlString, options = {}) {
 			}
 		}
 
-		// 2. IPv6 loopback, unspecified, link-local (fe80::/10), unique-local (fc00::/7), and multicast (ff00::/8)
+		// 2. IPv6 loopback, unspecified, link-local (fe80::/10), unique-local (fc00::/7), multicast (ff00::/8),
+		//    IPv4-compatible IPv6 (::127.0.0.1 / ::7f00:1), NAT64 (64:ff9b::/96), 6to4 (2002::/16),
+		//    documentation (2001:db8::/32), and Teredo (2001::/32)
 		if (
 			hostname === "::1" ||
 			hostname === "::" ||
 			/^fe[89ab][0-9a-f]:/i.test(hostname) ||
 			/^(fc|fd)[0-9a-f]{2}:/i.test(hostname) ||
-			(/^ff[0-9a-f]{2}:/i.test(hostname) && protocol !== "udp:")
+			(/^ff[0-9a-f]{2}:/i.test(hostname) && protocol !== "udp:") ||
+			/^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/i.test(hostname) ||
+			/^::\d+\.\d+\.\d+\.\d+$/.test(hostname) ||
+			hostname.startsWith("64:ff9b:") ||
+			hostname.startsWith("2002:") ||
+			hostname.startsWith("2001:db8:") ||
+			/^2001:0{0,4}:/i.test(hostname)
 		) {
 			return false;
 		}

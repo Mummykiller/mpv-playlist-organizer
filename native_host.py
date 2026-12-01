@@ -38,6 +38,7 @@ CONTROL_ACTIONS = frozenset({
     "is_mpv_running",
     "log_event",
     "log_browser_error",
+    "cancel_task",
 })
 
 
@@ -90,8 +91,9 @@ try:
     def _configure_environment_paths():
         """Ensures standard OS and configured tool paths are present in PATH."""
         current_path_list = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        system = platform.system()
 
-        if platform.system() == "Linux":
+        if system == "Linux":
             extra_paths = [
                 "/sbin", "/usr/sbin", "/bin", "/usr/local/bin", "/usr/bin",
                 os.path.expanduser("~/.local/bin"),
@@ -99,7 +101,16 @@ try:
             ]
             for p in extra_paths:
                 if p not in current_path_list:
-                    current_path_list.insert(0, p)
+                    current_path_list.append(p)
+        elif system == "Darwin":
+            extra_paths = [
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                os.path.expanduser("~/.local/bin"),
+            ]
+            for p in extra_paths:
+                if p not in current_path_list:
+                    current_path_list.append(p)
 
         if SCRIPT_DIR not in current_path_list:
             current_path_list.append(SCRIPT_DIR)
@@ -190,8 +201,23 @@ try:
 
     def send_message_binary(message_content):
         """Encodes and sends a length-prefixed JSON message to stdout for browser native messaging."""
+        req_id = None
+        action_name = None
+        if isinstance(message_content, dict):
+            req_id = message_content.get("request_id")
+            if req_id is None:
+                req_id = message_content.get("requestId")
+            action_name = message_content.get("action")
+
+        def _write_frame(encoded_bytes):
+            msg_len = struct.pack('@I', len(encoded_bytes))
+            sys.stdout.buffer.write(msg_len)
+            sys.stdout.buffer.write(encoded_bytes)
+            sys.stdout.buffer.flush()
+
         try:
             with print_lock:
+                already_translated = isinstance(message_content, native_link.responder.TranslatedEnvelope)
                 # Mask paths only in log/diagnostic fields to avoid corrupting settings paths or file URLs
                 if isinstance(message_content, dict):
                     def mask_recursive(obj):
@@ -211,8 +237,11 @@ try:
                     if message_content.get("success") is False and "message" in message_content:
                         message_content["message"] = mask_recursive(message_content["message"])
 
-                translated_content = native_link.responder._translate_keys(message_content)
-                encoded_content = json.dumps(translated_content).encode('utf-8')
+                if already_translated:
+                    translated_content = message_content
+                else:
+                    translated_content = native_link.responder._translate_keys(message_content)
+                encoded_content = json.dumps(translated_content, default=str).encode('utf-8')
 
                 # PY-H2: Trim optional large preview fields before hitting Chrome's 1 MiB limit
                 if len(encoded_content) > SAFE_OUTBOUND_PAYLOAD_SIZE and isinstance(translated_content, dict):
@@ -221,7 +250,7 @@ try:
                         max_bytes=SAFE_OUTBOUND_PAYLOAD_SIZE,
                         camel_case=True,
                     )
-                    encoded_content = json.dumps(translated_content).encode('utf-8')
+                    encoded_content = json.dumps(translated_content, default=str).encode('utf-8')
 
                 # PY-H2: Guard against oversized outbound messages exceeding Chrome limit
                 if len(encoded_content) > MAX_OUTBOUND_MESSAGE_SIZE:
@@ -229,32 +258,28 @@ try:
                         f"[PY] Outbound message exceeds 900 KB limit ({len(encoded_content)} bytes). "
                         "Suppressing outbound message to prevent Chrome terminating native host."
                     )
-                    req_id = None
-                    if isinstance(message_content, dict):
-                        req_id = message_content.get("request_id")
-                        if req_id is None:
-                            req_id = message_content.get("requestId")
-                    if req_id is not None and message_content.get("action") != "error":
+                    if req_id is not None and action_name != "error":
                         error_resp = native_link.failure(
                             f"Response payload exceeds maximum allowed size ({len(encoded_content)} bytes > 900 KB).",
                             request_id=req_id
                         )
-                        translated_err = native_link.responder._translate_keys(error_resp)
-                        encoded_err = json.dumps(translated_err).encode('utf-8')
-                        err_len = struct.pack('@I', len(encoded_err))
-                        sys.stdout.buffer.write(err_len)
-                        sys.stdout.buffer.write(encoded_err)
-                        sys.stdout.buffer.flush()
+                        encoded_err = json.dumps(error_resp, default=str).encode('utf-8')
+                        _write_frame(encoded_err)
                     return
 
-                message_length = struct.pack('@I', len(encoded_content))
-                sys.stdout.buffer.write(message_length)
-                sys.stdout.buffer.write(encoded_content)
-                sys.stdout.buffer.flush()
+                _write_frame(encoded_content)
         except BrokenPipeError:
             logging.info("[PY] Browser disconnected (Broken Pipe). Normal shutdown.")
         except Exception as e:
             logging.error(f"[PY] Unexpected error in send_message: {e}")
+            if req_id is not None and action_name != "error":
+                try:
+                    with print_lock:
+                        fallback_resp = native_link.failure("Internal serialization error", request_id=req_id)
+                        encoded_fallback = json.dumps(fallback_resp, default=str).encode('utf-8')
+                        _write_frame(encoded_fallback)
+                except Exception as fallback_err:
+                    logging.error(f"[PY] Failed to send serialization error fallback frame: {fallback_err}")
 
     def send_message_cli(message_content):
         """CLI text logger / no-op sender so no binary frames are written to stdout in terminal CLI mode."""
@@ -448,10 +473,31 @@ try:
 
         # --- Windows Graceful Shutdown Handler ---
         if sys.platform == "win32":
+            _win_shutdown_event = threading.Event()
+
             def windows_ctrl_handler(ctrl_type):
-                if ctrl_type == 2: # CTRL_CLOSE_EVENT
-                    logging.info("[PY] Received Windows close event. Native host exiting...")
-                    sys.exit(0)
+                if ctrl_type in (2, 5, 6):  # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+                    if not _win_shutdown_event.is_set():
+                        _win_shutdown_event.set()
+                        logging.info("[PY] Received Windows console shutdown event. Cleaning up and exiting...")
+
+                        def _cleanup_cookies():
+                            from utils.url_analyzer import VolatileCookieManager as _VCM
+                            _VCM.cleanup_volatile_dir()
+
+                        for cleanup_fn in (
+                            lambda: mpv_session.clear() if mpv_session is not None else None,
+                            lambda: cleanup_ipc_socket(mpv_session),
+                            lambda: handler_manager._stop_local_m3u_server() if handler_manager is not None else None,
+                            _cleanup_cookies,
+                            lambda: logger.shutdown(),
+                        ):
+                            try:
+                                cleanup_fn()
+                            except Exception as cleanup_err:
+                                logging.debug(f"[PY] Windows shutdown cleanup step failed: {cleanup_err}")
+                    os._exit(0)
+                    return True
                 return False
 
             self_callback = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(windows_ctrl_handler)
@@ -526,11 +572,17 @@ try:
                         if _restore_state["done_by_handler"]:
                             return
                         restore_data = mpv_session.restore()
+                        restored_gen = getattr(mpv_session, "session_generation", None)
                         if restore_data and restore_data.get("was_stale"):
                             _restore_state["stale_result"] = restore_data
                     if restore_data:
                         logging.info(f"[PY][MAIN] Automatic restoration successful for folder '{mpv_session.owner_folder_id}'.")
                         time.sleep(0.5)
+                        with restore_lock:
+                            if _restore_state["done_by_handler"]:
+                                return
+                            if getattr(mpv_session, "session_generation", None) != restored_gen:
+                                return
                         current_level = logging.getLevelName(logging.getLogger().getEffectiveLevel())
                         send_message(native_link.success(restore_data, action="session_restored", log_level=current_level))
                 except Exception as e:
@@ -604,6 +656,9 @@ try:
                 if hasattr(mpv_session, 'enricher') and mpv_session.enricher is not None:
                     mpv_session.enricher.send_message = send_message
                 main()
+        except KeyboardInterrupt:
+            logging.info("[PY][CLI] Interrupted by user.")
+            sys.exit(130)
         except SystemExit:
             raise
         except Exception as cli_error:
@@ -620,21 +675,38 @@ except Exception as e:
         f"{traceback.format_exc()}"
         "\n---------------------------\n\n"
     )
+    sec_mod = locals().get('security') or globals().get('security')
+    if sec_mod is not None and hasattr(sec_mod, 'mask_path'):
+        try:
+            crash_entry = sec_mod.mask_path(
+                crash_entry,
+                locals().get('DATA_DIR'),
+                SCRIPT_DIR,
+                locals().get('HOME_DIR'),
+            )
+        except Exception as mask_err:
+            sys.stderr.write(f"Crash log path masking failed: {mask_err}\n")
+
+    def _append_crash_log_secure(path, content):
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(content)
+
     try:
         try:
-            os.makedirs(os.path.dirname(log_path_to_use), exist_ok=True)
-            with open(log_path_to_use, "a", encoding="utf-8") as f:
-                f.write(crash_entry)
+            _append_crash_log_secure(log_path_to_use, crash_entry)
         except OSError:
             try:
-                os.makedirs(os.path.dirname(FAILSAFE_LOG_PATH), exist_ok=True)
-                with open(FAILSAFE_LOG_PATH, "a", encoding="utf-8") as f:
-                    f.write(crash_entry)
+                _append_crash_log_secure(FAILSAFE_LOG_PATH, crash_entry)
             except OSError:
                 import tempfile
-                tmp_crash_log = os.path.join(tempfile.gettempdir(), "native_host_crash.log")
-                with open(tmp_crash_log, "a", encoding="utf-8") as f:
-                    f.write(crash_entry)
+                uid_suffix = os.getuid() if hasattr(os, "getuid") else os.getpid()
+                tmp_crash_log = os.path.join(tempfile.gettempdir(), f"native_host_crash_{uid_suffix}.log")
+                _append_crash_log_secure(tmp_crash_log, crash_entry)
     except Exception as log_err:
         sys.stderr.write(f"Failed to write to crash log ({log_path_to_use}): {log_err}\n")
         sys.stderr.flush()

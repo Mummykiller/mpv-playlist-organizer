@@ -18,9 +18,10 @@ Communication occurs over standard streams (`stdin` / `stdout`) using Chrome's 3
   - Terminates cleanly (`sys.exit(0)`) on `stdin` EOF.
 - **Outbound Writer (`native_host.py:send_message_binary`):**
   - Acquires `print_lock` (`threading.Lock()`) to serialize concurrent thread writes.
-  - Recursively masks filesystem paths (`security.mask_path`) specifically inside the `"log"` field of outbound dicts.
-  - Translates `snake_case` keys to `camelCase` via `utils/native_link/responder.py:_translate_keys`.
-  - Soft-trims optional preview fields (`enrichedM3uContent`/`enriched_m3u_content`, `playlist`, `enrichedUrlItems`/`enriched_url_items`) above `SAFE_OUTBOUND_PAYLOAD_SIZE` (800 KB, setting `payloadTruncated: true`) and hard-blocks payloads exceeding `MAX_OUTBOUND_MESSAGE_SIZE` (900 KB), returning `native_link.failure` with the caller's `request_id`.
+  - Recursively masks filesystem paths (`security.mask_path`) inside `"log"`, `"error"`, and (on `success: false`) `"message"` fields of outbound dicts.
+  - Translates `snake_case` keys to `camelCase` via `utils/native_link/responder.py:_translate_keys`, skipping re-translation when the envelope is already a `TranslatedEnvelope` (keeping `PreservedPayload` dicts/lists verbatim).
+  - Serializes with `json.dumps(..., default=str)` and, on serialization error, emits a fallback `native_link.failure` preserving `request_id`.
+  - Soft-trims optional preview fields (`enrichedM3uContent`/`enriched_m3u_content`, `playlist`, `enrichedUrlItems`/`enriched_url_items`) and then tail-truncates diagnostic log fields (`nativeLog`/`native_log`, `ipcLog`/`ipc_log`, `browserLog`/`browser_log`) via `utils/session_health.py:trim_oversized_reply` above `SAFE_OUTBOUND_PAYLOAD_SIZE` (800 KB, setting `payloadTruncated: true`), and hard-blocks payloads exceeding `MAX_OUTBOUND_MESSAGE_SIZE` (900 KB), returning `native_link.failure` with the caller's `request_id`.
 - **CLI Mode Bypass (`native_host.py:send_message_cli` & `set_active_sender`):**
   - When invoked via terminal CLI (`mpv-cli` / `native_host.py list|play`), swaps the active sender to `send_message_cli` so binary length-prefixed frames are never written to terminal `stdout`.
 
@@ -53,10 +54,10 @@ Communication occurs over standard streams (`stdin` / `stdout`) using Chrome's 3
 ```
 
 ### Unsolicited Native Events (`utils/nativeConnection.module.js:addNativeListener`)
-Pushed asynchronously from Python over `stdout` without a `request_id`:
+Pushed asynchronously from Python over `stdout` without a `request_id` (plus port-lifecycle events from `nativeConnection.module.js`):
 - `mpv_exited`, `mpv_quitting`, `session_restored`, `playback_status_changed`, `playback_health_changed`, `item_natural_completion`
-- `update_last_played`, `update_item_resume_time`, `update_item_marked_as_watched`, `update_item_title`
-- `task_update`, `ytdlp_update_check`, `log`
+- `update_last_played`, `update_item_resume_time`, `update_item_marked_as_watched`
+- `task_update`, `ytdlp_update_check`, `native_disconnected`, `log` (plus unsolicited `log_from_native_host` messages carrying `log: { text, type }` payloads from Python handlers)
 
 ---
 
@@ -64,9 +65,9 @@ Pushed asynchronously from Python over `stdout` without a `request_id`:
 
 | Layer | File & Symbol | Preserved Keys / Map Containers |
 | :--- | :--- | :--- |
-| **JS Normalizer** | `utils/commUtils.module.js:normalizeKeys` | • `NORMALIZE_WHITELIST`: `request_id`, `url`, `m3u8`, `mp4`<br>• `PRESERVE_MAP_KEYS` (preserves immediate child keys): `customNames`, `custom_names`, `folders`, `domains` |
-| **Python Inbound Translator** | `utils/native_link/translator.py:_normalize_message` | • `WHITELIST`: `request_id`, `url`, `m3u8`<br>• Immediate child keys preserved under: `data`, `folders`, `domains`, `headers`, `http_headers`, `httpHeaders`, `custom_names`, `customNames`<br>• `SUBTREE_PRESERVE_KEYS` (entire subtree preserved): `youtube_tools`, `youtubeTools`, `shinku_library`, `shinkuLibrary`, `shinku_extension_settings`, `shinkuExtensionSettings` |
-| **Python Outbound Responder** | `utils/native_link/responder.py:_translate_keys` | • Preserves `request_id`, `url`, `m3u8`, and any key containing `"://"`<br>• Immediate child keys preserved under: `folders`, `headers`, `http_headers`, `httpHeaders`, `domains`<br>• Preserves `SUBTREE_PRESERVE_KEYS` and `preserve_data_keys=True` (`import_from_file`) |
+| **JS Normalizer** | `utils/commUtils.module.js:normalizeKeys` | • `NORMALIZE_WHITELIST`: `request_id`, `url`, `m3u8`, `mp4`, plus any key containing `"://"`<br>• `snakeToCamel` uses `/_([a-z])/g` (never mutates hyphenated keys)<br>• `PRESERVE_MAP_KEYS` (preserves immediate child keys): `customNames`, `custom_names`, `folders`, `domains`, `headers`, `httpHeaders`, `http_headers`<br>• `SUBTREE_PRESERVE_KEYS` (entire subtree preserved): `youtube_tools`, `youtubeTools`, `shinku_library`, `shinkuLibrary`, `shinku_extension_settings`, `shinkuExtensionSettings`<br>• Drops `FORBIDDEN_KEYS` (`__proto__`, `constructor`, `prototype`) |
+| **Python Inbound Translator** | `utils/native_link/translator.py:_normalize_message`, `_camel_to_snake`, `_strip_untrusted_enriched` | • `WHITELIST`: `request_id`, `url`, `m3u8`, plus `"://"` guard in `_camel_to_snake`<br>• `_MAP_CONTAINER_KEYS` via `is_map_container` flag (so folders literally named `"folders"` or `"domains"` still translate inner fields): `folders`, `domains`, `headers`, `http_headers`, `httpHeaders`, `custom_names`, `customNames`<br>• Top-level `data` immediate-child preservation scoped strictly to `_DATA_MAP_ACTIONS` (`export_data`, `export_all_playlists_separately`)<br>• `SUBTREE_PRESERVE_KEYS` preserved verbatim; strips untrusted `"enriched"` flags on inbound playback items |
+| **Python Outbound Responder** | `utils/native_link/responder.py:_translate_keys`, `PreservedPayload`, `TranslatedEnvelope` | • Preserves `request_id`, `url`, `m3u8`, and any key containing `"://"`<br>• `_MAP_CONTAINER_KEYS` via `is_map_container` flag: `folders`, `headers`, `http_headers`, `httpHeaders`, `domains`<br>• Preserves `SUBTREE_PRESERVE_KEYS`, `PreservedPayload` (`PreservedKeys` dict + `PreservedList` list when `preserve_data_keys=True`, e.g., `import_from_file`, `get_metadata_cache`), and `TranslatedEnvelope` (skipping redundant re-translation in `send_message_binary`) |
 
 ---
 

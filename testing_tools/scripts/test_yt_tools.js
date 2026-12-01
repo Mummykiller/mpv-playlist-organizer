@@ -140,6 +140,7 @@ async function testYtDefaults() {
 }
 
 async function testYtBridge() {
+	const svc = await import(pathToFileURL(path.join(ROOT, "background/yt_tools_service.js")).href);
 	const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {
 		url: "https://www.youtube.com/watch?v=abc12345678",
 		runScripts: "outside-only",
@@ -147,6 +148,7 @@ async function testYtBridge() {
 	const intervals = [];
 	const timeouts = [];
 	const mock = createChromeMock({
+		shinkuYtToolsEnabled: true,
 		shinkuExtensionSettings: {
 			"video-player-settings": { pause: false },
 		},
@@ -154,6 +156,14 @@ async function testYtBridge() {
 			abc12345678: { id: "abc12345678", videoId: "abc12345678", currentTime: 12 },
 		},
 	});
+	const origGlobalChrome = global.chrome;
+	global.chrome = mock.chrome;
+	mock.chrome.runtime.sendMessage = async (msg) => {
+		if (msg?.action === "shinku_yt_library_mutate") {
+			return svc.handleYtLibraryMutation(msg, { tab: { id: 1 } });
+		}
+		return { success: true };
+	};
 
 	const postedMessages = [];
 	const origPostMessage = dom.window.postMessage.bind(dom.window);
@@ -315,19 +325,43 @@ async function testYtBridge() {
 		assert.strictEqual(updateMsg.data["custom-cat"].ok, 1);
 		assert.strictEqual(({}).polluted, undefined, "Object.prototype must not be polluted");
 
-		// Runtime message shinku_yt_save_current_video
+		// Runtime message shinku_yt_save_current_video awaits correlated SHINKU__saveToLibrary response
 		let sentResp = null;
-		for (const listener of mock.runtimeListeners) {
-			listener({ action: "shinku_yt_save_current_video" }, {}, (r) => {
-				sentResp = r;
-			});
-		}
+		const saveDone = new Promise((resolve) => {
+			for (const listener of mock.runtimeListeners) {
+				listener({ action: "shinku_yt_save_current_video" }, {}, (r) => {
+					sentResp = r;
+					resolve(r);
+				});
+			}
+		});
+		const saveReqMsg = [...postedMessages].reverse().find((m) => m.type === "SHINKU__saveCurrentVideo");
+		assert.ok(saveReqMsg && saveReqMsg.data?.saveRequestId, "Bridge posts correlated SHINKU__saveCurrentVideo");
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: {
+					type: "SHINKU__saveToLibrary",
+					data: {
+						videoId: "abc12345678",
+						saveRequestId: saveReqMsg.data.saveRequestId,
+						entry: { title: "Live Captured Title", currentTime: 42 },
+					},
+				},
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+		await saveDone;
 		assert.strictEqual(sentResp?.success, true);
-		assert.ok(postedMessages.some((m) => m.type === "SHINKU__saveCurrentVideo"));
+		assert.strictEqual(sentResp?.saved, true);
+		assert.strictEqual(sentResp?.videoId, "abc12345678");
 
 		// Storage change forwarding
 		await mock.chrome.storage.local.set({ shinkuYtToolsEnabled: false });
 		assert.ok(postedMessages.some((m) => m.type === "SHINKU__toolsDisabled"));
+
+		// Re-enable before testing SPA navigation (navigation is gated on toolsEnabled)
+		await mock.chrome.storage.local.set({ shinkuYtToolsEnabled: true });
 
 		// SPA navigation to /live/<id>
 		dom.reconfigure({ url: "https://www.youtube.com/live/liveVid12345" });
@@ -336,6 +370,7 @@ async function testYtBridge() {
 		assert.ok(navMsg, "SPA navigation posts SHINKU__NEW_YOUTUBE_URL");
 		assert.strictEqual(navMsg.videoId, "liveVid12345");
 	} finally {
+		global.chrome = origGlobalChrome;
 		for (const id of intervals) origClearInterval(id);
 		for (const id of timeouts) origClearTimeout(id);
 		dom.window.close();
@@ -592,12 +627,12 @@ async function testYtToolsService() {
 		assert.strictEqual(svc.extractYouTubeVideoId("https://www.youtube.com/live/liveId12345"), "liveId12345");
 		assert.strictEqual(svc.extractYouTubeVideoId("https://example.com/watch?v=123"), null);
 
-		// syncYtToolsRegistration scopes matches to youtube.com only
+		// syncYtToolsRegistration scopes matches strictly to www.youtube.com and m.youtube.com
 		const enabled = await svc.syncYtToolsRegistration();
 		assert.strictEqual(enabled, true);
 		assert.strictEqual(mock.registeredScripts.length, 2);
 		for (const script of mock.registeredScripts) {
-			assert.deepStrictEqual(script.matches, ["*://*.youtube.com/*"]);
+			assert.deepStrictEqual(script.matches, ["https://www.youtube.com/*", "https://m.youtube.com/*"]);
 		}
 
 		// handleSaveYouTubeLinkToLibrary writes canonical superset schema
@@ -706,8 +741,14 @@ async function testPopupYoutube() {
 		shinkuLibrary: {},
 	});
 
+	const svc = await import(pathToFileURL(path.join(ROOT, "background/yt_tools_service.js")).href);
 	let sendMessageResult = { success: false, error: "Bridge error" };
-	mock.chrome.runtime.sendMessage = async () => sendMessageResult;
+	mock.chrome.runtime.sendMessage = async (msg) => {
+		if (msg?.action === "shinku_yt_library_mutate") {
+			return svc.handleYtLibraryMutation(msg, {});
+		}
+		return sendMessageResult;
+	};
 
 	global.window = dom.window;
 	global.document = dom.window.document;
@@ -2168,6 +2209,13 @@ async function testYtIntegrationAndRegressionFixes() {
 		return origSet(obj);
 	};
 	popupMock.chrome.tabs.query = async () => [{ id: 1, url: "https://example.com/" }];
+	const svcForPopup = await import(pathToFileURL(path.join(ROOT, "background/yt_tools_service.js")).href);
+	popupMock.chrome.runtime.sendMessage = async (msg) => {
+		if (msg?.action === "shinku_yt_library_mutate") {
+			return svcForPopup.handleYtLibraryMutation(msg, {});
+		}
+		return { success: true };
+	};
 
 	global.window = popupDom.window;
 	global.document = popupDom.window.document;
@@ -2368,20 +2416,59 @@ async function testYtBridgeAliveAndContentConnectedRegressions() {
 		assert.strictEqual(saveResp?.saved, false);
 
 		// Once a genuine MAIN-to-bridge message arrives, mainContentAlive becomes true
-		bridgeDom.window.dispatchEvent(
-			new bridgeDom.window.MessageEvent("message", {
-				data: { type: "SHINKU__requestSettings" },
-				source: bridgeDom.window,
-				origin: bridgeDom.window.location.origin,
-			})
-		);
-		for (const listener of bridgeMock.runtimeListeners) {
-			listener({ action: "shinku_yt_save_current_video" }, {}, (r) => {
-				saveResp = r;
+		const svcEcho = await import(pathToFileURL(path.join(ROOT, "background/yt_tools_service.js")).href);
+		const origEchoChrome = global.chrome;
+		global.chrome = bridgeMock.chrome;
+		bridgeMock.chrome.runtime.sendMessage = async (msg) => {
+			if (msg?.action === "shinku_yt_library_mutate") {
+				return svcEcho.handleYtLibraryMutation(msg, { tab: { id: 9 } });
+			}
+			return { success: true };
+		};
+		const echoPosted = [];
+		const origEchoPost = bridgeDom.window.postMessage.bind(bridgeDom.window);
+		bridgeDom.window.postMessage = (msg, targetOrigin) => {
+			echoPosted.push(msg);
+			return origEchoPost(msg, targetOrigin);
+		};
+		try {
+			bridgeDom.window.dispatchEvent(
+				new bridgeDom.window.MessageEvent("message", {
+					data: { type: "SHINKU__requestSettings" },
+					source: bridgeDom.window,
+					origin: bridgeDom.window.location.origin,
+				})
+			);
+			const saveRespPromise = new Promise((resolve) => {
+				for (const listener of bridgeMock.runtimeListeners) {
+					listener({ action: "shinku_yt_save_current_video" }, {}, (r) => {
+						saveResp = r;
+						resolve(r);
+					});
+				}
 			});
+			const saveCmd = [...echoPosted].reverse().find((m) => m.type === "SHINKU__saveCurrentVideo");
+			assert.ok(saveCmd?.data?.saveRequestId, "Bridge sends correlated saveRequestId");
+			bridgeDom.window.dispatchEvent(
+				new bridgeDom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__saveToLibrary",
+						data: {
+							videoId: "echoTest123",
+							saveRequestId: saveCmd.data.saveRequestId,
+							entry: { title: "Echo Title", currentTime: 10 },
+						},
+					},
+					source: bridgeDom.window,
+					origin: bridgeDom.window.location.origin,
+				})
+			);
+			await saveRespPromise;
+			assert.strictEqual(saveResp?.success, true, "mainContentAlive becomes true after MAIN-to-bridge message");
+			assert.strictEqual(saveResp?.videoId, "echoTest123");
+		} finally {
+			global.chrome = origEchoChrome;
 		}
-		assert.strictEqual(saveResp?.success, true, "mainContentAlive becomes true after MAIN-to-bridge message");
-		assert.strictEqual(saveResp?.videoId, "echoTest123");
 	} finally {
 		for (const id of bridgeIntervals) origBridgeClearInterval(id);
 		for (const id of bridgeTimeouts) origBridgeClearTimeout(id);
@@ -2461,6 +2548,421 @@ async function testYtBridgeAliveAndContentConnectedRegressions() {
 	}
 }
 
+async function testPhase6AuditRegressions() {
+	const svc = await import(pathToFileURL(path.join(ROOT, "background/yt_tools_service.js")).href);
+
+	// 1. yt_bridge.js defaults toolsEnabled=false until initSettings confirms shinkuYtToolsEnabled===true
+	{
+		const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {
+			url: "https://www.youtube.com/watch?v=disabled001",
+			runScripts: "outside-only",
+		});
+		const mock = createChromeMock({
+			// shinkuYtToolsEnabled intentionally omitted (undefined => disabled)
+			shinkuLibrary: { existing1: { id: "existing1", title: "Existing" } },
+		});
+		const posted = [];
+		const origPost = dom.window.postMessage.bind(dom.window);
+		dom.window.postMessage = (msg, targetOrigin) => {
+			posted.push(msg);
+			return origPost(msg, targetOrigin);
+		};
+		let mutateCalls = 0;
+		mock.chrome.runtime.sendMessage = async (msg) => {
+			if (msg?.action === "shinku_yt_library_mutate") mutateCalls++;
+			return { success: true };
+		};
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_bridge.js", { chrome: mock.chrome });
+			// Immediately before initSettings resolves, attempt save and library request
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__saveToLibrary", data: { videoId: "spoofVid123", entry: { title: "Spoof" } } },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__requestLibrary" },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			await new Promise((r) => setTimeout(r, 30));
+			// Also fire storage.onChanged for shinkuLibrary while disabled
+			await mock.chrome.storage.local.set({
+				shinkuLibrary: { existing1: { id: "existing1", title: "Changed" } },
+			});
+			await new Promise((r) => setTimeout(r, 20));
+
+			assert.strictEqual(mutateCalls, 0, "Disabled bridge must block SHINKU__saveToLibrary");
+			assert.strictEqual(
+				posted.some((m) => m.type === "SHINKU__Library"),
+				false,
+				"Disabled bridge must block SHINKU__requestLibrary"
+			);
+			assert.strictEqual(
+				posted.some((m) => m.type === "SHINKU__updatingLibrary"),
+				false,
+				"Disabled bridge must block storage.onChanged[shinkuLibrary]"
+			);
+			assert.ok(
+				posted.some((m) => m.type === "SHINKU__toolsDisabled"),
+				"Bridge posts SHINKU__toolsDisabled when shinkuYtToolsEnabled is unset"
+			);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 2. Host exclusion guard for music/studio/accounts/tv.youtube.com in yt_bridge.js and yt_content.js
+	for (const blockedHost of [
+		"music.youtube.com",
+		"studio.youtube.com",
+		"accounts.youtube.com",
+		"tv.youtube.com",
+	]) {
+		const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {
+			url: `https://${blockedHost}/watch?v=abc12345678`,
+			runScripts: "outside-only",
+		});
+		const mock = createChromeMock({ shinkuYtToolsEnabled: true });
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_bridge.js", { chrome: mock.chrome });
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+			assert.strictEqual(dom.window.__shinkuYtBridgeLoaded, undefined, `yt_bridge skips ${blockedHost}`);
+			assert.strictEqual(dom.window.__shinkuYtContentLoaded, undefined, `yt_content skips ${blockedHost}`);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 3. URL & thumbnail allowlists, 1000-entry eviction, and shinku_yt_library_mutate serialization & privilege boundary
+	{
+		const mock = createChromeMock({ shinkuYtToolsEnabled: true, shinkuLibrary: {} });
+		const origChrome = global.chrome;
+		global.chrome = mock.chrome;
+		const origSet = mock.chrome.storage.local.set;
+		mock.chrome.storage.local.set = async (obj) => {
+			await new Promise((r) => setTimeout(r, 5));
+			return origSet(obj);
+		};
+		try {
+			// Reject evil/http/oversized thumbnail and url; accept valid i.ytimg.com / i9.ytimg.com / youtube.com / youtu.be
+			const saveRes = await svc.handleYtLibraryMutation(
+				{
+					op: "save",
+					videoId: "allowTest01",
+					entry: {
+						title: "Allowlist Test",
+						thumbnail: "https://evil.example.com/pixel.png",
+						url: "https://evil.example.com/watch?v=allowTest01",
+					},
+				},
+				{ tab: { id: 1 } }
+			);
+			assert.strictEqual(saveRes.success, true);
+			assert.strictEqual(mock.localData.shinkuLibrary.allowTest01.thumbnail, undefined, "Non-ytimg thumbnail stripped");
+			assert.strictEqual(mock.localData.shinkuLibrary.allowTest01.url, undefined, "Non-YouTube url stripped");
+
+			await svc.handleYtLibraryMutation(
+				{
+					op: "save",
+					videoId: "allowTest02",
+					entry: {
+						title: "Valid Allowlist",
+						thumbnail: "https://i9.ytimg.com/vi/allowTest02/mqdefault.jpg",
+						url: "https://youtu.be/allowTest02",
+						note: "Watch soon",
+						pinned: true,
+					},
+				},
+				{ tab: { id: 1 } }
+			);
+			assert.strictEqual(
+				mock.localData.shinkuLibrary.allowTest02.thumbnail,
+				"https://i9.ytimg.com/vi/allowTest02/mqdefault.jpg"
+			);
+			assert.strictEqual(mock.localData.shinkuLibrary.allowTest02.url, "https://youtu.be/allowTest02");
+			assert.strictEqual(mock.localData.shinkuLibrary.allowTest02.note, "Watch soon");
+			assert.strictEqual(mock.localData.shinkuLibrary.allowTest02.pinned, true);
+
+			// Oversized thumbnail (>256) and URL (>512) rejected
+			assert.strictEqual(
+				svc.isAllowedYouTubeThumbnailUrl(`https://i.ytimg.com/${"a".repeat(250)}`),
+				false,
+				"Thumbnail > 256 chars rejected"
+			);
+			assert.strictEqual(
+				svc.isAllowedYouTubeVideoUrl(`https://www.youtube.com/watch?v=abc&pad=${"x".repeat(500)}`),
+				false,
+				"URL > 512 chars rejected"
+			);
+			assert.strictEqual(
+				svc.isAllowedYouTubeThumbnailUrl("http://i.ytimg.com/vi/abc/mqdefault.jpg"),
+				false,
+				"Non-HTTPS thumbnail rejected"
+			);
+
+			// Tab sender forbidden from update/delete/clear/import
+			for (const forbiddenOp of ["update", "delete", "clear", "import"]) {
+				const denied = await svc.handleYtLibraryMutation({ op: forbiddenOp, videoId: "allowTest01" }, { tab: { id: 2 } });
+				assert.strictEqual(denied.success, false, `sender.tab must be forbidden from op=${forbiddenOp}`);
+			}
+
+			// Popup sender allowed for update, delete, clear, import & serialized under concurrent mutations
+			const [r1, r2, r3] = await Promise.all([
+				svc.handleYtLibraryMutation({ op: "save", videoId: "raceVidA", entry: { title: "A" } }, { tab: { id: 1 } }),
+				svc.handleYtLibraryMutation({ op: "save", videoId: "raceVidB", entry: { title: "B" } }, { tab: { id: 1 } }),
+				svc.handleYtLibraryMutation({ op: "delete", videoIds: ["allowTest01"] }, {}),
+			]);
+			assert.ok(r1.success && r2.success && r3.success);
+			assert.ok(mock.localData.shinkuLibrary.raceVidA && mock.localData.shinkuLibrary.raceVidB, "Concurrent saves serialized");
+			assert.strictEqual(mock.localData.shinkuLibrary.allowTest01, undefined, "Concurrent delete serialized");
+
+			// 1000-entry eviction: evicts oldest done first, then oldest updatedAt
+			const bulk = {};
+			bulk.oldestDone = { id: "oldestDone", videoId: "oldestDone", done: true, doneAt: 100, updatedAt: 999999 };
+			bulk.newerDone = { id: "newerDone", videoId: "newerDone", done: true, doneAt: 200, updatedAt: 999999 };
+			bulk.oldestActive = { id: "oldestActive", videoId: "oldestActive", done: false, updatedAt: 50 };
+			for (let i = 0; i < 1000; i++) {
+				const id = `bulkVid_${String(i).padStart(4, "0")}`;
+				bulk[id] = { id, videoId: id, done: false, updatedAt: 1000 + i };
+			}
+			const impRes = await svc.handleYtLibraryMutation({ op: "import", library: bulk, replace: true }, {});
+			assert.strictEqual(impRes.success, true);
+			assert.strictEqual(impRes.count, 1000, "Library capped at 1000 entries");
+			assert.strictEqual(mock.localData.shinkuLibrary.oldestDone, undefined, "Oldest done evicted first");
+			assert.strictEqual(mock.localData.shinkuLibrary.newerDone, undefined, "Second done evicted next");
+			assert.strictEqual(mock.localData.shinkuLibrary.oldestActive, undefined, "Oldest active evicted third");
+			assert.ok(mock.localData.shinkuLibrary.bulkVid_0999, "Newest active entry preserved");
+		} finally {
+			global.chrome = origChrome;
+		}
+	}
+
+	// 4. shinku_yt_save_current_video 800ms timeout fallback when yt_content.js never responds
+	{
+		const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {
+			url: "https://www.youtube.com/watch?v=timeoutVid1",
+			runScripts: "outside-only",
+		});
+		const intervals = [];
+		const timeouts = [];
+		const origSetInterval = dom.window.setInterval.bind(dom.window);
+		const origClearInterval = dom.window.clearInterval.bind(dom.window);
+		const origSetTimeout = dom.window.setTimeout.bind(dom.window);
+		const origClearTimeout = dom.window.clearTimeout.bind(dom.window);
+		dom.window.setInterval = (fn, ms, ...args) => {
+			const id = origSetInterval(fn, ms, ...args);
+			intervals.push(id);
+			return id;
+		};
+		dom.window.setTimeout = (fn, ms, ...args) => {
+			const id = origSetTimeout(fn, ms, ...args);
+			timeouts.push(id);
+			return id;
+		};
+		const mock = createChromeMock({ shinkuYtToolsEnabled: true, shinkuLibrary: {} });
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_bridge.js", { chrome: mock.chrome });
+			await new Promise((r) => origSetTimeout(r, 30));
+
+			// Mark mainContentAlive = true, then do NOT respond to SHINKU__saveCurrentVideo
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__requestSettings" },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			const resp = await new Promise((resolve) => {
+				for (const listener of mock.runtimeListeners) {
+					const asyncRet = listener({ action: "shinku_yt_save_current_video" }, {}, resolve);
+					assert.strictEqual(asyncRet, true, "Bridge keeps message channel open while awaiting save");
+				}
+			});
+			assert.strictEqual(resp.success, false, "Timed-out save returns success:false for oEmbed fallback");
+			assert.strictEqual(resp.saved, false);
+		} finally {
+			for (const id of intervals) origClearInterval(id);
+			for (const id of timeouts) origClearTimeout(id);
+			dom.window.close();
+		}
+	}
+
+	// 5. video.__shinkuAudioBoost non-enumerable reuse across yt_content.js re-injection
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=boostVid001", runScripts: "outside-only" }
+		);
+		let audioCtxCreations = 0;
+		let mediaSourceCreations = 0;
+		const createdGainNodes = [];
+		class FakeAudioContext {
+			constructor() {
+				audioCtxCreations++;
+				this.state = "running";
+				this.destination = { id: "dest" };
+			}
+			createMediaElementSource() {
+				mediaSourceCreations++;
+				if (mediaSourceCreations > 1) {
+					throw new Error("InvalidStateError: HTMLMediaElement already connected");
+				}
+				return { connect() {} };
+			}
+			createGain() {
+				const node = { gain: { value: 1 }, connect() {} };
+				createdGainNodes.push(node);
+				return node;
+			}
+			async resume() {}
+		}
+		dom.window.AudioContext = FakeAudioContext;
+		dom.window.requestAnimationFrame = () => 1;
+		dom.window.cancelAnimationFrame = () => {};
+		const video = dom.window.document.querySelector("video");
+		Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+
+		const sendSettings = (boostLevel) => {
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["video-player-settings"]["video-settings"] = true;
+			settings["video-player-settings"]["volume-boost-enable"] = true;
+			settings["video-player-settings"]["volume-boost-level"] = boostLevel;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+		};
+
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+			sendSettings(200);
+			assert.strictEqual(audioCtxCreations, 1, "First injection creates AudioContext once");
+			assert.strictEqual(mediaSourceCreations, 1, "First injection creates MediaElementAudioSourceNode once");
+			assert.strictEqual(createdGainNodes[0].gain.value, 2, "Gain set to 2.0");
+			assert.strictEqual(
+				Object.prototype.propertyIsEnumerable.call(video, "__shinkuAudioBoost"),
+				false,
+				"__shinkuAudioBoost must be non-enumerable"
+			);
+
+			// Re-inject yt_content.js (simulates OFF -> ON toggle)
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+			assert.strictEqual(createdGainNodes[0].gain.value, 1, "Teardown resets gain to 1.0");
+			sendSettings(250);
+			assert.strictEqual(audioCtxCreations, 1, "Re-injection reuses existing AudioContext");
+			assert.strictEqual(mediaSourceCreations, 1, "Re-injection does not call createMediaElementSource again");
+			assert.strictEqual(createdGainNodes[0].gain.value, 2.5, "Re-injected script updates reused gainNode");
+		} finally {
+			if (typeof dom.window.__shinkuYtContentTeardown === "function") {
+				dom.window.__shinkuYtContentTeardown();
+			}
+			dom.window.close();
+		}
+	}
+
+	// 6. popup_youtube.js: createLibraryCard rejects evil thumbnail URLs & flushes pending text writes on pagehide
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="youtube-tools-view">
+					<input type="checkbox" id="yt-tools-master-enable" />
+					<div id="yt-tools-library-panel">
+						<div id="yt-library-list"></div>
+						<div id="yt-library-empty"></div>
+					</div>
+					<div id="yt-tools-settings-panel">
+						<div id="yt-frame-removal-settings"></div>
+					</div>
+				</div>
+			</body></html>`,
+			{ url: "https://example.invalid/popup.html", runScripts: "outside-only" }
+		);
+		const origWindow = global.window;
+		const origDocument = global.document;
+		const origChrome = global.chrome;
+		const origDefaults = global.SHINKU_YT_DEFAULTS;
+		const origQualities = global.SHINKU_YT_QUALITIES;
+		const origSchema = global.SHINKU_YT_UI_SCHEMA;
+
+		const mock = createChromeMock({
+			shinkuYtToolsEnabled: true,
+			shinkuLibrary: {
+				evilThumb01: {
+					id: "evilThumb01",
+					title: "Tracker Test",
+					thumbnail: "https://tracker.evil.example/beacon.gif",
+					updatedAt: 500,
+				},
+			},
+			shinkuExtensionSettings: {
+				"frame-removal-settings": { "frame-removal": true, "blocked-keywords": "" },
+			},
+		});
+		global.window = dom.window;
+		global.document = dom.window.document;
+		global.chrome = mock.chrome;
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			global.SHINKU_YT_DEFAULTS = dom.window.SHINKU_YT_DEFAULTS;
+			global.SHINKU_YT_QUALITIES = dom.window.SHINKU_YT_QUALITIES;
+			global.SHINKU_YT_UI_SCHEMA = [
+				{
+					id: "frame-removal-settings",
+					title: "Feed Filtering",
+					masterKey: "frame-removal",
+					controls: [{ key: "blocked-keywords", label: "Blocked Keywords", type: "text" }],
+				},
+			];
+			const { createYouTubeToolsManager } = await import(
+				pathToFileURL(path.join(ROOT, "popup/popup_youtube.js")).href
+			);
+			const mgr = createYouTubeToolsManager({});
+			await mgr.initialize();
+
+			const img = document.querySelector("#yt-library-list .yt-lib-thumb");
+			assert.strictEqual(
+				img.src,
+				"https://i.ytimg.com/vi/evilThumb01/mqdefault.jpg",
+				"createLibraryCard replaces non-ytimg thumbnail with safe fallback"
+			);
+
+			const textInput = document.getElementById("yt-setting-blocked-keywords");
+			textInput.value = "spoiler, clickbait";
+			textInput.dispatchEvent(new dom.window.Event("input"));
+			// Trigger pagehide immediately before 200ms debounce expires
+			dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+			await new Promise((r) => setTimeout(r, 10));
+			assert.strictEqual(
+				mock.localData.shinkuExtensionSettings["frame-removal-settings"]["blocked-keywords"],
+				"spoiler, clickbait",
+				"pagehide flushes pending debounced text input write immediately"
+			);
+		} finally {
+			global.window = origWindow;
+			global.document = origDocument;
+			global.chrome = origChrome;
+			global.SHINKU_YT_DEFAULTS = origDefaults;
+			global.SHINKU_YT_QUALITIES = origQualities;
+			global.SHINKU_YT_UI_SCHEMA = origSchema;
+			dom.window.close();
+		}
+	}
+}
+
 async function main() {
 	await testYtDefaults();
 	await testYtBridge();
@@ -2473,6 +2975,7 @@ async function main() {
 	await testYtIntegrationAndRegressionFixes();
 	await testYtDisableBeforeDomContentLoaded();
 	await testYtBridgeAliveAndContentConnectedRegressions();
+	await testPhase6AuditRegressions();
 	console.log("All YouTube Tools unit tests passed!");
 }
 

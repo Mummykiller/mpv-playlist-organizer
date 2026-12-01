@@ -27,15 +27,22 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 	];
 
 	const debounce = MPV.debounce = function debounce(func, wait) {
-		let timeout;
-		return function executedFunction(...args) {
+		let timeout = null;
+		const executedFunction = function (...args) {
 			const later = () => {
-				clearTimeout(timeout);
+				timeout = null;
 				func.apply(this, args);
 			};
 			clearTimeout(timeout);
 			timeout = setTimeout(later, wait);
 		};
+		executedFunction.cancel = () => {
+			if (timeout !== null) {
+				clearTimeout(timeout);
+				timeout = null;
+			}
+		};
+		return executedFunction;
 	}
 
 	const sendMessageAsync = MPV.sendMessageAsync = (payload) =>
@@ -145,40 +152,62 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 	}
 
 	const NORMALIZE_WHITELIST = new Set(["request_id", "url", "m3u8", "mp4"]);
-	const PRESERVE_MAP_KEYS = new Set(["customNames", "custom_names", "folders", "domains"]);
+	const PRESERVE_MAP_KEYS = new Set([
+		"customNames",
+		"custom_names",
+		"folders",
+		"domains",
+		"headers",
+		"httpHeaders",
+		"http_headers",
+	]);
+	const SUBTREE_PRESERVE_KEYS = new Set([
+		"youtube_tools",
+		"youtubeTools",
+		"shinku_library",
+		"shinkuLibrary",
+		"shinku_extension_settings",
+		"shinkuExtensionSettings",
+	]);
 
 	/**
 	 * Recursively normalizes keys in an object from snake_case to camelCase.
-	 * Excludes whitelisted keys like 'request_id', and preserves child dictionary
-	 * keys verbatim under map containers in PRESERVE_MAP_KEYS.
+	 * Excludes whitelisted keys like 'request_id' and URL keys containing '://',
+	 * preserves child dictionary keys verbatim under map containers in PRESERVE_MAP_KEYS,
+	 * and skips key mutation across entire subtrees under SUBTREE_PRESERVE_KEYS.
 	 */
-	const normalizeKeys = MPV.normalizeKeys = function normalizeKeys(data, preserveChildKeys = false) {
+	const normalizeKeys = MPV.normalizeKeys = function normalizeKeys(data, preserveChildKeys = false, preserveSubtree = false) {
 		if (!data || typeof data !== "object") return data;
 
 		if (Array.isArray(data)) {
-			return data.map((item) => normalizeKeys(item, false));
+			return data.map((item) => normalizeKeys(item, false, preserveSubtree));
 		}
 
 		const snakeToCamel = (str) => {
-			if (NORMALIZE_WHITELIST.has(str)) return str;
-			return str.replace(/([-_][a-z])/g, (group) =>
-				group.toUpperCase().replace("-", "").replace("_", ""),
-			);
+			if (NORMALIZE_WHITELIST.has(str) || str.includes("://")) return str;
+			return str.replace(/_([a-z])/g, (_, ch) => ch.toUpperCase());
 		};
 
-		// Only "__proto__" can mutate the prototype chain via assignment; "constructor"/"prototype"
-		// are harmless own keys and must survive (e.g. user folders with those names).
-		const FORBIDDEN_KEYS = new Set(["__proto__"]);
+		const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 		const normalized = {};
 		for (const key in data) {
 			if (Object.prototype.hasOwnProperty.call(data, key)) {
 				if (FORBIDDEN_KEYS.has(key)) continue;
-				const outKey = preserveChildKeys ? key : snakeToCamel(key);
+				const outKey = preserveSubtree || preserveChildKeys ? key : snakeToCamel(key);
 				if (FORBIDDEN_KEYS.has(outKey)) continue;
+				const nextPreserveSubtree =
+					preserveSubtree ||
+					SUBTREE_PRESERVE_KEYS.has(key) ||
+					SUBTREE_PRESERVE_KEYS.has(outKey);
 				const shouldPreserveGrandchildren =
+					!nextPreserveSubtree &&
 					!preserveChildKeys &&
 					(PRESERVE_MAP_KEYS.has(key) || PRESERVE_MAP_KEYS.has(outKey));
-				normalized[outKey] = normalizeKeys(data[key], shouldPreserveGrandchildren);
+				normalized[outKey] = normalizeKeys(
+					data[key],
+					shouldPreserveGrandchildren,
+					nextPreserveSubtree,
+				);
 			}
 		}
 		return normalized;

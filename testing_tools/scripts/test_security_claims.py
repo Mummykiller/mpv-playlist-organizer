@@ -215,14 +215,14 @@ class TestSecurityClaims(BaseTestCase):
         for flag in ["proxy", "ffmpeg-location", "js-runtimes", "remote-components", "alias", "update", "print", "no-check-certificate", "compat-options"]:
             self.assertNotIn(flag, sanitized_untrusted)
 
-        # extractor-args is preserved with semicolons and escaped commas
-        extractor_opts = r"extractor-args=generic:impersonate;youtube:player_client=android\,ios,format=best"
+        # extractor-args is preserved with semicolons and yt-dlp's native '+' delimiter
+        extractor_opts = "extractor-args=generic:impersonate;youtube:player_client=android+ios,format=best"
         sanitized_extractor = security.sanitize_ytdlp_options(extractor_opts, allow_settings_flags=False)
-        self.assertIn(r"extractor-args=generic:impersonate;youtube:player_client=android\,ios", sanitized_extractor)
+        self.assertIn("extractor-args=generic:impersonate;youtube:player_client=android+ios", sanitized_extractor)
         self.assertIn("format=best", sanitized_extractor)
 
         merged_extractor = file_io.merge_ytdlp_options(extractor_opts, "ignore-config=", allow_settings_flags=False)
-        self.assertIn(r"extractor-args=generic:impersonate;youtube:player_client=android\,ios", merged_extractor)
+        self.assertIn("extractor-args=generic:impersonate;youtube:player_client=android+ios", merged_extractor)
 
         # Settings-only flags preserved when allow_settings_flags=True
         settings_opts = "remote-components=ejs:github,js-runtimes=node,ffmpeg-location=/usr/bin/ffmpeg,compat-options=2023"
@@ -463,7 +463,7 @@ class TestSecurityClaims(BaseTestCase):
             mpv_exe="mpv",
             url=["https://example.com/test.mp4"],
             force_terminal=True,
-            settings={"os_platform": "Linux"}
+            settings={}
         )
         self.assertTrue(has_terminal)
         self.assertIsInstance(cmd, list)
@@ -770,7 +770,7 @@ class TestSecurityClaims(BaseTestCase):
         mock_session = MagicMock()
         mock_session.SCRIPT_DIR = PROJECT_ROOT
         mock_session.ipc_manager.is_connected.return_value = True
-        mock_session.ipc_manager.get_property.side_effect = [[{"filename": "https://example.com/a.mp4"}], 1]
+        mock_session.ipc_manager.get_property.return_value = 1
         session_ipc_ops.hot_swap_item(
             mock_session,
             {"id": "1", "url": "https://example.com/a.mp4", "headers": {"User-Agent": "UA\r\nBad", "Referer": "https://a.com/\nX"}},
@@ -807,6 +807,204 @@ class TestSecurityClaims(BaseTestCase):
 
         self.assertEqual(p, os.path.join(custom_xdg, "MPVPlaylistOrganizer", "native_host_crash.log"))
         self.assertFalse(os.path.exists(custom_xdg))
+
+    def test_ytdlp_flag_smuggling_and_allowlist_hardening(self):
+        """Section 1.1: Blocks \\, and %len% smuggling, disallows no-ignore-config/prefer-insecure, and parses exact option keys."""
+        import services
+        from utils.m3u_parser import parse_m3u
+
+        # 1. Escaped-comma smuggling and %len% length-prefix smuggling must be stripped
+        smuggled_backslash = r"user-agent=Mozilla\,exec=id,format=best"
+        sanitized_bs = security.sanitize_ytdlp_options(smuggled_backslash, allow_settings_flags=False)
+        self.assertIn("user-agent=Mozilla", sanitized_bs)
+        self.assertIn("format=best", sanitized_bs)
+        self.assertNotIn("exec", sanitized_bs)
+        self.assertNotIn("\\", sanitized_bs)
+
+        smuggled_pct = "format=best,%4%exec=id,user-agent=%10%Mozilla"
+        sanitized_pct = security.sanitize_ytdlp_options(smuggled_pct, allow_settings_flags=False)
+        self.assertNotIn("exec", sanitized_pct)
+        self.assertNotIn("%", sanitized_pct)
+        self.assertIn("format=best", sanitized_pct)
+
+        merged_smuggled = file_io.merge_ytdlp_options(smuggled_backslash, smuggled_pct, allow_settings_flags=False)
+        self.assertNotIn("exec", merged_smuggled)
+        self.assertNotIn("\\", merged_smuggled)
+        self.assertNotIn("%", merged_smuggled)
+
+        # 2. Disallowed flags: no-ignore-config, prefer-insecure (always); source-address (settings-only)
+        bad_flags = "format=best,no-ignore-config=,prefer-insecure=,source-address=127.0.0.1"
+        sanitized_untrusted = security.sanitize_ytdlp_options(bad_flags, allow_settings_flags=False)
+        self.assertEqual(sanitized_untrusted, "format=best")
+
+        sanitized_settings = security.sanitize_ytdlp_options(bad_flags, allow_settings_flags=True)
+        self.assertNotIn("no-ignore-config", sanitized_settings)
+        self.assertNotIn("prefer-insecure", sanitized_settings)
+        self.assertIn("source-address=127.0.0.1", sanitized_settings)
+
+        # 3. #EXT-X-YTDL-OPTIONS smuggling in M3U parser
+        m3u_payload = "\n".join([
+            "#EXTM3U",
+            "#EXTINF:-1,Smuggled",
+            r"#EXT-X-YTDL-OPTIONS:user-agent=Mozilla\,exec=id,%4%exec=id,no-ignore-config=,prefer-insecure=,format=best",
+            "https://example.com/v.mp4",
+        ])
+        parsed = parse_m3u(m3u_payload)
+        self.assertEqual(len(parsed), 1)
+        opts = parsed[0]["ytdl_raw_options"] or ""
+        self.assertNotIn("exec", opts)
+        self.assertNotIn("no-ignore-config", opts)
+        self.assertNotIn("prefer-insecure", opts)
+        self.assertNotIn("%", opts)
+        self.assertNotIn("\\", opts)
+        self.assertIn("format=best", opts)
+
+        # 4. MpvCommandBuilder enforces ignore-config= even when no-ignore-config= was passed,
+        #    and strips --script-opts-append= from custom flags.
+        cmd, _ = services.construct_mpv_command(
+            mpv_exe="mpv",
+            url="https://example.com/v.mp4",
+            ytdl_raw_options="no-ignore-config=,format=best",
+            custom_mpv_flags="--fullscreen --script-opts-append=ytdl_hook-ytdl_path=/bin/sh",
+            settings={"yt_ignore_config": True},
+        )
+        raw_arg = next((a for a in cmd if a.startswith("--ytdl-raw-options=")), "")
+        self.assertIn("ignore-config=", raw_arg)
+        self.assertNotIn("no-ignore-config", raw_arg)
+        self.assertNotIn("ytdl_hook-ytdl_path", " ".join(cmd))
+
+        # 5. Paths containing ',' or '%' are skipped from comma-joined ytdl-raw-options
+        from unittest.mock import patch
+        with patch("os.path.exists", return_value=True), \
+             patch.object(security, "is_safe_executable_path", return_value=True):
+            flags_comma = services.get_essential_ytdlp_flags(settings={
+                "node_path": "/opt/node,evil/node",
+                "ffmpeg_path": "/opt/ff%4%mpeg/ffmpeg",
+            })
+            self.assertIn("js-runtimes=node", flags_comma)
+            self.assertNotIn("evil", flags_comma)
+            self.assertNotIn("ffmpeg-location=", flags_comma)
+
+    def test_fail_closed_url_gate_untrusted_enriched_and_ipv6_transitions(self):
+        """Section 1.2: Closes fail-open URL gate, untrusted enriched bypass, and IPv6 6to4/teredo/NAT64 SSRF."""
+        from unittest.mock import MagicMock, patch
+        import services
+        from utils.item_processor import ItemProcessor
+        from utils.native_link import translator
+
+        # 1. Scheme-less / non-standard URLs fail closed in is_safe_url and apply_bypass_script
+        unsafe_inputs = [
+            "file:/etc/passwd",
+            "lavfi:testsrc=duration=10",
+            r"\\evil\share\a.mkv",
+            "http://169.254.169.254/latest/meta-data",
+        ]
+        for bad_url in unsafe_inputs:
+            self.assertFalse(security.is_safe_url(bad_url), f"Expected unsafe: {bad_url}")
+            res = services.apply_bypass_script({"url": bad_url}, MagicMock(), settings={"enable_url_analysis": False})
+            self.assertEqual(res[0], "", f"apply_bypass_script must fail closed for {bad_url}")
+
+        # 2. apply_bypass_script fails closed when run_bypass_logic returns a Security Block
+        with patch.object(
+            url_analyzer,
+            "run_bypass_logic",
+            return_value={"success": False, "error": "Security Block: Resolved stream URL points to restricted network."},
+        ):
+            res = services.apply_bypass_script(
+                {"url": "https://example.com/redirect-to-internal"},
+                MagicMock(),
+                settings={"enable_url_analysis": True},
+            )
+            self.assertEqual(res[0], "")
+
+        # 3. Untrusted enriched=True cannot bypass ItemProcessor URL validation and is stripped by translator
+        proc = ItemProcessor(services, MagicMock(), file_io)
+        blocked_items = proc.enrich_single_item(
+            {"url": "http://169.254.169.254/latest/meta-data", "enriched": True},
+            settings={"enable_url_analysis": False},
+            quiet=True,
+        )
+        self.assertEqual(blocked_items, [])
+
+        req = translator.translate({
+            "action": "play_batch",
+            "folderId": "Default",
+            "urlItem": {"url": "https://example.com/1.mp4", "enriched": True},
+            "playlist": [{"url": "https://example.com/2.mp4", "enriched": True}],
+        })
+        self.assertNotIn("enriched", req.url_item)
+        self.assertNotIn("enriched", req.playlist[0])
+
+        # 4. IPv6 6to4, Teredo, NAT64, and IPv4-compatible SSRF addresses blocked
+        ipv6_ssrf = [
+            "http://[2002:7f00:0001::1]/admin",           # 6to4 -> 127.0.0.1
+            "http://[2002:a9fe:a9fe::1]/meta",            # 6to4 -> 169.254.169.254
+            "http://[2001:0000:7f00:0001::80ff:fffe]/",   # Teredo -> 127.0.0.1
+            "http://[64:ff9b::127.0.0.1]/secret",         # NAT64 -> 127.0.0.1
+            "http://[64:ff9b::169.254.169.254]/meta",     # NAT64 -> 169.254.169.254
+            "http://[::127.0.0.1]/admin",                 # IPv4-compatible -> 127.0.0.1
+        ]
+        for addr in ipv6_ssrf:
+            self.assertFalse(security.is_safe_url(addr), f"Expected IPv6 transition SSRF block: {addr}")
+
+        # 5. run_bypass_logic short-circuits non-http(s) allowed schemes without invoking yt-dlp
+        with patch("utils.url_analyzer.subprocess.run", side_effect=AssertionError("yt-dlp must not run for file:// or rtsp://")):
+            res_file = url_analyzer.run_bypass_logic("file:///tmp/movie.mkv", "None", False, "TestUA")
+            self.assertTrue(res_file["success"])
+            self.assertEqual(res_file["url"], "file:///tmp/movie.mkv")
+            self.assertFalse(res_file["use_ytdl_mpv"])
+
+            res_rtsp = url_analyzer.run_bypass_logic("rtsp://example.com/live", "None", False, "TestUA")
+            self.assertTrue(res_rtsp["success"])
+            self.assertFalse(res_rtsp["use_ytdl_mpv"])
+
+    def test_playlist_server_non_ascii_token_returns_403(self):
+        """Section 2.5: playlist_server handles non-ASCII query tokens cleanly with 403 instead of TypeError."""
+        import urllib.request
+        import urllib.error
+        from unittest.mock import patch
+        import playlist_server
+
+        m3u_path = os.path.join(self.test_dir, "test.m3u")
+        with open(m3u_path, "w", encoding="utf-8") as f:
+            f.write("#EXTM3U\nhttps://example.com/video.mp4\n")
+
+        with patch.dict(os.environ, {"MPV_PLAYLIST_TOKEN": "valid-ascii-token-123"}, clear=False):
+            httpd, _thread, port = playlist_server.start_playlist_server(start_port=0, m3u_file_to_serve=m3u_path)
+            self.assertIsNotNone(httpd)
+            try:
+                # Percent-encoded UTF-8 non-ASCII token ("tökén") must return HTTP 403, not 500/TypeError
+                url = f"http://127.0.0.1:{port}/playlist.m3u?token=t%C3%B6k%C3%A9n"
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(url, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                playlist_server.stop_playlist_server(httpd)
+
+    def test_get_mpv_executable_and_sudo_escalation_hardening(self):
+        """Sections 2.5 & 3.6: get_mpv_executable rejects unsafe config paths; Linux sudo refuses non-root binaries."""
+        from unittest.mock import MagicMock, patch
+        from utils import dependency_manager
+
+        # 1. get_mpv_executable ignores /bin/sh configured as mpv_path
+        with patch.object(file_io, "get_settings", return_value={"mpv_path": "/bin/sh"}), \
+             patch("shutil.which", return_value="/usr/bin/mpv"):
+            resolved = file_io.get_mpv_executable()
+            self.assertNotEqual(resolved, "/bin/sh")
+
+        # 2. _get_linux_sudo_command_prefix refuses escalation for non-root-owned binary
+        fake_ytdlp = os.path.join(self.test_dir, "yt-dlp")
+        with open(fake_ytdlp, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(fake_ytdlp, 0o500)  # executable, not writable -> triggers escalation check
+
+        fake_stat = MagicMock(st_uid=1000)
+        with patch("platform.system", return_value="Linux"), \
+             patch("os.access", return_value=False), \
+             patch.object(security, "is_safe_executable_path", return_value=True), \
+             patch("os.stat", return_value=fake_stat):
+            prefix = dependency_manager._get_linux_sudo_command_prefix(fake_ytdlp, MagicMock())
+            self.assertIsNone(prefix)
 
 if __name__ == '__main__':
     unittest.main()

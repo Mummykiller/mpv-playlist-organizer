@@ -9,6 +9,7 @@ import signal
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from utils import ipc_utils, security
+from utils.session_health import _safe_read_flag_file as _safe_read_flag_file, finalize_session_exit
 import services
 from .item_processor import ItemProcessor
 
@@ -199,35 +200,6 @@ class EnrichmentService(ItemProcessor):
 
         self.submit(task)
 
-def _safe_read_flag_file(flag_file):
-    """Safely reads a natural completion flag file using O_NOFOLLOW and capped length (PY-M3)."""
-    if not os.path.exists(flag_file):
-        return None
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = -1
-    content = None
-    try:
-        fd = os.open(flag_file, flags)
-        with os.fdopen(fd, 'r', encoding='utf-8', errors='replace') as f:
-            fd = -1 # fdopen takes ownership of fd
-            content = f.read(256).strip()
-    except (OSError, UnicodeDecodeError) as e:
-        logging.debug(f"Failed to safely read completion flag {flag_file}: {e}")
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError as ce:
-                logging.debug(f"Error closing flag file descriptor: {ce}")
-    try:
-        if os.path.exists(flag_file):
-            os.remove(flag_file)
-    except OSError as e:
-        logging.debug(f"Failed to remove completion flag {flag_file}: {e}")
-    return content
-
 class LauncherService:
     def __init__(self, mpv_session):
         self.session = mpv_session
@@ -240,51 +212,22 @@ class LauncherService:
             logging.info(f"Restored Process Watcher: Monitoring PID {pid} for folder '{folder_id}' (gen {waiter_gen}).")
             while True:
                 time.sleep(1.0)
-                if not ipc_utils.is_pid_running(pid):
-                    logging.info(f"Restored Process Watcher: Detected exit of orphaned MPV process (PID {pid}).")
-
-                    return_code = -1
-                    exit_reason = None
-                    is_manual = (
-                        getattr(self.session, 'manual_quit', False)
-                        or getattr(self.session, 'is_closing', False)
-                        or waiter_gen != getattr(self.session, 'session_generation', 0)
+                if not ipc_utils.is_pid_running(pid) or not ipc_utils.verify_mpv_process(pid, ipc_path=ipc_path):
+                    logging.info(f"Restored Process Watcher: Detected exit/zombie/reuse of orphaned MPV process (PID {pid}).")
+                    finalize_session_exit(
+                        self.session,
+                        waiter_gen,
+                        pid,
+                        folder_id,
+                        mpv_return_code=-1,
                     )
-
-                    if not is_manual:
-                        flag_file = os.path.join(self.session.FLAG_DIR, f'mpv_natural_completion_{pid}.flag')
-                        content = _safe_read_flag_file(flag_file)
-                        if content is not None:
-                            exit_reason = content or "completed"
-                            logging.info(f"Restored Watcher: Natural completion flag FOUND (Reason: {exit_reason}). Overriding return code to 99.")
-                            return_code = 99
-                    else:
-                        logging.info("Restored Watcher: manual_quit is TRUE. Ignoring natural completion flag.")
-                        exit_reason = "manual_quit"
-
-                    stats = self.session.clear(mpv_return_code=return_code, session_generation=waiter_gen)
-
-                    with self.session.sync_lock:
-                        already_dispatched = waiter_gen in getattr(self.session, 'dispatched_exit_generations', set())
-                        if not already_dispatched and waiter_gen == getattr(self.session, 'session_generation', 0):
-                            self.session.dispatched_exit_generations.add(waiter_gen)
-                            should_send = True
-                        else:
-                            should_send = False
-
-                    if should_send:
-                        self.session.send_message({
-                            "action": "mpv_exited",
-                            "folder_id": folder_id,
-                            "return_code": return_code,
-                            "reason": exit_reason,
-                            "played_ids": stats.get("played_ids", []),
-                            "watched_ids": stats.get("watched_ids", []),
-                            "session_ids": stats.get("session_ids", [])
-                        })
                     break
 
-                if not self.session.is_alive or self.session.pid != pid:
+                with self.session.sync_lock:
+                    alive = self.session.is_alive
+                    cur_pid = self.session.pid
+                    cur_gen = getattr(self.session, 'session_generation', 0)
+                if not alive or cur_pid != pid or cur_gen != waiter_gen:
                     logging.info(f"Restored Process Watcher: Session state changed. Stopping watcher for PID {pid}.")
                     break
 
@@ -336,7 +279,8 @@ class LauncherService:
     def launch(self, url_item, folder_id, settings, file_io, **kwargs):
         logging.info(f"[PY][Session] Launcher.launch() start for URL: {url_item.get('url')}")
         mpv_exe = self.session.get_mpv_executable()
-        ipc_path = ipc_utils.get_ipc_path()
+        sess_gen = getattr(self.session, 'session_generation', None)
+        ipc_path = ipc_utils.get_ipc_path(sess_gen if isinstance(sess_gen, int) and not isinstance(sess_gen, bool) else None)
         playlist_start_index = kwargs.get('playlist_start_index', 0)
 
         # 1. Prepare Metadata & Launch URL
@@ -501,73 +445,59 @@ class LauncherService:
 
             if actual_pid and actual_pid != initial_pid:
                 while proc.poll() is None:
-                    if not ipc_utils.is_pid_running(actual_pid): break
+                    if not ipc_utils.is_pid_running(actual_pid):
+                        break
                     time.sleep(0.1)
             else:
                 proc.wait()
 
             return_code = proc.poll() if proc.poll() is not None else 0
-            if proc.poll() is None: threading.Thread(target=proc.wait, daemon=True).start()
+            if proc.poll() is None:
+                threading.Thread(target=proc.wait, daemon=True).start()
 
-            exit_reason = None
             actual_pid = getattr(self.session, 'pid', None)
             pids = list(set(filter(None, [initial_pid, actual_pid])))
 
-            if actual_pid and actual_pid != initial_pid and ipc_utils.is_pid_running(actual_pid):
+            if (
+                actual_pid
+                and actual_pid != initial_pid
+                and ipc_utils.is_pid_running(actual_pid)
+                and ipc_utils.verify_mpv_process(actual_pid, ipc_path=self.session.ipc_path)
+            ):
                 if waiter_gen == getattr(self.session, 'session_generation', 0):
                     self.start_restored_process_watcher(actual_pid, self.session.ipc_path, f_id, session_generation=waiter_gen)
                 return
 
-            is_manual = (
-                getattr(self.session, 'manual_quit', False)
-                or getattr(self.session, 'is_closing', False)
-                or waiter_gen != getattr(self.session, 'session_generation', 0)
+            finalize_session_exit(
+                self.session,
+                waiter_gen,
+                actual_pid or initial_pid,
+                f_id,
+                mpv_return_code=return_code,
+                extra_pids=pids,
             )
-            if not is_manual:
-                for p in pids:
-                    flag_file = os.path.join(self.session.FLAG_DIR, f'mpv_natural_completion_{p}.flag')
-                    content = _safe_read_flag_file(flag_file)
-                    if content is not None:
-                        exit_reason = content or "completed"
-                        return_code = 99
-                        break
-            else:
-                logging.info(f"Process waiter: manual_quit is TRUE for PID {initial_pid}. Ignoring completion flag.")
-                exit_reason = "manual_quit"
-
-            stats = self.session.clear(mpv_return_code=return_code, session_generation=waiter_gen)
-
-            with self.session.sync_lock:
-                already_dispatched = waiter_gen in getattr(self.session, 'dispatched_exit_generations', set())
-                if not already_dispatched and waiter_gen == getattr(self.session, 'session_generation', 0):
-                    self.session.dispatched_exit_generations.add(waiter_gen)
-                    should_send = True
-                else:
-                    should_send = False
-
-            if should_send:
-                self.session.send_message({
-                    "action": "mpv_exited", "folder_id": f_id, "return_code": return_code, "reason": exit_reason,
-                    "played_ids": stats.get("played_ids", []),
-                    "watched_ids": stats.get("watched_ids", []),
-                    "session_ids": stats.get("session_ids", [])
-                })
 
         threading.Thread(target=process_waiter, args=(process, folder_id), daemon=True).start()
 
-    def close(self):
+    def close(self, cancel_launch=True):
         """Closes the current mpv session gracefully via IPC, then forcefully if needed."""
         with self.session.sync_lock:
-            if not self.session.is_alive or not self.session.pid:
+            is_launching = getattr(self.session, '_is_launching', False) is True
+            if is_launching and cancel_launch:
+                self.session.launch_cancelled = True
+
+            proc = self.session.process
+            pid = self.session.pid
+            if (not self.session.is_alive or not pid) and not (is_launching and proc is not None):
                 return {"success": True, "message": "No active session to close."}
 
-            logging.info(f"Closing MPV session for PID: {self.session.pid}")
+            effective_pid = pid or (proc.pid if proc is not None else None)
+            logging.info(f"Closing MPV session for PID: {effective_pid} (is_launching={is_launching})")
             self.session.manual_quit = True
             self.session.is_closing = True
 
             # Local copies for use outside the lock
-            proc = self.session.process
-            pid = self.session.pid
+            pid = effective_pid
             ipc_path = self.session.ipc_path
             ipc_manager = self.session.ipc_manager
             close_gen = getattr(self.session, 'session_generation', None)

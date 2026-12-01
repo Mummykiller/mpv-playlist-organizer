@@ -34,7 +34,7 @@ flowchart LR
 ### Non-Negotiable Casing & Framing Invariants
 1. **Action Names:** `action` values **ALWAYS** remain `snake_case` (e.g., `"play_batch"`, `"get_ui_preferences"`, `"remove_item_live"`).
 2. **Language Idioms:** Write `camelCase` in JavaScript and `snake_case` in Python.
-3. **Preserved Keys:** `request_id`, `url`, `m3u8` (plus map containers like `folders`, `domains`, `headers`, `customNames`, and `SUBTREE_PRESERVE_KEYS` for YouTube Tools backups) are excluded from key-casing conversion (see [references/PROTOCOL_SPEC.md](references/PROTOCOL_SPEC.md)).
+3. **Preserved Keys:** `request_id`, `url`, `m3u8`, any key containing `"://"`, map containers (`folders`, `domains`, `headers`, `httpHeaders`, `http_headers`, `customNames`, `custom_names`, guarded by `is_map_container` so folders named `"folders"` or `"domains"` still translate inner fields), and `SUBTREE_PRESERVE_KEYS` for YouTube Tools backups are excluded from key-casing conversion (see [references/PROTOCOL_SPEC.md](references/PROTOCOL_SPEC.md)). `snakeToCamel` matches `/_([a-z])/g` so hyphenated keys are never mutated.
 4. **Contract Synchronization:** Adding a new action or request field requires updating `utils/native_link/models.py` and `utils/native_link/translator.py`. `testing_tools/generate_bridge_contract.py` auto-generates `testing_tools/scripts/bridge_contract.js` during verification.
 
 ---
@@ -51,7 +51,7 @@ Wraps background message handlers with standardized validation, storage persiste
 
 ### Tab Broadcasting (`background/messaging.js`, `background/ui_broadcaster.js`)
 - `broadcastToTabs(message)`: Sends to internal extension views (`chrome.runtime.sendMessage`) and queries `{ active: true }` tabs (`chrome.tabs.sendMessage`) so background tabs are not unnecessarily woken up.
-- `broadcastPlaylistState(folderId)`: Pushes `action: "playlistUpdated"` for the target shard.
+- `broadcastPlaylistState(folderId, playlist, action)`: Defaults to `action: "playlist_dirty"` (with playback/folder flows also dispatching `"render_playlist"` and `"last_folder_changed"`).
 - `broadcastLog(logObject)`: Resolves optional `itemId`/`folderId` titles and broadcasts UI log notifications.
 
 ---
@@ -60,12 +60,12 @@ Wraps background message handlers with standardized validation, storage persiste
 
 ### MV3 Service Worker Lifecycle
 The service worker terminates after ~30s of inactivity. **In-memory variables are caches, never authoritative state:**
-1. Persist state that must survive worker suspension (Auto-Add toggles, pending clears, queued appends, scanner state) in `chrome.storage.session` or `chrome.storage.local`, and rehydrate on worker startup.
-2. Use `chrome.alarms` (created in `onInstalled`/`onStartup` or guarded with `alarms.get`) for timers longer than a few seconds; reserve `setTimeout` for sub-second debouncing.
+1. Persist state that must survive worker suspension (`mpv_pending_sync_state` in `chrome.storage.local` across browser restarts; Auto-Add toggles, pending clears, queued appends, and active scanner windows in `chrome.storage.session`), and rehydrate on worker startup.
+2. Use `chrome.alarms` (created in `onInstalled`/`onStartup` or guarded with `alarms.get`) for timers longer than a few seconds (including `scanner-window-cleanup-<tabId>`); reserve `setTimeout` for sub-second debouncing.
 
 ### Native Connection & Framing (`utils/nativeConnection.module.js`, `native_host.py`)
-1. **Timeouts & Isolation:** Every `callNativeHost` call enforces `DEFAULT_REQUEST_TIMEOUT_MS` (30s) and cleans up its `requestPromises[requestId]` entry on timeout or disconnect. `dispatchNativeEvent` wraps each listener in `try/catch` so one failing callback cannot starve others.
+1. **Timeouts, Stale-Port Guard & Isolation:** Every `callNativeHost` call enforces `DEFAULT_REQUEST_TIMEOUT_MS` (30s) and cleans up its `requestPromises[requestId]` entry on timeout or disconnect. `onDisconnect`/`onMessage` guard `nativePort !== port` and clear `handshakeTimer` on disconnect. `dispatchNativeEvent` wraps each listener in `try/catch` so one failing callback cannot starve others.
 2. **No Upward Imports:** `utils/*.module.js` must never import from `background/`; inject callbacks via setters (`setLogBroadcaster`, `logger.setNativeSender`).
-3. **Outbound Size Guard:** `native_host.py:send_message_binary` soft-trims optional preview fields above `800 KB` (`SAFE_OUTBOUND_PAYLOAD_SIZE`) and hard-blocks payloads above `900 KB` (`MAX_OUTBOUND_MESSAGE_SIZE`), returning a structured failure with the same `request_id`.
+3. **Outbound Size, Preservation & Serialization Guard:** `native_host.py:send_message_binary` skips redundant `_translate_keys` on `TranslatedEnvelope` / `PreservedPayload` (preserving dict and list imports), serializes with `default=str` (emitting a fallback `native_link.failure` preserving `request_id` on serialization failure), soft-trims preview fields and tail-truncates diagnostic log fields (`nativeLog`, `ipcLog`, `browserLog`) above `800 KB` (`SAFE_OUTBOUND_PAYLOAD_SIZE`), and hard-blocks payloads above `900 KB` (`MAX_OUTBOUND_MESSAGE_SIZE`).
 4. **CLI Mode Separation & Console Python:** Terminal CLI invocations (`cli.py`, `mpv-cli`) must use `send_message_cli` (`set_active_sender`) so binary native-messaging frames never reach a terminal; on Windows, `WindowsLogic._get_console_python()` must target `python.exe` (never `pythonw.exe`, which lacks stdio handles).
 5. **Active-Tab Refresh:** Because `broadcastToTabs` only targets active tabs, always push a state refresh on `chrome.tabs.onActivated`.

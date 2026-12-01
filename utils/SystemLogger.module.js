@@ -30,7 +30,9 @@ class SystemLogger {
 		this.MAX_ERRORS = 50;
 
 		// Rate Limiting
-		this.logCounts = {}; // Key: "message_hash", Value: { count, lastTime }
+		this._logCountsMap = new Map(); // Key: "message_hash", Value: { count, lastTime }
+		this._logCountsProxy = null;
+		this.MAX_LOG_COUNT_ENTRIES = 200;
 		this.RATE_LIMIT_WINDOW = 1000; // 1 second
 		this.MAX_LOGS_PER_WINDOW = 10;
 		this.globalLogCount = 0;
@@ -41,6 +43,49 @@ class SystemLogger {
 
 		// Re-entrancy Guard for log_event
 		this.isPersisting = false;
+	}
+
+	get logCounts() {
+		if (!this._logCountsProxy) {
+			this._logCountsProxy = new Proxy(this._logCountsMap, {
+				get: (_target, prop) => {
+					const map = this._logCountsMap;
+					if (prop in map) {
+						const val = map[prop];
+						return typeof val === "function" ? val.bind(map) : val;
+					}
+					if (typeof prop === "string") return map.get(prop);
+					return undefined;
+				},
+				set: (_target, prop, value) => {
+					if (typeof prop === "string") {
+						this._logCountsMap.set(prop, value);
+					}
+					return true;
+				},
+				has: (_target, prop) => prop in this._logCountsMap || this._logCountsMap.has(prop),
+				deleteProperty: (_target, prop) => this._logCountsMap.delete(prop),
+				ownKeys: () => Array.from(this._logCountsMap.keys()),
+				getOwnPropertyDescriptor: (_target, prop) => {
+					if (this._logCountsMap.has(prop)) {
+						return { enumerable: true, configurable: true, value: this._logCountsMap.get(prop) };
+					}
+					return undefined;
+				},
+			});
+		}
+		return this._logCountsProxy;
+	}
+
+	set logCounts(val) {
+		if (val instanceof Map) {
+			this._logCountsMap = val;
+		} else if (val && typeof val === "object") {
+			this._logCountsMap = new Map(Object.entries(val));
+		} else {
+			this._logCountsMap = new Map();
+		}
+		this._logCountsProxy = null;
 	}
 
 	/**
@@ -121,7 +166,7 @@ class SystemLogger {
 		// 3. Persistence (Remote Logging)
 		if (meta.persist !== false && (meta.persist || level >= LogLevel.ERROR)) {
 			const stack = meta.stack || meta.data?.stack || (message instanceof Error ? message.stack : "") || "";
-			this._persist(levelName, formattedMsg, contextId, stack);
+			this._persist(levelName, formattedMsg, contextId, stack, msgText);
 		}
 	}
 
@@ -137,12 +182,12 @@ class SystemLogger {
 		}
 	}
 
-	_persist(levelName, message, contextId, stack = "") {
+	_persist(levelName, message, contextId, stack = "", rawMessage = null) {
 		// 1. Re-entrancy / Infinite Loop Guard
 		if (this.isPersisting) return;
 
-		// 2. Rate Limiting
-		if (this._shouldThrottle(message)) return;
+		// 2. Rate Limiting (computed on unprefixed message so per-request IDs do not defeat throttling)
+		if (this._shouldThrottle(rawMessage ?? message)) return;
 
 		const payload = {
 			action: "log_event",
@@ -185,15 +230,28 @@ class SystemLogger {
 			return true; // Hard global cap
 		}
 
-		// B. Per-Message Throttle (Naive hashing)
-		const key = message.substring(0, 100);
-		
-		if (!this.logCounts[key]) {
-			this.logCounts[key] = { count: 1, lastTime: now };
+		// B. Per-Message Throttle (Bounded Map, max MAX_LOG_COUNT_ENTRIES)
+		const key = String(message ?? "").substring(0, 100);
+		const map = this._logCountsMap;
+
+		if (!map.has(key)) {
+			if (map.size >= this.MAX_LOG_COUNT_ENTRIES) {
+				for (const [k, v] of map.entries()) {
+					if (now - v.lastTime > this.RATE_LIMIT_WINDOW) {
+						map.delete(k);
+					}
+				}
+				while (map.size >= this.MAX_LOG_COUNT_ENTRIES) {
+					const oldestKey = map.keys().next().value;
+					if (oldestKey === undefined) break;
+					map.delete(oldestKey);
+				}
+			}
+			map.set(key, { count: 1, lastTime: now });
 			return false;
 		}
 
-		const entry = this.logCounts[key];
+		const entry = map.get(key);
 		if (now - entry.lastTime > this.RATE_LIMIT_WINDOW) {
 			// Reset window
 			if (entry.count > this.MAX_LOGS_PER_WINDOW) {

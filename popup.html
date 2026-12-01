@@ -45,7 +45,7 @@
     <div id="rename-folder-modal" style="display: none;">
         <div class="modal-content">
             <p>Enter a new name for the folder:</p>
-            <input type="text" id="rename-folder-input" placeholder="New folder name">
+            <input type="text" id="rename-folder-input" placeholder="New folder name" maxlength="128">
             <div class="modal-actions">
                 <button id="rename-save-btn">Save</button>
                 <button id="rename-cancel-btn">Cancel</button>
@@ -209,8 +209,8 @@
         <div id="mini-folder-management-controls">
             <div class="control-group">
                 <div class="input-with-count" style="flex-grow: 1;">
-                    <input type="text" id="mini-new-folder-name" placeholder="New folder name..." maxlength="64">
-                    <span class="char-count" id="mini-new-folder-char-count">0/64</span>
+                    <input type="text" id="mini-new-folder-name" placeholder="New folder name..." maxlength="128">
+                    <span class="char-count" id="mini-new-folder-char-count">0/128</span>
                 </div>
                 <button id="btn-mini-create-folder">Create</button>
             </div>
@@ -237,8 +237,8 @@
     <div id="folder-management-view" style="display: none;">
         <div class="control-group">
             <div class="input-with-count" style="flex-grow: 1;">
-                <input type="text" id="new-folder-name" placeholder="Create new folder..." maxlength="64">
-                <span class="char-count" id="new-folder-char-count">0/64</span>
+                <input type="text" id="new-folder-name" placeholder="Create new folder..." maxlength="128">
+                <span class="char-count" id="new-folder-char-count">0/128</span>
             </div>
             <button id="btn-create-folder">Create</button>
         </div>
@@ -451,7 +451,7 @@
                             <option value="custom">Custom Dimensions...</option>
                         </select>
                     </div>
-                    <div id="custom-geometry-container" class="control-group custom-geometry-container setting-advanced" style="display: none;" data-setting-name="custom geometry width height pixels">
+                    <div id="custom-geometry-container" class="control-group custom-geometry-container" style="display: none;" data-setting-name="custom geometry width height pixels">
                         <input type="text" id="custom-width" class="custom-geometry-input" placeholder="Width" pattern="[0-9]{1,4}" maxlength="4" title="Width in pixels (e.g. 1280)">
                         <span class="custom-geometry-separator">&times;</span>
                         <input type="text" id="custom-height" class="custom-geometry-input" placeholder="Height" pattern="[0-9]{1,4}" maxlength="4" title="Height in pixels (e.g. 720)">

@@ -1,3 +1,4 @@
+import ast
 import collections
 import contextlib
 import importlib.util
@@ -6,14 +7,17 @@ import json
 import logging
 import math
 import os
+import platform
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -27,9 +31,19 @@ TESTING_TOOLS_DIR = os.path.join(REPO_ROOT, "testing_tools")
 BRIDGE_CONTRACT_REL = "testing_tools/scripts/bridge_contract.js"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(py|js)$")
+SAFE_TARGET_RE = re.compile(r"^test_[A-Za-z0-9_.-]+\.(py|js)$")
 SAFE_PROP_RE = re.compile(r"^[a-zA-Z0-9_./-]{1,64}$")
 EXT_ORIGIN_RE = re.compile(r"^chrome-extension://[a-p]{32}/$")
+JS_EMPTY_CATCH_RE = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*\}")
+SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "yt-tools-legacy",
+    "yt-tools-standalone",
+    "mpv-playlist-organizer-release",
+}
 
 LOG_FILES = {
     "native_host": "native_host.log",
@@ -97,11 +111,46 @@ def _ensure_repo_on_path() -> None:
 
 
 def _resolve_data_dir() -> str:
-    _ensure_repo_on_path()
-    with contextlib.redirect_stdout(io.StringIO()):
-        import file_io
+    """Computes platform DATA_DIR from environment without importing file_io or creating dirs."""
+    app_name = "MPVPlaylistOrganizer"
+    system = platform.system()
+    if system == "Windows":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~\\AppData\\Roaming")
+    elif system == "Darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, app_name)
 
-        return file_io.get_user_data_dir()
+
+def _isolated_env(tmp_dir: str) -> tuple[dict[str, str], str]:
+    """Builds a subprocess environment isolated from live user DATA_DIR, runtime, and temp dirs."""
+    xdg_data = os.path.join(tmp_dir, "xdg_data")
+    xdg_runtime = os.path.join(tmp_dir, "xdg_runtime")
+    appdata = os.path.join(tmp_dir, "appdata")
+    localappdata = os.path.join(tmp_dir, "localappdata")
+    tmp_sub = os.path.join(tmp_dir, "tmp")
+    os.makedirs(xdg_data, exist_ok=True)
+    os.makedirs(xdg_runtime, mode=0o700, exist_ok=True)
+    os.makedirs(appdata, exist_ok=True)
+    os.makedirs(localappdata, exist_ok=True)
+    os.makedirs(tmp_sub, exist_ok=True)
+
+    env = _repo_env()
+    env["XDG_DATA_HOME"] = xdg_data
+    env["HOME"] = tmp_dir
+    env["APPDATA"] = appdata
+    env["LOCALAPPDATA"] = localappdata
+    env["USERPROFILE"] = tmp_dir
+    env["XDG_RUNTIME_DIR"] = xdg_runtime
+    env["TMPDIR"] = tmp_sub
+    env["TEMP"] = tmp_sub
+    env["TMP"] = tmp_sub
+    return env, xdg_data
+
+
+def _combine_output(out: str, err: str) -> str:
+    return "\n".join(part.strip() for part in (out, err) if part and part.strip())
 
 
 def _mask_text(text: str, data_dir: str | None = None) -> str:
@@ -133,19 +182,44 @@ def _redact_obj(obj: Any, data_dir: str | None = None) -> Any:
 
 
 def _run_cmd(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
+    popen_kwargs: dict[str, Any] = {
+        "cwd": REPO_ROOT,
+        "env": _repo_env(),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=REPO_ROOT,
-            env=_repo_env(),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        return proc.returncode, strip_ansi(proc.stdout), strip_ansi(proc.stderr)
-    except subprocess.TimeoutExpired as exc:
-        out_raw = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except OSError as exc:
+        cmd_name = cmd[0] if cmd else ""
+        return -1, "", strip_ansi(f"Failed to execute {cmd_name}: {exc}")
+
+    try:
+        out_raw, err_raw = proc.communicate(timeout=timeout)
+        return proc.returncode, strip_ansi(out_raw), strip_ansi(err_raw)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError as kill_exc:
+                logger.debug("killpg failed for pid %s: %s", proc.pid, kill_exc)
+                try:
+                    proc.kill()
+                except OSError as proc_kill_exc:
+                    logger.debug("proc.kill failed for pid %s: %s", proc.pid, proc_kill_exc)
+        else:
+            try:
+                proc.kill()
+            except OSError as proc_kill_exc:
+                logger.debug("proc.kill failed for pid %s: %s", proc.pid, proc_kill_exc)
+        try:
+            out_raw, err_raw = proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError) as comm_exc:
+            logger.debug("post-kill communicate failed: %s", comm_exc)
+            out_raw, err_raw = "", ""
         timeout_msg = f"Command timed out after {timeout}s"
         combined_err = f"{err_raw}\n{timeout_msg}".strip() if err_raw else timeout_msg
         return -1, strip_ansi(out_raw), strip_ansi(combined_err)
@@ -166,24 +240,26 @@ def _trim_lines(text: str, limit: int = 40) -> tuple[list[str], bool, int]:
 
 def _run_build(sync_contract: bool) -> dict[str, Any]:
     stages: list[dict[str, Any]] = []
-    rc, out, err = _run_cmd([_python_bin(), os.path.join(TESTING_TOOLS_DIR, "generate_js.py")])
+    rc, out, err = _run_cmd([_python_bin(), "-B", os.path.join(TESTING_TOOLS_DIR, "generate_js.py")])
+    combined = _combine_output(out, err)
     stages.append(
         {
             "name": "generate_js",
             "ok": rc == 0,
-            **({} if rc == 0 else {"error": _trim_lines(err or out, 20)[0]}),
+            **({} if rc == 0 else {"error": _trim_lines(combined, 20)[0]}),
         }
     )
     if rc != 0:
         return {"ok": False, "mode": "build", "stages": stages}
 
     if sync_contract:
-        rc2, out2, err2 = _run_cmd([_python_bin(), os.path.join(TESTING_TOOLS_DIR, "generate_bridge_contract.py")])
+        rc2, out2, err2 = _run_cmd([_python_bin(), "-B", os.path.join(TESTING_TOOLS_DIR, "generate_bridge_contract.py")])
+        combined2 = _combine_output(out2, err2)
         stages.append(
             {
                 "name": "generate_bridge_contract",
                 "ok": rc2 == 0,
-                **({} if rc2 == 0 else {"error": _trim_lines(err2 or out2, 20)[0]}),
+                **({} if rc2 == 0 else {"error": _trim_lines(combined2, 20)[0]}),
             }
         )
         if rc2 != 0:
@@ -201,7 +277,7 @@ def _cap_diags(diags: list[dict[str, Any]], cap: int = 25) -> tuple[list[dict[st
 def _lint_ruff() -> dict[str, Any]:
     bin_path = shutil.which("ruff")
     if not bin_path:
-        return {"ok": True, "skipped": True, "reason": "not_installed"}
+        return {"ok": False, "missing": True, "error": "Required linter 'ruff' is not installed"}
     cfg = os.path.join(TESTING_TOOLS_DIR, "pyproject.toml")
     cmd = [bin_path, "check", "--no-fix", "--output-format", "json"]
     if os.path.isfile(cfg):
@@ -225,7 +301,7 @@ def _lint_ruff() -> dict[str, Any]:
             )
     except json.JSONDecodeError as exc:
         logger.debug("ruff json parse fallback: %s", exc)
-        for line in (out or err).splitlines():
+        for line in _combine_output(out, err).splitlines():
             if line.strip():
                 diags.append({"message": line.strip()})
     if not diags and err.strip():
@@ -245,9 +321,9 @@ def _lint_biome() -> dict[str, Any]:
                 bin_path = candidate
                 break
     if not bin_path:
-        return {"ok": True, "skipped": True, "reason": "not_installed"}
+        return {"ok": False, "missing": True, "error": "Required linter 'biome' is not installed"}
     cfg = os.path.join(TESTING_TOOLS_DIR, "biome.json")
-    cmd = [bin_path, "check", "--reporter=json"]
+    cmd = [bin_path, "check", "--reporter=json", "--diagnostic-level=error", "--max-diagnostics=50"]
     if os.path.isfile(cfg):
         cmd.extend(["--config-path", cfg])
     cmd.append(".")
@@ -258,6 +334,8 @@ def _lint_biome() -> dict[str, Any]:
     try:
         payload = json.loads(out)
         for d in payload.get("diagnostics", []):
+            if d.get("severity") not in ("error", "fatal"):
+                continue
             loc = d.get("location") or {}
             path_obj = loc.get("path") or {}
             diags.append(
@@ -269,7 +347,11 @@ def _lint_biome() -> dict[str, Any]:
             )
     except json.JSONDecodeError as exc:
         logger.debug("biome json parse fallback: %s", exc)
-        for line in (out or err).splitlines():
+        for line in _combine_output(out, err).splitlines():
+            if line.strip():
+                diags.append({"message": line.strip()})
+    if not diags and err.strip():
+        for line in err.strip().splitlines():
             if line.strip():
                 diags.append({"message": line.strip()})
     capped, trunc = _cap_diags(diags)
@@ -279,7 +361,7 @@ def _lint_biome() -> dict[str, Any]:
 def _lint_pyright() -> dict[str, Any]:
     bin_path = shutil.which("pyright")
     if not bin_path:
-        return {"ok": True, "skipped": True, "reason": "not_installed"}
+        return {"ok": False, "missing": True, "error": "Required linter 'pyright' is not installed"}
     cfg = os.path.join(TESTING_TOOLS_DIR, "pyrightconfig.json")
     cmd = [bin_path, "--outputjson"]
     if os.path.isfile(cfg):
@@ -305,11 +387,126 @@ def _lint_pyright() -> dict[str, Any]:
                 )
     except json.JSONDecodeError as exc:
         logger.debug("pyright json parse fallback: %s", exc)
-        for line in (out or err).splitlines():
+        for line in _combine_output(out, err).splitlines():
+            if line.strip():
+                diags.append({"message": line.strip()})
+    if not diags and err.strip():
+        for line in err.strip().splitlines():
             if line.strip():
                 diags.append({"message": line.strip()})
     capped, trunc = _cap_diags(diags)
     return {"ok": False, "errors": max(1, len(diags)), "diagnostics": capped, "truncated": trunc}
+
+
+def _is_silent_pass(handler_node: ast.ExceptHandler) -> bool:
+    has_raise = any(isinstance(n, ast.Raise) for stmt in handler_node.body for n in ast.walk(stmt))
+    has_call = any(isinstance(n, ast.Call) for stmt in handler_node.body for n in ast.walk(stmt))
+    if has_raise or has_call:
+        return False
+    for stmt in handler_node.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        return False
+    return True
+
+
+def _lint_python_ast() -> dict[str, Any]:
+    py_files: list[str] = []
+    for root_dir, dirs, files in os.walk(REPO_ROOT):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for fname in sorted(files):
+            if fname.endswith(".py"):
+                py_files.append(os.path.join(root_dir, fname))
+
+    diags: list[dict[str, Any]] = []
+    for py_file in py_files:
+        rel_name = os.path.relpath(py_file, REPO_ROOT)
+        try:
+            with open(py_file, "r", encoding="utf-8") as fh:
+                source = fh.read()
+            tree = ast.parse(source, filename=rel_name)
+        except SyntaxError as exc:
+            diags.append({"file": rel_name, "line": exc.lineno, "rule": "syntax", "message": str(exc.msg)})
+            continue
+        except OSError as exc:
+            diags.append({"file": rel_name, "rule": "io", "message": str(exc)})
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                if node.type is None:
+                    diags.append({"file": rel_name, "line": node.lineno, "rule": "bare_except", "message": "Bare 'except:' found"})
+                elif _is_silent_pass(node):
+                    exc_type = ast.unparse(node.type) if hasattr(ast, "unparse") else "Exception"
+                    diags.append(
+                        {
+                            "file": rel_name,
+                            "line": node.lineno,
+                            "rule": "silent_pass",
+                            "message": f"Silent 'except {exc_type}: pass' without logging/raise",
+                        }
+                    )
+
+    if not diags:
+        return {"ok": True, "errors": 0, "files_checked": len(py_files)}
+    capped, trunc = _cap_diags(diags)
+    return {"ok": False, "errors": len(diags), "diagnostics": capped, "truncated": trunc}
+
+
+def _lint_js_syntax_and_catches() -> dict[str, Any]:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return {"ok": False, "missing": True, "error": "Required tool 'node' is not installed"}
+
+    js_files: list[str] = []
+    for root_dir, dirs, files in os.walk(REPO_ROOT):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for fname in sorted(files):
+            if fname.endswith(".js"):
+                js_files.append(os.path.join(root_dir, fname))
+
+    def _check_one(js_file: str) -> list[dict[str, Any]]:
+        rel_name = os.path.relpath(js_file, REPO_ROOT)
+        file_diags: list[dict[str, Any]] = []
+        rc, out, err = _run_cmd([node_bin, "--check", js_file], timeout=30)
+        if rc != 0:
+            file_diags.append(
+                {
+                    "file": rel_name,
+                    "rule": "js_syntax",
+                    "message": _combine_output(out, err) or f"node --check exited with {rc}",
+                }
+            )
+        try:
+            with open(js_file, "r", encoding="utf-8") as fh:
+                js_content = fh.read()
+            for match in JS_EMPTY_CATCH_RE.finditer(js_content):
+                line_no = js_content.count("\n", 0, match.start()) + 1
+                file_diags.append(
+                    {
+                        "file": rel_name,
+                        "line": line_no,
+                        "rule": "empty_catch",
+                        "message": "Silent empty/comment-only catch block found",
+                    }
+                )
+        except OSError as exc:
+            file_diags.append({"file": rel_name, "rule": "io", "message": str(exc)})
+        return file_diags
+
+    diags: list[dict[str, Any]] = []
+    if js_files:
+        max_workers = min(len(js_files), max(4, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for item_diags in pool.map(_check_one, js_files):
+                diags.extend(item_diags)
+
+    if not diags:
+        return {"ok": True, "errors": 0, "files_checked": len(js_files)}
+    capped, trunc = _cap_diags(diags)
+    return {"ok": False, "errors": len(diags), "diagnostics": capped, "truncated": trunc}
 
 
 def _lint_lua() -> dict[str, dict[str, Any]]:
@@ -329,7 +526,7 @@ def _lint_lua() -> dict[str, dict[str, Any]]:
         for lf in lua_files:
             rc, out, err = _run_cmd([luac_bin, "-p", lf])
             if rc != 0:
-                diags.append({"file": os.path.relpath(lf, REPO_ROOT), "message": (err or out).strip()})
+                diags.append({"file": os.path.relpath(lf, REPO_ROOT), "message": _combine_output(out, err)})
         capped, trunc = _cap_diags(diags)
         results["luac"] = (
             {"ok": True, "errors": 0}
@@ -352,11 +549,11 @@ def _lint_lua() -> dict[str, dict[str, Any]]:
         else:
             diags = [
                 {"message": ln.strip()}
-                for ln in (out or err).splitlines()
+                for ln in _combine_output(out, err).splitlines()
                 if ln.strip() and not ln.startswith("Total:")
             ]
             capped, trunc = _cap_diags(diags)
-            results["luacheck"] = {"ok": False, "errors": len(diags), "diagnostics": capped, "truncated": trunc}
+            results["luacheck"] = {"ok": False, "errors": max(1, len(diags)), "diagnostics": capped, "truncated": trunc}
     return results
 
 
@@ -364,18 +561,9 @@ def _lint_shellcheck() -> dict[str, Any]:
     bin_path = shutil.which("shellcheck")
     if not bin_path:
         return {"ok": True, "skipped": True, "reason": "not_installed"}
-    skip_dirs = {
-        ".git",
-        "__pycache__",
-        "node_modules",
-        ".venv",
-        "yt-tools-legacy",
-        "yt-tools-standalone",
-        "mpv-playlist-organizer-release",
-    }
     sh_files: list[str] = []
     for root_dir, dirs, files in os.walk(REPO_ROOT):
-        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for fname in sorted(files):
             if fname.endswith(".sh"):
                 sh_files.append(os.path.join(root_dir, fname))
@@ -398,11 +586,15 @@ def _lint_shellcheck() -> dict[str, Any]:
             )
     except json.JSONDecodeError as exc:
         logger.debug("shellcheck json parse fallback: %s", exc)
-        for line in (out or err).splitlines():
+        for line in _combine_output(out, err).splitlines():
+            if line.strip():
+                diags.append({"message": line.strip()})
+    if not diags and err.strip():
+        for line in err.strip().splitlines():
             if line.strip():
                 diags.append({"message": line.strip()})
     capped, trunc = _cap_diags(diags)
-    return {"ok": False, "errors": len(diags), "diagnostics": capped, "truncated": trunc}
+    return {"ok": False, "errors": max(1, len(diags)), "diagnostics": capped, "truncated": trunc}
 
 
 def _parse_suite_summary(output: str) -> dict[str, Any]:
@@ -437,18 +629,19 @@ def _run_fix() -> dict[str, Any]:
             cmd.extend(["--config", cfg])
         cmd.append(".")
         rc_rf, out_rf, err_rf = _run_cmd(cmd)
+        combined_rf = _combine_output(out_rf, err_rf)
         stages.append(
             {
                 "name": "ruff_fix",
                 "ok": rc_rf == 0,
-                **({} if rc_rf == 0 else {"error": _trim_lines(err_rf or out_rf, 20)[0]}),
+                **({} if rc_rf == 0 else {"error": _trim_lines(combined_rf, 20)[0]}),
             }
         )
     else:
-        stages.append({"name": "ruff_fix", "ok": True, "skipped": True, "reason": "not_installed"})
+        stages.append({"name": "ruff_fix", "ok": False, "missing": True, "error": "Required linter 'ruff' is not installed"})
 
-    rc_v, out_v, err_v = _run_cmd([_python_bin(), os.path.join(REPO_ROOT, "verify_changes.py")], timeout=180)
-    combined = (out_v + "\n" + err_v).strip()
+    rc_v, out_v, err_v = _run_cmd([_python_bin(), "-B", os.path.join(REPO_ROOT, "verify_changes.py")], timeout=180)
+    combined = _combine_output(out_v, err_v)
     verify_stage: dict[str, Any] = {
         "name": "verify_full",
         "ok": rc_v == 0,
@@ -480,6 +673,8 @@ def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bo
             "ruff": _lint_ruff(),
             "biome": _lint_biome(),
             "pyright": _lint_pyright(),
+            "python_ast": _lint_python_ast(),
+            "js_syntax": _lint_js_syntax_and_catches(),
             **_lint_lua(),
             "shellcheck": _lint_shellcheck(),
         }
@@ -487,13 +682,13 @@ def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bo
         return {"ok": all_ok, "mode": "lint", "linters": linters}
 
     if mode == "targeted":
-        if not target or not SAFE_TARGET_RE.match(target):
-            return {"ok": False, "mode": "targeted", "error": "target must be a test filename (*.py or *.js)"}
+        if not target or not SAFE_TARGET_RE.match(target) or ".." in target:
+            return {"ok": False, "mode": "targeted", "error": "target must be a test filename matching test_*.py or test_*.js"}
         script_path = os.path.join(TESTING_TOOLS_DIR, "scripts", target)
         if not os.path.isfile(script_path):
             return {"ok": False, "mode": "targeted", "error": f"Test file not found: testing_tools/scripts/{target}"}
         if target.endswith(".py"):
-            rc, out, err = _run_cmd([_python_bin(), os.path.join(TESTING_TOOLS_DIR, "run_suite.py"), "--worker", target])
+            rc, out, err = _run_cmd([_python_bin(), "-B", os.path.join(TESTING_TOOLS_DIR, "run_suite.py"), "--worker", target])
             worker_info: dict[str, Any] = {}
             cleaned_lines: list[str] = []
             for line in out.splitlines():
@@ -516,7 +711,7 @@ def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bo
                 "total": total,
             }
             if not ok:
-                tail, trunc, _ = _trim_lines("\n".join(cleaned_lines) + ("\n" + err if err else ""), 40)
+                tail, trunc, _ = _trim_lines(_combine_output("\n".join(cleaned_lines), err), 40)
                 res["failure_lines"] = tail
                 res["truncated"] = trunc
             return res
@@ -527,7 +722,7 @@ def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bo
         rc, out, err = _run_cmd([node_bin, script_path])
         res = {"ok": rc == 0, "mode": "targeted", "target": target}
         if rc != 0:
-            tail, trunc, _ = _trim_lines(err or out, 40)
+            tail, trunc, _ = _trim_lines(_combine_output(out, err), 40)
             res["failure_lines"] = tail
             res["truncated"] = trunc
         return res
@@ -537,8 +732,8 @@ def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bo
         if mode == "full"
         else os.path.join(TESTING_TOOLS_DIR, "run_suite.py")
     )
-    rc, out, err = _run_cmd([_python_bin(), script], timeout=180)
-    combined = (out + "\n" + err).strip()
+    rc, out, err = _run_cmd([_python_bin(), "-B", script], timeout=180)
+    combined = _combine_output(out, err)
     summary = _parse_suite_summary(combined)
     result: dict[str, Any] = {"ok": rc == 0, "mode": mode, "summary": summary}
     if rc != 0:
@@ -559,32 +754,48 @@ def _check_yt_tools_standalone_drift() -> dict[str, Any]:
         return {"present": False, "drifted": False, "checked_files": 0, "diffs": []}
 
     exporter_path = os.path.join(REPO_ROOT, "yt-tools", "export_standalone.py")
-    spec = importlib.util.spec_from_file_location("yt_export_standalone_ro", exporter_path)
-    if spec is None or spec.loader is None:
-        return {"present": True, "drifted": True, "checked_files": 0, "diffs": [{"file": "yt-tools/export_standalone.py", "status": "load_error"}]}
+    try:
+        spec = importlib.util.spec_from_file_location("yt_export_standalone_ro", exporter_path)
+        if spec is None or spec.loader is None:
+            return {
+                "present": True,
+                "drifted": True,
+                "checked_files": 0,
+                "diffs": [{"file": "yt-tools/export_standalone.py", "status": "load_error"}],
+                "truncated": False,
+            }
 
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
 
-    expected_text: dict[str, str] = {}
-    for fname in mod.YT_TOOL_FILES:
-        src_path = os.path.join(REPO_ROOT, "yt-tools", fname)
-        with open(src_path, "r", encoding="utf-8") as fh:
-            expected_text[f"yt-tools/{fname}"] = fh.read()
+        expected_text: dict[str, str] = {}
+        for fname in mod.YT_TOOL_FILES:
+            src_path = os.path.join(REPO_ROOT, "yt-tools", fname)
+            with open(src_path, "r", encoding="utf-8") as fh:
+                expected_text[f"yt-tools/{fname}"] = fh.read()
 
-    with open(os.path.join(REPO_ROOT, "popup", "popup_youtube.js"), "r", encoding="utf-8") as fh:
-        expected_text["popup/popup_youtube.js"] = fh.read()
+        with open(os.path.join(REPO_ROOT, "popup", "popup_youtube.js"), "r", encoding="utf-8") as fh:
+            expected_text["popup/popup_youtube.js"] = fh.read()
 
-    with open(os.path.join(REPO_ROOT, "background", "yt_tools_service.js"), "r", encoding="utf-8") as fh:
-        expected_text["background/yt_tools_service.js"] = mod.adapt_service_for_standalone(fh.read())
+        with open(os.path.join(REPO_ROOT, "background", "yt_tools_service.js"), "r", encoding="utf-8") as fh:
+            expected_text["background/yt_tools_service.js"] = mod.adapt_service_for_standalone(fh.read())
 
-    with open(os.path.join(REPO_ROOT, "popup.css"), "r", encoding="utf-8") as fh:
-        expected_text["popup.css"] = mod.build_standalone_css(fh.read())
+        with open(os.path.join(REPO_ROOT, "popup.css"), "r", encoding="utf-8") as fh:
+            expected_text["popup.css"] = mod.build_standalone_css(fh.read())
 
-    expected_text["manifest.json"] = json.dumps(mod.MANIFEST, indent=2) + "\n"
-    expected_text["background.js"] = mod.STANDALONE_BACKGROUND_JS
-    expected_text["popup.html"] = mod.STANDALONE_POPUP_HTML
-    expected_text["popup.js"] = mod.STANDALONE_POPUP_JS
+        expected_text["manifest.json"] = json.dumps(mod.MANIFEST, indent=2) + "\n"
+        expected_text["background.js"] = mod.STANDALONE_BACKGROUND_JS
+        expected_text["popup.html"] = mod.STANDALONE_POPUP_HTML
+        expected_text["popup.js"] = mod.STANDALONE_POPUP_JS
+    except Exception as exc:
+        logger.debug("standalone drift check setup error: %s", exc)
+        return {
+            "present": True,
+            "drifted": True,
+            "checked_files": 0,
+            "diffs": [{"file": "yt-tools/export_standalone.py", "status": f"error: {type(exc).__name__}: {exc}"}],
+            "truncated": False,
+        }
 
     diffs: list[dict[str, str]] = []
     expected_files: set[str] = set(expected_text.keys())
@@ -1579,6 +1790,7 @@ def _run_mpv_dry_run(urls: list[Any] | None, options: dict[str, Any]) -> dict[st
 
     with tempfile.TemporaryDirectory(prefix="mpv_dryrun_") as tmp_dir:
         tmp_data_dir = os.path.join(tmp_dir, "data")
+        env, _xdg_data = _isolated_env(tmp_dir)
         try:
             req_json = json.dumps(
                 {
@@ -1596,7 +1808,7 @@ def _run_mpv_dry_run(urls: list[Any] | None, options: dict[str, Any]) -> dict[st
                 [_python_bin(), "-B", "-c", _DRY_RUN_SUBPROCESS_SCRIPT],
                 input=req_json,
                 cwd=REPO_ROOT,
-                env=_repo_env(),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -1607,7 +1819,7 @@ def _run_mpv_dry_run(urls: list[Any] | None, options: dict[str, Any]) -> dict[st
             return {"ok": False, "mode": "dry_run", "error": f"Failed to launch dry-run subprocess: {exc}"}
 
         if proc.returncode != 0:
-            err_msg = strip_ansi(proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+            err_msg = strip_ansi(_combine_output(proc.stdout, proc.stderr)) or f"exit code {proc.returncode}"
             return {"ok": False, "mode": "dry_run", "error": f"Dry-run subprocess failed: {err_msg}"}
 
         try:
@@ -1667,14 +1879,8 @@ def _run_mpv_headless(options: dict[str, Any]) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="mpv_headless_") as tmp_dir:
         sock_path = os.path.join(tmp_dir, "mpv-headless.sock")
         flag_dir = os.path.join(tmp_dir, "flags")
-        xdg_data = os.path.join(tmp_dir, "xdg_data")
         os.makedirs(flag_dir, exist_ok=True)
-        os.makedirs(xdg_data, exist_ok=True)
-
-        env = _repo_env()
-        env["XDG_DATA_HOME"] = xdg_data
-        env["HOME"] = tmp_dir
-        env["XDG_RUNTIME_DIR"] = tmp_dir
+        env, xdg_data = _isolated_env(tmp_dir)
 
         cmd = [
             mpv_bin,

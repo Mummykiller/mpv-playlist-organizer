@@ -3,7 +3,7 @@
  */
 
 import { debouncedSyncToNativeHostFile } from "../background/core_services.js";
-import { findM3u8InUrl } from "../background/handlers/m3u8_scanner.js";
+import { findM3u8InUrl, unregisterActiveScannerWindow } from "../background/handlers/m3u8_scanner.js";
 import { clearResumeTimeThrottle } from "../background/handlers/playback.js";
 import { createHandler } from "../background/handler_factory.js";
 import { broadcastPlaylistState, broadcastItemUpdate, isFolderActive } from "../background/ui_broadcaster.js";
@@ -12,7 +12,7 @@ import { isYouTubeUrl, normalizeYouTubeUrl, promptUserConfirmation } from "./com
 import { nativeLink } from "./nativeLink.js";
 import { storage } from "../background/storage_instance.js";
 import { playbackManager } from "../background/playback_manager.js";
-import { processPlaylistItem } from "./item_processor.js";
+import { processPlaylist, processPlaylistItem } from "./item_processor.js";
 
 // Keep track of URLs currently being processed to avoid concurrent duplicates
 const scrapingInProgress = new Set();
@@ -48,6 +48,8 @@ export async function handleUpdateItemTitle(req) {
 
 	if (!outcome.found) return { success: false };
 	if (outcome.updated) {
+		debouncedSyncToNativeHostFile(outcome.actualFolderId, false);
+
 		// Surgical update for all UIs (instantly updates the single line)
 		broadcastItemUpdate(outcome.actualFolderId, itemId, { title: newTitle });
 
@@ -298,6 +300,9 @@ async function _scrapeAndAddUrl(
 			if (scanResult?.scannerTab?.windowId) {
 				chrome.windows.remove(scanResult.scannerTab.windowId).catch(() => {});
 			}
+			if (scanResult?.scannerTab?.id) {
+				unregisterActiveScannerWindow(scanResult.scannerTab.id).catch(() => {});
+			}
 		}
 	}
 }
@@ -329,7 +334,8 @@ export async function handleAdd(request, sender) {
 	}
 
 	const urlToProcess = request.data?.url || tab?.url;
-	if (urlToProcess && scrapingInProgress.has(urlToProcess)) {
+	const normalizedDedupKey = urlToProcess ? normalizeYouTubeUrl(urlToProcess) : null;
+	if (normalizedDedupKey && scrapingInProgress.has(normalizedDedupKey)) {
 		return { success: true, message: "Scraping already in progress." };
 	}
 
@@ -339,7 +345,8 @@ export async function handleAdd(request, sender) {
 
 	// Case 1: We already have URL and Title (Manual or simple direct add)
 	if (request.data?.url && request.data?.title) {
-		scrapingInProgress.add(request.data.url);
+		const key = normalizeYouTubeUrl(request.data.url);
+		scrapingInProgress.add(key);
 		try {
 			return await addUrlToFolder(
 				folderId,
@@ -350,14 +357,15 @@ export async function handleAdd(request, sender) {
 				isAutoAdd
 			);
 		} finally {
-			scrapingInProgress.delete(request.data.url);
+			scrapingInProgress.delete(key);
 		}
 	} 
 	
 	// Case 2: We have a URL but no title, and it's marked as a stream URL (Bypass Scanner)
 	// This is the specific path used by Auto-Add to avoid opening scanner windows.
 	if (isStreamUrl && request.data?.url) {
-		scrapingInProgress.add(request.data.url);
+		const key = normalizeYouTubeUrl(request.data.url);
+		scrapingInProgress.add(key);
 		try {
 			// Just use the page title or URL as title
 			const title = tab?.title || request.data.url;
@@ -370,7 +378,7 @@ export async function handleAdd(request, sender) {
 				isAutoAdd
 			);
 		} finally {
-			scrapingInProgress.delete(request.data.url);
+			scrapingInProgress.delete(key);
 		}
 	}
 
@@ -379,11 +387,12 @@ export async function handleAdd(request, sender) {
 	if (!urlToScan) {
 		return { success: false, error: "Cannot scrape this page. URL missing." };
 	}
-	scrapingInProgress.add(urlToScan);
+	const scanKey = normalizeYouTubeUrl(urlToScan);
+	scrapingInProgress.add(scanKey);
 	try {
 		return await _scrapeAndAddUrl(folderId, urlToScan, tab, sender, false, isAutoAdd);
 	} finally {
-		scrapingInProgress.delete(urlToScan);
+		scrapingInProgress.delete(scanKey);
 	}
 }
 
@@ -459,24 +468,62 @@ export const handleRemoveItem = createHandler(async (context) => {
 
 export const handleSetPlaylistOrder = createHandler(async (context) => {
 	const { request, folderId, data } = context;
-	const { order } = request.data;
+	const rawOrder = request.data?.order;
+	if (!Array.isArray(rawOrder)) {
+		return { success: false, error: "Invalid playlist order." };
+	}
 	const actualFolderId = Object.keys(data.folders).find(
 		(id) => id.toLowerCase() === folderId.toLowerCase()
 	);
 
 	if (!actualFolderId || !data.folders[actualFolderId]) return { success: false };
 
+	const existingById = new Map(
+		(data.folders[actualFolderId].playlist || []).map((item) => [item.id, item]),
+	);
+
+	const mergedOrder = [];
+	for (const rawItem of rawOrder) {
+		const processed = processPlaylist([rawItem])[0];
+		if (!processed) continue;
+		const existingItem = existingById.get(processed.id);
+		if (existingItem) {
+			const incomingHasTs = typeof rawItem?.lastModified === "number";
+			const existingTs = typeof existingItem.lastModified === "number" ? existingItem.lastModified : 0;
+			const incomingTs = incomingHasTs ? rawItem.lastModified : 0;
+			if (!incomingHasTs || existingTs > incomingTs) {
+				mergedOrder.push({
+					...processed,
+					title: existingItem.title || processed.title,
+					resumeTime: existingItem.resumeTime ?? processed.resumeTime,
+					watched: existingItem.watched ?? processed.watched,
+					markedAsWatched: existingItem.markedAsWatched ?? processed.markedAsWatched,
+					currentlyPlaying: existingItem.currentlyPlaying ?? processed.currentlyPlaying,
+					lastModified: Math.max(existingTs, incomingTs) || existingItem.lastModified || processed.lastModified,
+				});
+			} else {
+				mergedOrder.push({
+					...processed,
+					currentlyPlaying: existingItem.currentlyPlaying ?? processed.currentlyPlaying,
+				});
+			}
+		} else {
+			mergedOrder.push(processed);
+		}
+	}
+
 	context.folderId = actualFolderId;
-	data.folders[actualFolderId].playlist = order;
+	data.folders[actualFolderId].playlist = mergedOrder;
 	
 	return { success: true, folderId: actualFolderId };
 }, PLAYLIST_MUTATION_OPTIONS);
 
 export const handleGetSmartReorder = createHandler(async (context) => {
 	const { folderId, storage } = context;
+	await debouncedSyncToNativeHostFile(folderId, true);
 	const response = await nativeLink.getSmartReorder(folderId);
 	
-	if (response.success && response.playlist) {
+	if (response.success && Array.isArray(response.playlist)) {
 		return await storage.withLock(async () => {
 			// RE-FETCH FRESH DATA to avoid overwriting concurrent changes (e.g. from heartbeats or other tabs)
 			// while we were waiting for the Python reorder.
@@ -489,9 +536,40 @@ export const handleGetSmartReorder = createHandler(async (context) => {
 
 			if (actualFolderId && freshData.folders[actualFolderId]) {
 				context.folderId = actualFolderId;
-				freshData.folders[actualFolderId].playlist = response.playlist;
+				const freshPlaylist = freshData.folders[actualFolderId].playlist || [];
+				const freshById = new Map(freshPlaylist.map((item) => [item.id, item]));
+				const seenIds = new Set();
+				const mergedPlaylist = [];
+
+				for (const reorderedItem of response.playlist) {
+					if (!reorderedItem?.id || seenIds.has(reorderedItem.id)) continue;
+					const freshItem = freshById.get(reorderedItem.id);
+					if (!freshItem) continue; // Drop items concurrently deleted in browser storage
+					seenIds.add(reorderedItem.id);
+
+					const freshTs = typeof freshItem.lastModified === "number" ? freshItem.lastModified : 0;
+					const reorderedTs = typeof reorderedItem.lastModified === "number" ? reorderedItem.lastModified : 0;
+					if (freshTs >= reorderedTs) {
+						mergedPlaylist.push(freshItem);
+					} else {
+						mergedPlaylist.push({
+							...freshItem,
+							...reorderedItem,
+							currentlyPlaying: freshItem.currentlyPlaying,
+						});
+					}
+				}
+
+				// Append items concurrently added while Python reorder was in flight
+				for (const freshItem of freshPlaylist) {
+					if (!seenIds.has(freshItem.id)) {
+						mergedPlaylist.push(freshItem);
+					}
+				}
+
+				freshData.folders[actualFolderId].playlist = mergedPlaylist;
 				await storage.set(freshData, actualFolderId);
-				return { success: true, folderId: actualFolderId, playlist: response.playlist };
+				return { success: true, folderId: actualFolderId, playlist: mergedPlaylist };
 			}
 			return response;
 		});
@@ -505,12 +583,13 @@ export const handleGetSmartReorder = createHandler(async (context) => {
 });
 
 export async function handleAddFromContextMenu(folderId, urlToAdd, title, tab) {
-	if (scrapingInProgress.has(urlToAdd)) return { success: true };
-	scrapingInProgress.add(urlToAdd);
+	const dedupKey = normalizeYouTubeUrl(urlToAdd);
+	if (scrapingInProgress.has(dedupKey)) return { success: true };
+	scrapingInProgress.add(dedupKey);
 	try {
 		return await _scrapeAndAddUrl(folderId, urlToAdd, tab, null);
 	} finally {
-		scrapingInProgress.delete(urlToAdd);
+		scrapingInProgress.delete(dedupKey);
 	}
 }
 

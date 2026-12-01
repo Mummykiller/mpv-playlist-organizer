@@ -102,6 +102,7 @@ def generate_contract():
         ) as tmp_file:
             tmp_path = tmp_file.name
             tmp_file.write(js_content)
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target_path)
         tmp_path = None
     finally:

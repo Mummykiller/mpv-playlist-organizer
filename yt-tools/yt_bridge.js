@@ -5,6 +5,16 @@
 (function () {
   "use strict";
 
+  const EXCLUDED_YT_HOSTS = new Set([
+    "music.youtube.com",
+    "studio.youtube.com",
+    "accounts.youtube.com",
+    "tv.youtube.com"
+  ]);
+  if (EXCLUDED_YT_HOSTS.has(String(window.location.hostname || "").toLowerCase())) {
+    return;
+  }
+
   if (window.__shinkuYtBridgeLoaded) {
     return;
   }
@@ -15,16 +25,35 @@
   const TARGET_ORIGIN = window.location.origin;
   const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
   const VALID_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+  const ALLOWED_THUMBNAIL_HOSTS = new Set(["i.ytimg.com", "i9.ytimg.com"]);
+  const ALLOWED_VIDEO_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"]);
+  const MAX_THUMBNAIL_URL_LEN = 256;
+  const MAX_VIDEO_URL_LEN = 512;
+  const SAVE_CURRENT_VIDEO_TIMEOUT_MS = 800;
 
   function isValidVideoId(id) {
     return typeof id === "string" && VALID_VIDEO_ID_RE.test(id) && !FORBIDDEN_KEYS.has(id);
   }
 
-  function isSafeHttpUrl(value) {
-    if (typeof value !== "string" || !value) return false;
+  function isAllowedThumbnailUrl(value) {
+    if (typeof value !== "string" || !value || value.length > MAX_THUMBNAIL_URL_LEN) return false;
     try {
       const parsed = new URL(value);
-      return parsed.protocol === "http:" || parsed.protocol === "https:";
+      if (parsed.protocol !== "https:") return false;
+      if (parsed.username || parsed.password || parsed.port) return false;
+      return ALLOWED_THUMBNAIL_HOSTS.has(parsed.hostname.toLowerCase());
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function isAllowedYouTubeUrl(value) {
+    if (typeof value !== "string" || !value || value.length > MAX_VIDEO_URL_LEN) return false;
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== "https:") return false;
+      if (parsed.username || parsed.password || parsed.port) return false;
+      return ALLOWED_VIDEO_HOSTS.has(parsed.hostname.toLowerCase());
     } catch (_err) {
       return false;
     }
@@ -34,9 +63,11 @@
   let lastNavSignature = "";
   let initRetryTimer1 = null;
   let initRetryTimer2 = null;
-  let toolsEnabled = true;
+  let toolsEnabled = false;
   let mainContentAlive = false;
   let libraryWriteQueue = Promise.resolve();
+  let saveRequestCounter = 0;
+  const pendingSaveCurrentVideoRequests = new Map();
 
   function clearInitRetries() {
     if (initRetryTimer1 !== null) {
@@ -197,9 +228,32 @@
     }
   }
 
+  let initSettingsDone = false;
+
+  function settlePendingSaveCurrentVideo(saveRequestId, response) {
+    const pending = pendingSaveCurrentVideoRequests.get(saveRequestId);
+    if (!pending) return;
+    pendingSaveCurrentVideoRequests.delete(saveRequestId);
+    clearTimeout(pending.timer);
+    if (typeof pending.sendResponse === "function") {
+      try {
+        pending.sendResponse(response);
+      } catch (_err) {
+        console.debug("[Shinku YT Bridge] sendResponse skipped:", _err?.message || _err);
+      }
+    }
+  }
+
+  function clearPendingSaveCurrentVideoRequests() {
+    for (const [reqId] of [...pendingSaveCurrentVideoRequests.entries()]) {
+      settlePendingSaveCurrentVideo(reqId, { success: false, saved: false });
+    }
+  }
+
   function teardownInvalidatedBridge() {
     clearInitRetries();
     stopNavInterval();
+    clearPendingSaveCurrentVideoRequests();
     window.removeEventListener("message", onWindowMessage);
     window.removeEventListener("yt-navigate-finish", checkAndNotifyNavigation);
     window.removeEventListener("popstate", checkAndNotifyNavigation);
@@ -208,6 +262,9 @@
   function checkAndNotifyNavigation() {
     if (!isContextValid()) {
       teardownInvalidatedBridge();
+      return;
+    }
+    if (!toolsEnabled) {
       return;
     }
     const sig = getNavSignature();
@@ -229,7 +286,8 @@
   async function initSettings() {
     try {
       const result = await chrome.storage.local.get([SETTINGS_KEY, "shinkuYtToolsEnabled"]);
-      if (result.shinkuYtToolsEnabled === false) {
+      initSettingsDone = true;
+      if (result.shinkuYtToolsEnabled !== true) {
         toolsEnabled = false;
         clearInitRetries();
         stopNavInterval();
@@ -257,6 +315,7 @@
         if (toolsEnabled) postToMain("SHINKU__userSetting", cachedSettings);
       }, 600);
     } catch (_err) {
+      initSettingsDone = true;
       console.debug("[Shinku YT Bridge] initSettings skipped:", _err?.message || _err);
     }
   }
@@ -292,17 +351,19 @@
       ["title", 500],
       ["channel", 200],
       ["uploader", 200],
-      ["author", 200]
+      ["author", 200],
+      ["status", 64],
+      ["note", 2000]
     ];
     for (const [field, maxLen] of stringFields) {
       if (Object.prototype.hasOwnProperty.call(source, field) && typeof source[field] === "string") {
         clean[field] = source[field].slice(0, maxLen);
       }
     }
-    if (Object.prototype.hasOwnProperty.call(source, "thumbnail") && isSafeHttpUrl(source.thumbnail)) {
+    if (Object.prototype.hasOwnProperty.call(source, "thumbnail") && isAllowedThumbnailUrl(source.thumbnail)) {
       clean.thumbnail = source.thumbnail;
     }
-    if (Object.prototype.hasOwnProperty.call(source, "url") && isSafeHttpUrl(source.url)) {
+    if (Object.prototype.hasOwnProperty.call(source, "url") && isAllowedYouTubeUrl(source.url)) {
       clean.url = source.url;
     }
     for (const numField of ["currentTime", "duration"]) {
@@ -319,8 +380,10 @@
         clean.progress = prog;
       }
     }
-    if (Object.prototype.hasOwnProperty.call(source, "done") && typeof source.done === "boolean") {
-      clean.done = source.done;
+    for (const boolField of ["done", "pinned"]) {
+      if (Object.prototype.hasOwnProperty.call(source, boolField) && typeof source[boolField] === "boolean") {
+        clean[boolField] = source[boolField];
+      }
     }
     if (Object.prototype.hasOwnProperty.call(source, "doneAt")) {
       if (source.doneAt === null) {
@@ -332,7 +395,7 @@
         }
       }
     }
-    for (const tsField of ["updatedAt", "lastWatched", "timestamp"]) {
+    for (const tsField of ["addedAt", "updatedAt", "lastWatched", "timestamp"]) {
       if (Object.prototype.hasOwnProperty.call(source, tsField)) {
         const num = Number(source[tsField]);
         if (Number.isFinite(num) && num > 0) {
@@ -344,58 +407,75 @@
   }
 
   function handleSaveToLibrary(payload) {
-    if (!payload || typeof payload !== "object") {
-      return Promise.resolve();
+    if (!toolsEnabled || !payload || typeof payload !== "object") {
+      return Promise.resolve(false);
     }
     const videoId = payload.videoId;
     if (!isValidVideoId(videoId)) {
-      return Promise.resolve();
+      if (payload.saveRequestId) {
+        settlePendingSaveCurrentVideo(payload.saveRequestId, { success: false, saved: false });
+      }
+      return Promise.resolve(false);
     }
 
     const nextWrite = libraryWriteQueue.then(async () => {
+      let ok = false;
       try {
-        const result = await chrome.storage.local.get([LIBRARY_KEY]);
-        const library = normalizeLibraryObject(result[LIBRARY_KEY]);
-
+        let mutateMsg;
         if (payload.remove) {
-          delete library[videoId];
+          mutateMsg = {
+            action: "shinku_yt_library_mutate",
+            op: "save",
+            videoId,
+            remove: true
+          };
         } else {
           const entryData =
             payload.entry && typeof payload.entry === "object" && !Array.isArray(payload.entry)
               ? payload.entry
               : payload;
-          const existing =
-            Object.prototype.hasOwnProperty.call(library, videoId) &&
-            library[videoId] &&
-            typeof library[videoId] === "object"
-              ? library[videoId]
-              : {};
-          const sanitizedExisting = pickSanitizedEntryFields(existing);
           const sanitizedIncoming = pickSanitizedEntryFields(entryData);
-          library[videoId] = {
-            ...sanitizedExisting,
-            ...sanitizedIncoming,
-            id: videoId,
+          mutateMsg = {
+            action: "shinku_yt_library_mutate",
+            op: "save",
             videoId,
-            updatedAt: sanitizedIncoming.updatedAt || Date.now()
+            entry: {
+              ...sanitizedIncoming,
+              id: videoId,
+              videoId,
+              updatedAt: sanitizedIncoming.updatedAt || Date.now()
+            }
           };
         }
 
-        await chrome.storage.local.set({ [LIBRARY_KEY]: library });
-        if (payload.saveId) {
+        const resp = await chrome.runtime.sendMessage(mutateMsg);
+        ok = Boolean(resp && resp.success !== false);
+        if (ok && payload.saveId) {
           postToMain("SHINKU__saveToLibraryAck", { saveId: payload.saveId, videoId });
         }
       } catch (_err) {
         console.debug("[Shinku YT Bridge] handleSaveToLibrary failed:", _err?.message || _err);
       }
+      if (payload.saveRequestId) {
+        settlePendingSaveCurrentVideo(payload.saveRequestId, {
+          success: ok,
+          saved: ok,
+          videoId
+        });
+      }
+      return ok;
     });
     libraryWriteQueue = nextWrite.catch(() => {});
     return nextWrite;
   }
 
   async function handleRequestLibrary() {
+    if (!toolsEnabled) {
+      return;
+    }
     try {
       const result = await chrome.storage.local.get([LIBRARY_KEY]);
+      if (!toolsEnabled) return;
       const library = normalizeLibraryObject(result[LIBRARY_KEY]);
       postToMain("SHINKU__Library", library);
     } catch (_err) {
@@ -420,12 +500,17 @@
 
     if (msg.type === "SHINKU__saveToLibrary") {
       mainContentAlive = true;
+      if (!toolsEnabled) return;
       handleSaveToLibrary(msg.data || msg);
     } else if (msg.type === "SHINKU__requestLibrary") {
       mainContentAlive = true;
+      if (!toolsEnabled) return;
       handleRequestLibrary();
     } else if (msg.type === "SHINKU__requestSettings") {
       mainContentAlive = true;
+      if (!initSettingsDone) {
+        return;
+      }
       if (!toolsEnabled) {
         postToMain("SHINKU__toolsDisabled", {});
       } else if (cachedSettings) {
@@ -444,6 +529,7 @@
         return;
       }
       if (changes.shinkuYtToolsEnabled) {
+        initSettingsDone = true;
         if (changes.shinkuYtToolsEnabled.newValue) {
           toolsEnabled = true;
           startNavInterval();
@@ -452,6 +538,7 @@
           toolsEnabled = false;
           clearInitRetries();
           stopNavInterval();
+          clearPendingSaveCurrentVideoRequests();
           postToMain("SHINKU__toolsDisabled", {});
         }
       }
@@ -463,6 +550,7 @@
         }
       }
       if (changes[LIBRARY_KEY]) {
+        if (!toolsEnabled) return;
         const lib = normalizeLibraryObject(changes[LIBRARY_KEY].newValue);
         postToMain("SHINKU__updatingLibrary", lib);
       }
@@ -484,11 +572,17 @@
           }
           return false;
         }
-        window.postMessage({ type: "SHINKU__saveCurrentVideo" }, TARGET_ORIGIN);
-        if (typeof sendResponse === "function") {
-          sendResponse({ success: true, saved: true, videoId: currentVideoId });
-        }
-        return false;
+        const saveRequestId = `ctx_${++saveRequestCounter}_${Date.now()}`;
+        const timer = setTimeout(() => {
+          settlePendingSaveCurrentVideo(saveRequestId, {
+            success: false,
+            saved: false,
+            error: "Timeout waiting for content script save"
+          });
+        }, SAVE_CURRENT_VIDEO_TIMEOUT_MS);
+        pendingSaveCurrentVideoRequests.set(saveRequestId, { timer, sendResponse, videoId: currentVideoId });
+        postToMain("SHINKU__saveCurrentVideo", { saveRequestId });
+        return true;
       }
       return false;
     });
@@ -498,7 +592,6 @@
   lastNavSignature = getNavSignature();
   window.addEventListener("yt-navigate-finish", checkAndNotifyNavigation);
   window.addEventListener("popstate", checkAndNotifyNavigation);
-  startNavInterval();
 
   // Initialize settings and announce bridge readiness for MAIN-world handshake
   postToMain("SHINKU__bridgeReady", {});

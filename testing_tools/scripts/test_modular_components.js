@@ -367,17 +367,29 @@ async function testSecurityComponent() {
 	assert.strictEqual(SECURITY.isSafeUrl("file://127.0.0.1/etc/passwd", { allowLocal: true }), false);
 	assert.strictEqual(SECURITY.isSafeUrl("file:///home/user/video.mkv", { allowLocal: false }), false);
 
+	// Section 1.3 SSRF parity checks (Class E/broadcast, 192.0.0.0/24, 198.18.0.0/15, IPv4-compat IPv6, NAT64, 6to4, Teredo, 2001:db8::)
+	assert.strictEqual(SECURITY.isSafeUrl("udp://255.255.255.255:1234"), false);
+	assert.strictEqual(SECURITY.isSafeUrl("udp://240.0.0.1:1234"), false);
+	assert.strictEqual(SECURITY.isSafeUrl("udp://224.0.0.1:1234"), true);
+	assert.strictEqual(SECURITY.isSafeUrl("http://192.0.0.1/"), false);
+	assert.strictEqual(SECURITY.isSafeUrl("http://198.18.0.1/"), false);
+	assert.strictEqual(SECURITY.isSafeUrl("http://[::127.0.0.1]/"), false);
+	assert.strictEqual(SECURITY.isSafeUrl("http://[64:ff9b::127.0.0.1]/"), false);
+	assert.strictEqual(SECURITY.isSafeUrl("http://[2002:7f00:1::]/"), false);
+	assert.strictEqual(SECURITY.isSafeUrl("http://[2001:db8::1]/"), false);
+	assert.strictEqual(SECURITY.isSafeUrl("http://[2001:0::1]/"), false);
+
 	assert.strictEqual(SECURITY.isSafeWebUrl("https://youtube.com/watch?v=abc"), true);
 	assert.strictEqual(SECURITY.isSafeWebUrl("http://127.0.0.1"), false);
 	assert.strictEqual(SECURITY.isSafeWebUrl("file:///home/user/video.mkv"), false);
 
-	// Prototype pollution guard in commUtils.normalizeKeys
+	// Prototype pollution guard in commUtils.normalizeKeys (aligned with StorageManager._validateData)
 	const rawPayload = JSON.parse('{"snake_key": 1, "__proto__": {"polluted": true}, "constructor": "bad", "prototype": "bad"}');
 	const normPayload = MPV.normalizeKeys(rawPayload);
 	assert.strictEqual(normPayload.snakeKey, 1);
 	assert.strictEqual(Object.prototype.hasOwnProperty.call(normPayload, "__proto__"), false);
-	assert.strictEqual(normPayload.constructor, "bad");
-	assert.strictEqual(normPayload.prototype, "bad");
+	assert.strictEqual(Object.prototype.hasOwnProperty.call(normPayload, "constructor"), false);
+	assert.strictEqual(Object.prototype.hasOwnProperty.call(normPayload, "prototype"), false);
 	assert.strictEqual(({}).polluted, undefined);
 
 	// Native bridge URL pre-validation for non-HTTP schemes with SSRF targets
@@ -429,8 +441,14 @@ function testPlaybackStateManager() {
 		lastStatus = state.status;
 	});
 
-	manager.update({ isRunning: true, isPaused: false, isIdle: false, isClosing: false });
+	manager.update({ isRunning: true, isPaused: false, isIdle: false, isClosing: false, folderId: "FolderA", lastPlayedId: "ep1" });
 	assert.strictEqual(lastStatus, "playing");
+	assert.strictEqual(manager.state.lastPlayedId, "ep1");
+
+	// Switching folder without a new lastPlayedId must clear stale lastPlayedId
+	manager.update({ folderId: "FolderB" });
+	assert.strictEqual(manager.state.folderId, "FolderB");
+	assert.strictEqual(manager.state.lastPlayedId, null, "Switching folders must clear stale lastPlayedId");
 
 	manager.update({ isPaused: true });
 	assert.strictEqual(lastStatus, "paused");

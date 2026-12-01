@@ -1,5 +1,86 @@
 // popup/settings_ui.js
-// Extracted view mode, favorites, category filtering, search, and keybind recording for OptionsManager.
+// Extracted view mode, favorites, category filtering, search, clamping, and keybind recording for OptionsManager.
+
+export const NUMERIC_PREF_CONSTRAINTS = {
+	autoAddInactivityTimeout: { min: 5, max: 3600, fallback: 30 },
+	cacheSecs: { min: 10, max: 86400, fallback: 500 },
+	demuxerReadaheadSecs: { min: 10, max: 86400, fallback: 500 },
+	ytdlpConcurrentFragments: { min: 1, max: 16, fallback: 4 },
+	reconnectDelay: { min: 1, max: 30, fallback: 4 },
+	popupWidth: { min: 400, max: 780, fallback: 600 },
+	anilistImageHeight: { min: 40, max: 200, fallback: 126 },
+	streamScannerTimeout: { min: 10, max: 300, fallback: 60 },
+};
+
+export function clampNumericPreference(key, rawValue, fallbackOverride = undefined) {
+	const spec = NUMERIC_PREF_CONSTRAINTS[key];
+	if (!spec) return rawValue;
+	const fallbackNum =
+		fallbackOverride !== undefined &&
+		fallbackOverride !== "" &&
+		fallbackOverride !== null &&
+		Number.isFinite(Number(fallbackOverride))
+			? Math.min(spec.max, Math.max(spec.min, Number(fallbackOverride)))
+			: spec.fallback;
+	if (rawValue === "" || rawValue === null || rawValue === undefined) {
+		return fallbackNum;
+	}
+	const num = Number(rawValue);
+	if (!Number.isFinite(num)) {
+		return spec.fallback;
+	}
+	return Math.min(spec.max, Math.max(spec.min, num));
+}
+
+export function createFlushableDebounce(func, wait) {
+	let timeout = null;
+	let pendingArgs = null;
+
+	const debounced = function (...args) {
+		pendingArgs = args;
+		if (timeout !== null) {
+			clearTimeout(timeout);
+		}
+		timeout = setTimeout(() => {
+			const callArgs = pendingArgs;
+			timeout = null;
+			pendingArgs = null;
+			func.apply(this, callArgs || []);
+		}, wait);
+	};
+
+	debounced.cancel = () => {
+		if (timeout !== null) {
+			clearTimeout(timeout);
+			timeout = null;
+		}
+		pendingArgs = null;
+	};
+
+	debounced.flush = function () {
+		if (timeout !== null) {
+			const callArgs = pendingArgs;
+			clearTimeout(timeout);
+			timeout = null;
+			pendingArgs = null;
+			return func.apply(this, callArgs || []);
+		}
+		return undefined;
+	};
+
+	debounced.isPending = () => timeout !== null;
+
+	return debounced;
+}
+
+export function reapplyActiveFilter(ctx) {
+	const searchInput = document.getElementById("settings-search-input");
+	if (searchInput && searchInput.value.trim()) {
+		handleSettingsSearch(ctx, searchInput.value);
+	} else {
+		applyCategoryFilter(ctx, ctx.currentCategory);
+	}
+}
 
 export function setSettingsMode(ctx, mode) {
 	ctx.currentMode = mode === "advanced" ? "advanced" : "simple";
@@ -469,7 +550,11 @@ export function startRecording(ctx, btn, input) {
 		const comboStr = combo.join("+");
 		input.value = comboStr;
 		stopRecording(ctx);
-		ctx.debouncedSaveAllPreferences();
+		if (typeof ctx.saveAllPreferences === "function") {
+			ctx.saveAllPreferences();
+		} else {
+			ctx.debouncedSaveAllPreferences();
+		}
 	};
 
 	window.addEventListener("keydown", ctx.keyHandler, true);

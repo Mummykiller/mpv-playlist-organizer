@@ -10,6 +10,7 @@
     "../mpv-playlist-organizer-release",
     "../.git",
     "../__pycache__",
+    "../.venv",
     "../mcp_server/.venv"
   ],
   "extraPaths": [

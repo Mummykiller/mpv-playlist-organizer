@@ -90,85 +90,113 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			
 			const storageKeys = Array.from(domains).map(d => `mpv_meta_cache_${d.replace(/[^a-zA-Z0-9.-]/g, "_")}`);
 			
-			chrome.storage.local.get(storageKeys, (cacheData) => {
-				if (renderGen !== this._renderGeneration || !this.controller.checkContext()) return;
-				const oldItemCount =
-					this.fullContainer.querySelectorAll(".list-item").length;
-				const scrollPosition = this.fullContainer.scrollTop;
+			try {
+				chrome.storage.local.get(storageKeys, (cacheData) => {
+					if (chrome.runtime?.lastError) {
+						console.debug(
+							"[PlaylistUI] storage.local.get error:",
+							chrome.runtime.lastError.message,
+						);
+						return;
+					}
+					if (
+						renderGen !== this._renderGeneration ||
+						this._isDestroyed ||
+						!this.controller.checkContext()
+					)
+						return;
+					const safeCacheData = cacheData || {};
+					const oldItemCount =
+						this.fullContainer.querySelectorAll(".list-item").length;
+					const scrollPosition = this.fullContainer.scrollTop;
 
-				// Clear container efficiently
-				while (this.fullContainer.firstChild) {
-					this.fullContainer.removeChild(this.fullContainer.lastChild);
-				}
+					// Clear container efficiently
+					while (this.fullContainer.firstChild) {
+						this.fullContainer.removeChild(this.fullContainer.lastChild);
+					}
 
-				this._renderQuickActions();
+					this._renderQuickActions();
 
-				if (effectivePlaylist && effectivePlaylist.length > 0) {
-					const highlightEnabled =
-						this.controller.state.state.settings?.enableActiveItemHighlight ??
-						true;
-					const showWatchedGUI =
-						this.controller.state.state.settings?.showWatchedStatusGui ?? true;
+					if (effectivePlaylist && effectivePlaylist.length > 0) {
+						const highlightEnabled =
+							this.controller.state.state.settings?.enableActiveItemHighlight ??
+							true;
+						const showWatchedGUI =
+							this.controller.state.state.settings?.showWatchedStatusGui ?? true;
 
-					const fragment = document.createDocumentFragment();
+						const fragment = document.createDocumentFragment();
 
-					effectivePlaylist.forEach((item, index) => {
-						// LAYER 0: ENRICH FROM CACHE INSTANTLY
-						if (!item.title || item.title === item.url) {
-							try {
-								const domain = new URL(item.url).hostname;
-								const storageKey = `mpv_meta_cache_${domain.replace(/[^a-zA-Z0-9.-]/g, "_")}`;
-								const shard = cacheData[storageKey];
-								if (shard && shard[item.url]) {
-									const cached = shard[item.url];
-									item.title = cached.title || item.title;
-									// Optionally pull headers/covers if we add them to UI later
+						effectivePlaylist.forEach((item, index) => {
+							// LAYER 0: ENRICH FROM CACHE INSTANTLY
+							if (!item.title || item.title === item.url) {
+								try {
+									const domain = new URL(item.url).hostname;
+									const storageKey = `mpv_meta_cache_${domain.replace(/[^a-zA-Z0-9.-]/g, "_")}`;
+									const shard = safeCacheData[storageKey];
+									if (shard && shard[item.url]) {
+										const cached = shard[item.url];
+										item.title = cached.title || item.title;
+										// Optionally pull headers/covers if we add them to UI later
+									}
+								} catch (e) {
+									console.debug(
+										"[PlaylistUI] Failed to parse URL for cache lookup:",
+										e,
+									);
 								}
-							} catch(e) {
-								console.debug("[PlaylistUI] Failed to parse URL for cache lookup:", e);
 							}
-						}
 
-						const itemDiv = MPV.domUtils.createPlaylistItemElement(item, index, {
-							highlightEnabled,
-							lastPlayedId,
-							isActive: isFolderActive,
-							showCopyButton: !!this.controller.state.state.settings.showCopyTitleButton,
-							showWatchedGui: showWatchedGUI,
-							setUrlTitle: true,
-							checkboxBeforeTitle: true,
-							onWatchedToggle: (id, checked) => {
-								this.controller.handleWatchedToggle(id, checked);
-							},
+							const itemDiv = MPV.domUtils.createPlaylistItemElement(
+								item,
+								index,
+								{
+									highlightEnabled,
+									lastPlayedId,
+									isActive: isFolderActive,
+									showCopyButton:
+										!!this.controller.state.state.settings.showCopyTitleButton,
+									showWatchedGui: showWatchedGUI,
+									setUrlTitle: true,
+									checkboxBeforeTitle: true,
+									onWatchedToggle: (id, checked) => {
+										this.controller.handleWatchedToggle(id, checked);
+									},
+								},
+							);
+
+							fragment.appendChild(itemDiv);
 						});
 
-						fragment.appendChild(itemDiv);
-					});
+						this.fullContainer.appendChild(fragment);
+					} else {
+						const placeholder = document.createElement("p");
+						placeholder.id = "playlist-placeholder";
+						placeholder.textContent = "Playlist is empty.";
+						this.fullContainer.appendChild(placeholder);
+					}
 
-					this.fullContainer.appendChild(fragment);
-				} else {
-					const placeholder = document.createElement("p");
-					placeholder.id = "playlist-placeholder";
-					placeholder.textContent = "Playlist is empty.";
-					this.fullContainer.appendChild(placeholder);
-				}
-
-				const newItemCount = effectivePlaylist ? effectivePlaylist.length : 0;
-				if (
-					newItemCount > oldItemCount &&
-					this.fullContainer.scrollHeight > this.fullContainer.clientHeight
-				) {
-					this.fullContainer.scrollTop = this.fullContainer.scrollHeight;
-				} else if (isFolderActive && lastPlayedId) {
-					const activeItem = this.fullContainer.querySelector(".active-item");
-					if (activeItem)
-						activeItem.scrollIntoView({ behavior: "smooth", block: "center" });
-					else this.fullContainer.scrollTop = scrollPosition;
-				} else {
-					this.fullContainer.scrollTop = scrollPosition;
-				}
-				this.controller.updateAddButtonState();
-			});
+					const newItemCount = effectivePlaylist ? effectivePlaylist.length : 0;
+					if (
+						newItemCount > oldItemCount &&
+						this.fullContainer.scrollHeight > this.fullContainer.clientHeight
+					) {
+						this.fullContainer.scrollTop = this.fullContainer.scrollHeight;
+					} else if (isFolderActive && lastPlayedId) {
+						const activeItem = this.fullContainer.querySelector(".active-item");
+						if (activeItem)
+							activeItem.scrollIntoView({ behavior: "smooth", block: "center" });
+						else this.fullContainer.scrollTop = scrollPosition;
+					} else {
+						this.fullContainer.scrollTop = scrollPosition;
+					}
+					this.controller.updateAddButtonState();
+				});
+			} catch (e) {
+				console.debug(
+					"[PlaylistUI] storage.local.get failed:",
+					e?.message || e,
+				);
+			}
 		}
 
 		_renderQuickActions() {
@@ -220,10 +248,11 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 					btn.oncontextmenu = (e) => {
 						e.preventDefault();
 						e.stopPropagation();
-						
+
 						// ENFORCE MUTUAL EXCLUSIVITY
 						this.isSelectionModeActive = false;
 						this.isLiveReorderModeActive = false;
+						this.cancelPendingLiveReorder();
 						this.isSmartSyncPending = false;
 						this.isPickStartModeActive = !this.isPickStartModeActive;
 						this._refreshQuickActionsBar();
@@ -245,6 +274,9 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 						this.isSelectionModeActive = false;
 						this.isSmartSyncPending = false;
 						this.isLiveReorderModeActive = !this.isLiveReorderModeActive;
+						if (!this.isLiveReorderModeActive) {
+							this.cancelPendingLiveReorder();
+						}
 						this._refreshQuickActionsBar();
 					};
 
@@ -262,10 +294,11 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 					btn.classList.add("btn-disconnected-toggle");
 					btn.onclick = (e) => {
 						e.stopPropagation();
-						
+
 						// ENFORCE MUTUAL EXCLUSIVITY
 						this.isPickStartModeActive = false;
 						this.isLiveReorderModeActive = false;
+						this.cancelPendingLiveReorder();
 						this.isSmartSyncPending = false;
 						this.isSelectionModeActive = !this.isSelectionModeActive;
 						this._refreshQuickActionsBar();
@@ -274,6 +307,21 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				bar.appendChild(btn);
 			});
 
+			this._refreshQuickActionsBar();
+		}
+
+		cancelPendingLiveReorder() {
+			if (this.reorderDebounceTimer) {
+				clearTimeout(this.reorderDebounceTimer);
+				this.reorderDebounceTimer = null;
+			}
+		}
+
+		resetInteractiveModes() {
+			this.cancelPendingLiveReorder();
+			this.isPickStartModeActive = false;
+			this.isSelectionModeActive = false;
+			this.isSmartSyncPending = false;
 			this._refreshQuickActionsBar();
 		}
 
@@ -302,14 +350,17 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			buttons.forEach(btn => {
 				if (btn.id === "btn-osc-quick-a") {
 					btn.classList.toggle("active", this.isPickStartModeActive);
+					btn.classList.toggle("pick-start-mode-active", this.isPickStartModeActive);
 				} else if (btn.id === "btn-osc-quick-c") {
 					btn.classList.toggle("active", this.isLiveReorderModeActive);
+					btn.classList.toggle("live-reorder-active", this.isLiveReorderModeActive);
 					btn.classList.toggle("smart-sync-pending", this.isSmartSyncPending);
 					btn.title = this.isSmartSyncPending
 						? "Right-click again to sync MPV playlist"
 						: "Live Reorder: Mirror changes to MPV | Right-click: Smart Reorder";
 				} else if (btn.classList.contains("btn-disconnected-toggle")) {
 					btn.classList.toggle("active", this.isSelectionModeActive);
+					btn.classList.toggle("selection-mode-active", this.isSelectionModeActive);
 				}
 			});
 		}
@@ -352,14 +403,31 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				return;
 			const handleFolderChange = (newFolderId) => {
 				if (!this.controller.checkContext()) return;
-				this.isSmartSyncPending = false;
+				this.resetInteractiveModes();
 				this.folderSelect.value = newFolderId;
 				this.compactFolderSelect.value = newFolderId;
 
-				chrome.runtime.sendMessage({
-					action: "set_last_folder_id",
-					folderId: newFolderId,
-				});
+				try {
+					chrome.runtime.sendMessage(
+						{
+							action: "set_last_folder_id",
+							folderId: newFolderId,
+						},
+						() => {
+							if (chrome.runtime?.lastError) {
+								console.debug(
+									"[PlaylistUI] set_last_folder_id error:",
+									chrome.runtime.lastError.message,
+								);
+							}
+						},
+					);
+				} catch (e) {
+					console.debug(
+						"[PlaylistUI] set_last_folder_id failed:",
+						e?.message || e,
+					);
+				}
 				this.controller.refreshPlaylist();
 			};
 			this.folderSelect.addEventListener("change", () =>
@@ -416,6 +484,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 					const folderId = this.folderSelect.value;
 
 					if (!isNaN(index)) {
+						this.cancelPendingLiveReorder();
 						// Optimistic UI update: fade out immediately
 						listItem.classList.add("removing");
 
@@ -560,17 +629,29 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 
 				// If Live Reorder mode is active, also sync to MPV with a 2s debounce
 				if (this.isLiveReorderModeActive) {
-					if (this.reorderDebounceTimer) clearTimeout(this.reorderDebounceTimer);
-					
+					this.cancelPendingLiveReorder();
+
 					this.reorderDebounceTimer = setTimeout(() => {
 						this.reorderDebounceTimer = null;
-						if (this._isDestroyed || !this.controller.checkContext()) return;
-						const itemIds = newOrder.map(item => item.id);
-						this.controller.sendCommandToBackground("reorder_live", folderId, {
-							new_order: itemIds
-						}).catch((err) => {
-							this.controller.addLogEntry({ text: "[UI]: Live reorder sync failed: " + err.message, type: "error" });
-						});
+						if (
+							this._isDestroyed ||
+							!this.isLiveReorderModeActive ||
+							!this.controller.checkContext() ||
+							this.folderSelect?.value !== folderId
+						) {
+							return;
+						}
+						const itemIds = newOrder.map((item) => item.id);
+						this.controller
+							.sendCommandToBackground("reorder_live", folderId, {
+								new_order: itemIds,
+							})
+							.catch((err) => {
+								this.controller.addLogEntry({
+									text: "[UI]: Live reorder sync failed: " + err.message,
+									type: "error",
+								});
+							});
 					}, 2000);
 				}
 			});
@@ -601,10 +682,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		destroy() {
 			this._isDestroyed = true;
 			this._renderGeneration++;
-			if (this.reorderDebounceTimer) {
-				clearTimeout(this.reorderDebounceTimer);
-				this.reorderDebounceTimer = null;
-			}
+			this.cancelPendingLiveReorder();
 			for (const id of this._transientTimers) {
 				clearTimeout(id);
 			}

@@ -30,6 +30,8 @@ const GROUP_FALLBACK_TITLES = {
 };
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const ALLOWED_THUMBNAIL_HOSTS = new Set(["i.ytimg.com", "i9.ytimg.com"]);
+const MAX_THUMBNAIL_URL_LEN = 256;
 
 function isYouTubeUrl(urlStr) {
 	if (!urlStr || typeof urlStr !== "string") return false;
@@ -37,7 +39,7 @@ function isYouTubeUrl(urlStr) {
 		const parsed = new URL(urlStr);
 		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
 		const host = parsed.hostname.toLowerCase();
-		return host === "youtube.com" || host.endsWith(".youtube.com");
+		return host === "youtube.com" || host === "www.youtube.com" || host === "m.youtube.com";
 	} catch {
 		return false;
 	}
@@ -54,11 +56,13 @@ function formatTime(seconds) {
 	return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-function isSafeHttpUrl(url) {
-	if (typeof url !== "string" || !url) return false;
+function isAllowedYouTubeThumbnailUrl(url) {
+	if (typeof url !== "string" || !url || url.length > MAX_THUMBNAIL_URL_LEN) return false;
 	try {
 		const parsed = new URL(url);
-		return parsed.protocol === "https:" || parsed.protocol === "http:";
+		if (parsed.protocol !== "https:") return false;
+		if (parsed.username || parsed.password || parsed.port) return false;
+		return ALLOWED_THUMBNAIL_HOSTS.has(parsed.hostname.toLowerCase());
 	} catch {
 		return false;
 	}
@@ -229,6 +233,14 @@ export function createYouTubeToolsManager(ctx = {}) {
 	let settingsWriteQueue = Promise.resolve();
 	let libraryWriteQueue = Promise.resolve();
 	const selectedDoneIds = new Set();
+	const pendingTextFlushes = new Set();
+	let flushListenersBound = false;
+
+	function flushPendingTextWrites() {
+		for (const flushFn of [...pendingTextFlushes]) {
+			flushFn();
+		}
+	}
 
 	function getMergedSettings(stored) {
 		const defaults =
@@ -350,35 +362,24 @@ export function createYouTubeToolsManager(ctx = {}) {
 	}
 
 	function removeLibraryItems(videoIds, successMessage) {
-		const idSet = new Set(Array.from(videoIds, (id) => String(id)));
+		const idSet = new Set(
+			Array.from(videoIds, (id) => String(id)).filter((id) => id && !FORBIDDEN_KEYS.has(id))
+		);
 		if (idSet.size === 0) return Promise.resolve();
 
 		const nextTask = libraryWriteQueue.then(async () => {
 			try {
-				const data = await chrome.storage.local.get(["shinkuLibrary"]);
-				const raw = data.shinkuLibrary;
-				let updated;
-				if (Array.isArray(raw)) {
-					updated = raw.filter((item) => !idSet.has(String(item?.id || item?.videoId)));
-				} else if (raw && typeof raw === "object") {
-					updated = { ...raw };
-					for (const id of idSet) {
-						if (!FORBIDDEN_KEYS.has(id)) {
-							delete updated[id];
-						}
-					}
-					for (const [k, v] of Object.entries(updated)) {
-						if (!FORBIDDEN_KEYS.has(k) && v && typeof v === "object" && idSet.has(String(v.id || v.videoId))) {
-							delete updated[k];
-						}
-					}
-				} else {
-					return;
+				const response = await chrome.runtime.sendMessage({
+					action: "shinku_yt_library_mutate",
+					op: "delete",
+					videoIds: [...idSet],
+				});
+				if (!response || response.success === false) {
+					throw new Error(response?.error || "Failed to remove video from YouTube Library.");
 				}
 				for (const id of idSet) {
 					selectedDoneIds.delete(id);
 				}
-				await chrome.storage.local.set({ shinkuLibrary: updated });
 				showStatus?.(successMessage || `Removed ${idSet.size} video${idSet.size === 1 ? "" : "s"} from YouTube Library.`);
 			} catch (err) {
 				showStatus?.(`Failed to remove video: ${err.message}`, true);
@@ -442,7 +443,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 
 		const thumbWrap = document.createElement("div");
 		thumbWrap.className = "yt-lib-thumb-wrap";
-		const thumbUrl = isSafeHttpUrl(item.thumbnail)
+		const thumbUrl = isAllowedYouTubeThumbnailUrl(item.thumbnail)
 			? item.thumbnail
 			: `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/mqdefault.jpg`;
 		const img = document.createElement("img");
@@ -947,12 +948,22 @@ export function createYouTubeToolsManager(ctx = {}) {
 					const currentVal = getSettingValue(group.groupId, key);
 					input.value = currentVal !== undefined ? String(currentVal) : "";
 					let textDebounceTimer = null;
+					const flushTextInput = () => {
+						if (textDebounceTimer !== null) {
+							clearTimeout(textDebounceTimer);
+							textDebounceTimer = null;
+							pendingTextFlushes.delete(flushTextInput);
+							saveSetting(group.groupId, key, input.value);
+						}
+					};
 					input.addEventListener("input", () => {
 						if (textDebounceTimer !== null) {
 							clearTimeout(textDebounceTimer);
 						}
+						pendingTextFlushes.add(flushTextInput);
 						textDebounceTimer = setTimeout(() => {
 							textDebounceTimer = null;
+							pendingTextFlushes.delete(flushTextInput);
 							saveSetting(group.groupId, key, input.value);
 						}, 200);
 					});
@@ -961,6 +972,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 							clearTimeout(textDebounceTimer);
 							textDebounceTimer = null;
 						}
+						pendingTextFlushes.delete(flushTextInput);
 						saveSetting(group.groupId, key, input.value);
 					});
 					controlEl = input;
@@ -1009,6 +1021,15 @@ export function createYouTubeToolsManager(ctx = {}) {
 	}
 
 	async function initialize() {
+		if (!flushListenersBound) {
+			flushListenersBound = true;
+			window.addEventListener("pagehide", flushPendingTextWrites);
+			document.addEventListener("visibilitychange", () => {
+				if (document.visibilityState === "hidden") {
+					flushPendingTextWrites();
+				}
+			});
+		}
 		tabButtons.forEach((btn) => {
 			btn.addEventListener("click", () => {
 				userSwitchedExtTab = true;
@@ -1116,6 +1137,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 		initialize,
 		switchExtTab,
 		switchSubview,
+		flushPendingTextWrites,
 		getActiveExtTab: () => activeExtTab,
 	};
 }

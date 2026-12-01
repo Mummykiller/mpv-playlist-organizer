@@ -1,6 +1,7 @@
 import fnmatch
 import os
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -16,6 +17,9 @@ IGNORE_PATTERNS = (
     "__pycache__",
     "*.pyc",
     "*.pyo",
+    "*.pyd",
+    "*$py.class",
+    "*.lock",
     ".pytest_cache",
     ".ruff_cache",
     "mpv-playlist-organizer-release",
@@ -51,12 +55,52 @@ IGNORE_PATTERNS = (
     "flags",
 )
 
+_NON_EXECUTABLE_EXTS = (
+    ".js",
+    ".json",
+    ".css",
+    ".html",
+    ".png",
+    ".svg",
+    ".ico",
+    ".md",
+    ".txt",
+    ".lua",
+)
 
-def create_release():
+
+def _normalize_release_permissions(release_dir: str) -> None:
+    """Normalizes directory permissions to 0o755 and file permissions to 0o644 (0o755 for executables)."""
+    if os.name == "nt":
+        return
+    os.chmod(release_dir, 0o755)
+    for current_root, dirs, files in os.walk(release_dir):
+        for dname in dirs:
+            dpath = os.path.join(current_root, dname)
+            if not os.path.islink(dpath):
+                os.chmod(dpath, 0o755)
+        for fname in files:
+            fpath = os.path.join(current_root, fname)
+            if os.path.islink(fpath):
+                continue
+            st = os.stat(fpath)
+            is_exec = not fname.lower().endswith(_NON_EXECUTABLE_EXTS) and (
+                fname.endswith(".sh") or bool(st.st_mode & stat.S_IXUSR)
+            )
+            os.chmod(fpath, 0o755 if is_exec else 0o644)
+
+
+def create_release(root_dir=None, release_dir=None):
     """Build transpiled JS modules and package a clean release directory."""
     # Assuming script is in <root>/testing_tools/
-    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    release_dir = os.path.join(root_dir, "mpv-playlist-organizer-release")
+    if root_dir is None:
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    else:
+        root_dir = os.path.abspath(root_dir)
+    if release_dir is None:
+        release_dir = os.path.join(root_dir, "mpv-playlist-organizer-release")
+    else:
+        release_dir = os.path.abspath(release_dir)
 
     print(f"[*] Preparing release in: {release_dir}")
 
@@ -66,7 +110,7 @@ def create_release():
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     try:
         subprocess.run(
-            [sys.executable, os.path.join(root_dir, "testing_tools", "generate_js.py")],
+            [sys.executable, "-B", os.path.join(root_dir, "testing_tools", "generate_js.py")],
             check=True,
             cwd=root_dir,
             env=env,
@@ -101,7 +145,11 @@ def create_release():
     print("[*] Copying files...")
     shutil.copytree(root_dir, release_dir, ignore=ignore_logic)
 
+    # 5. Normalize release permissions (0755 dirs/executables, 0644 regular files)
+    _normalize_release_permissions(release_dir)
+
     print(f"\n[SUCCESS] Release created successfully at: {release_dir}")
+    return release_dir
 
 
 if __name__ == "__main__":

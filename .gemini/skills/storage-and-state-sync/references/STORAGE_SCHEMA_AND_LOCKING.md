@@ -13,15 +13,16 @@ This reference documents the JavaScript `chrome.storage.local` bucket schema, th
 | `mpv_folder_data_<folderId>` | `object` | Per-folder shard containing `{ playlist: Item[], lastPlayedId: string }`. |
 | `mpv_settings` | `object` | Global settings, UI preferences (`uiPreferences.global` and `uiPreferences.domains`), keybindings, and domain overrides. |
 | `mpv_meta_cache_<domain>` | `object` | Domain-sharded cached titles and headers to accelerate UI loading. |
+| `mpv_pending_sync_state` | `object` | Durable pending native-host sync folder set persisted across browser restarts by `background/core_services.js`. |
 
-- **Serialized Writes:** All save calls chain onto `this.writeQueue = this.writeQueue.then(...)` to prevent read-modify-write race conditions.
+- **Serialized Writes & Locked RMW:** All save calls chain onto `this.writeQueue` / `this.withLock(...)` (including `StorageManager.runJanitorTasks` when `!fromInit` and all playback telemetry writes in `background/playback_storage_sync.js`) to prevent read-modify-write races.
 - **Self-Healing Casing Purge (`_migrateToCamelCaseSettings`):** On startup, `StorageManager` inspects `uiPreferences.global` and purges stray `snake_case` keys.
 
 ---
 
 ## 2. Python `DATA_DIR` Layout & Atomic Locking (`file_io.py`, `utils/file_lock.py`)
 
-`file_io.get_user_data_dir()` resolves `DATA_DIR` to the platform user data directory (`~/.local/share/MPVPlaylistOrganizer` on Linux, `%APPDATA%\MPVPlaylistOrganizer` on Windows, `~/Library/Application Support/MPVPlaylistOrganizer` on macOS):
+`file_io.get_user_data_dir()` resolves `DATA_DIR` to the platform user data directory (`~/.local/share/MPVPlaylistOrganizer` created with `0o700` on Linux, `%APPDATA%\MPVPlaylistOrganizer` on Windows, `~/Library/Application Support/MPVPlaylistOrganizer` created with `0o700` on macOS):
 
 - `DATA_DIR/config.json` (+ `.bak`): Backend settings, tool paths (`mpv_path`, `ffmpeg_path`, `ytdlp_path`, `node_path`, `terminal_emulator`), and UI preferences mirror.
 - `DATA_DIR/session.json`: Active playback session metadata (created with `0o600` permissions via `utils/session_health.py:persist_session_atomic`).
@@ -32,10 +33,10 @@ This reference documents the JavaScript `chrome.storage.local` bucket schema, th
 - `DATA_DIR/flags/`: Temporary handshake JSON files (`handshake_*.json`) and natural completion flags (`mpv_natural_completion_<pid>.flag`).
 
 ### `utils/file_lock.py:FileLock` Mechanics
-1. **In-Process Re-Entrant Lock:** Acquires a per-normalized-path `threading.RLock()` and tracks thread-local recursion counts (`_held_locks.counters`).
+1. **In-Process Re-Entrant Lock:** Acquires a per-normalized-path `threading.RLock()` and tracks thread-local recursion counts (`_held_locks.counters`), releasing `thread_lock` on `BaseException` if OS lock acquisition fails.
 2. **Cross-Process OS Advisory Lock:** Opens `<filepath>.lock` with `os.open(..., os.O_CREAT | os.O_RDWR, 0o600)`:
    - **POSIX:** `fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)` followed by `os.fstat(fd)` vs. `os.stat(self.lockfile)` (`st_ino`/`st_dev`) verification to defeat concurrent unlink races.
-   - **Windows:** `msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)` with a retry loop in `_remove_lock_file` on release.
+   - **Windows:** `msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)`; `__exit__` skips retries on `PermissionError` when another handle holds the lockfile.
 3. **Read-Only Fallback:** On `EROFS`/`EACCES`, logs a warning and degrades gracefully to the in-process `RLock`.
 4. **Timeout:** Polls at `delay=0.05`s intervals up to `timeout=5.0`s before raising `RuntimeError` reporting the holder PID.
 
@@ -43,7 +44,7 @@ This reference documents the JavaScript `chrome.storage.local` bucket schema, th
 1. Write JSON to per-PID/thread `<filepath>.<pid>.<tid>.tmp`, flush, and call `os.fsync(f.fileno())`.
 2. If `<filepath>` already exists, parse it first to confirm it is valid non-empty JSON before copying to `<filepath>.bak` (never overwrite a healthy `.bak` with a corrupt primary file).
 3. Atomically replace the target via `os.replace(tmp_file, filepath)`.
-4. On load (`_safe_json_load`), automatically fall back to `<filepath>.bak` if the primary file is corrupt.
+4. On load (`_safe_json_load`), catches `(json.JSONDecodeError, OSError, UnicodeDecodeError)` and falls back to `<filepath>.bak` if the primary file is corrupt.
 
 ---
 

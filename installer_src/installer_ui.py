@@ -9,7 +9,7 @@ import json
 import file_io
 import services
 from .installer_logic import (
-    HOST_NAME, get_logic_for_platform, validate_extension_id
+    HOST_NAME, SUPPORTED_BROWSERS, get_logic_for_platform, validate_browser_name, validate_extension_id
 )
 
 MODERN_FONT = "Segoe UI"
@@ -82,21 +82,38 @@ class HostManagerApp:
             ask_dir_func=self._ask_directory_sync
         )
 
+    def _wait_for_dialog_result(self, q):
+        while True:
+            try:
+                return q.get(timeout=0.2)
+            except queue.Empty:
+                try:
+                    if not self.root.winfo_exists():
+                        return ""
+                except tk.TclError:
+                    return ""
+
     def _ask_file_path_sync(self, title, filetypes):
         q = queue.Queue()
         def _ask():
             path = filedialog.askopenfilename(title=title, filetypes=filetypes, parent=self.root)
             q.put(path)
-        self.root.after(0, _ask)
-        return q.get()
+        try:
+            self.root.after(0, _ask)
+        except tk.TclError:
+            return ""
+        return self._wait_for_dialog_result(q)
 
     def _ask_directory_sync(self, title):
         q = queue.Queue()
         def _ask():
             path = filedialog.askdirectory(title=title, parent=self.root)
             q.put(path)
-        self.root.after(0, _ask)
-        return q.get()
+        try:
+            self.root.after(0, _ask)
+        except tk.TclError:
+            return ""
+        return self._wait_for_dialog_result(q)
 
     def _setup_ui(self):
         bg_color = "#f8f9fa"
@@ -153,7 +170,7 @@ class HostManagerApp:
         browser_input_frame.columnconfigure(0, weight=1)
         self.browser_var = tk.StringVar()
         self.browser_combobox = ttk.Combobox(browser_input_frame, textvariable=self.browser_var, state="readonly", font=("Segoe UI", 11))
-        self.browser_combobox['values'] = ('brave', 'chrome', 'chromium', 'edge', 'vivaldi', 'opera')
+        self.browser_combobox['values'] = SUPPORTED_BROWSERS
         self.browser_combobox.grid(row=0, column=0, sticky="ew")
         self.diagnostics_btn = ttk.Button(browser_input_frame, text="Run Diagnostics", command=self.run_diagnostics)
         self.diagnostics_btn.grid(row=0, column=1, sticky=tk.E, padx=(5, 0))
@@ -226,7 +243,25 @@ class HostManagerApp:
     def log(self, message):
         self.log_queue.put(message)
 
+    def _set_action_buttons_state(self, state):
+        self._operation_in_progress = state == tk.DISABLED
+        for attr in ("install_button", "uninstall_button", "cli_button", "path_button", "diagnostics_btn", "detect_id_btn"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.config(state=state)
+
+    def _finish_operation_ui(self):
+        try:
+            root = getattr(self, "root", None)
+            if root is not None and not root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._set_action_buttons_state(tk.NORMAL)
+
     def run_install(self):
+        if getattr(self, "_operation_in_progress", False):
+            return
         extension_id = self.extension_id_var.get().strip()
         if not extension_id:
             messagebox.showerror("Error", "Extension ID cannot be empty.")
@@ -242,21 +277,33 @@ class HostManagerApp:
             messagebox.showerror("Error", str(e))
             return
         create_bypass = self.create_bypass_var.get()
-        browser_for_bypass = self.browser_var.get()
+        raw_browser = self.browser_var.get()
+        try:
+            browser_for_bypass = validate_browser_name(raw_browser, allow_empty=not create_bypass) or "brave"
+        except ValueError as e:
+            messagebox.showerror("Error", str(e))
+            return
         enable_youtube_bypass = self.enable_youtube_bypass_var.get()
-        self.install_button.config(state=tk.DISABLED)
+        self._set_action_buttons_state(tk.DISABLED)
         threading.Thread(
             target=self._install_thread,
             args=(extension_id, create_bypass, browser_for_bypass, enable_youtube_bypass),
+            daemon=True,
         ).start()
 
     def run_uninstall(self):
+        if getattr(self, "_operation_in_progress", False):
+            return
         if not messagebox.askyesno("Confirm Uninstall", "Are you sure?"):
             return
-        threading.Thread(target=self._uninstall_thread).start()
+        self._set_action_buttons_state(tk.DISABLED)
+        threading.Thread(target=self._uninstall_thread, daemon=True).start()
 
     def run_install_cli(self):
-        threading.Thread(target=self._install_cli_thread).start()
+        if getattr(self, "_operation_in_progress", False):
+            return
+        self._set_action_buttons_state(tk.DISABLED)
+        threading.Thread(target=self._install_cli_thread, daemon=True).start()
 
     def _toggle_url_analysis_widgets(self):
         enabled = self.create_bypass_var.get()
@@ -270,7 +317,10 @@ class HostManagerApp:
         self.yt_bypass_label.config(state=state)
 
     def run_add_to_path(self):
-        self.path_button.config(state=tk.DISABLED, text="Checking User PATH...")
+        if getattr(self, "_operation_in_progress", False):
+            return
+        self._set_action_buttons_state(tk.DISABLED)
+        self.path_button.config(text="Checking User PATH...")
         self.status_var.set("Checking User PATH...")
         self.log("Checking User PATH...")
         threading.Thread(target=self._add_to_path_thread, daemon=True).start()
@@ -305,8 +355,16 @@ class HostManagerApp:
         ttk.Button(frame, text="Ignore", command=top.destroy).pack(side=tk.BOTTOM, anchor=tk.E)
 
     def run_diagnostics(self):
-        browser = self.browser_var.get()
-        self.diagnostics_btn.config(state=tk.DISABLED, text="Running Diagnostics...")
+        if getattr(self, "_operation_in_progress", False):
+            return
+        raw_browser = self.browser_var.get()
+        try:
+            browser = validate_browser_name(raw_browser, allow_empty=True)
+        except ValueError as e:
+            messagebox.showerror("Error", str(e))
+            return
+        self._set_action_buttons_state(tk.DISABLED)
+        self.diagnostics_btn.config(text="Running Diagnostics...")
         self.browser_combobox.config(state="disabled")
         self.bypass_checkbutton.config(state=tk.DISABLED)
         self.status_var.set(f"Running diagnostics for {browser or 'selected browser'}...")
@@ -325,11 +383,17 @@ class HostManagerApp:
                 self.log(f"Diagnostics error: {e}")
             finally:
                 def _finish():
+                    try:
+                        if not self.root.winfo_exists():
+                            return
+                    except tk.TclError:
+                        return
                     self.progress_bar.stop()
                     self.progress_bar.pack_forget()
                     self.status_var.set("")
                     self.diagnostics_btn.config(text="Run Diagnostics")
                     self.bypass_checkbutton.config(state=tk.NORMAL)
+                    self._set_action_buttons_state(tk.NORMAL)
                     self._toggle_url_analysis_widgets()
                     if error_exc is not None:
                         messagebox.showerror("Diagnostics Error", str(error_exc))
@@ -344,13 +408,30 @@ class HostManagerApp:
         threading.Thread(target=_test, daemon=True).start()
 
     def run_detect_id(self):
-        browser = self.browser_var.get()
+        if getattr(self, "_operation_in_progress", False):
+            return
+        raw_browser = self.browser_var.get()
+        try:
+            browser = validate_browser_name(raw_browser)
+        except ValueError as e:
+            messagebox.showerror("Error", str(e))
+            return
+        self._set_action_buttons_state(tk.DISABLED)
+
         def _detect():
-            ext_id = self.logic.find_extension_id(browser)
-            if ext_id:
-                self.root.after(0, lambda: self.extension_id_var.set(ext_id))
-            else:
-                self.root.after(0, lambda: messagebox.showwarning("Not Found", "Could not find extension ID."))
+            ext_id = None
+            try:
+                ext_id = self.logic.find_extension_id(browser)
+            except Exception as e:
+                self.log(f"Detection error: {e}")
+            finally:
+                def _finish():
+                    self._finish_operation_ui()
+                    if ext_id:
+                        self.extension_id_var.set(ext_id)
+                    else:
+                        messagebox.showwarning("Not Found", "Could not find extension ID.")
+                self.root.after(0, _finish)
         threading.Thread(target=_detect, daemon=True).start()
 
     def _install_thread(self, extension_id, create_bypass, browser_for_bypass, enable_youtube_bypass):
@@ -360,7 +441,7 @@ class HostManagerApp:
         except Exception as e:
             self.log(f"Error: {e}")
         finally:
-            self.root.after(0, lambda: self.install_button.config(state=tk.NORMAL))
+            self.root.after(0, self._finish_operation_ui)
 
     def _uninstall_thread(self):
         try:
@@ -368,6 +449,8 @@ class HostManagerApp:
             self.log("Uninstallation Finished!")
         except Exception as e:
             self.log(f"Error: {e}")
+        finally:
+            self.root.after(0, self._finish_operation_ui)
 
     def _install_cli_thread(self):
         try:
@@ -375,6 +458,8 @@ class HostManagerApp:
             self.log("CLI Wrapper Installed!")
         except Exception as e:
             self.log(f"Error: {e}")
+        finally:
+            self.root.after(0, self._finish_operation_ui)
 
     def _show_manual_path_dialog(self, path_info):
         persist_cmd = path_info.get("persist_command", "")
@@ -433,7 +518,13 @@ class HostManagerApp:
             self.log(f"Error: {e}")
         finally:
             def _finish():
-                self.path_button.config(state=tk.NORMAL, text="Add Folder to User PATH")
+                try:
+                    if not self.root.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                self._set_action_buttons_state(tk.NORMAL)
+                self.path_button.config(text="Add Folder to User PATH")
                 self.status_var.set("")
                 if error_exc is not None:
                     messagebox.showerror("Error", str(error_exc))

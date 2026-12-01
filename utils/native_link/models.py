@@ -19,7 +19,6 @@ class SettingsOverrides:
     ytdl_quality: Optional[str] = None
     performance_profile: Optional[str] = None
     ultra_scalers: Optional[bool] = None
-    ultra_video_sync: Optional[bool] = None
     enable_display_sync: Optional[bool] = None
     override_display_fps: Optional[str] = None
     ultra_interpolation: Optional[str] = None
@@ -27,11 +26,9 @@ class SettingsOverrides:
     ultra_fbo: Optional[bool] = None
     enable_precise_resume: Optional[bool] = None
     yt_mark_watched: Optional[bool] = None
-    os_platform: Optional[str] = None
     ffmpeg_path: Optional[str] = None
     ytdlp_path: Optional[str] = None
     clear_on_completion: Optional[str] = None
-    clear_on_item_finish: Optional[bool] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'SettingsOverrides':
@@ -40,12 +37,12 @@ class SettingsOverrides:
             'demuxer_max_bytes', 'demuxer_max_back_bytes', 'cache_secs',
             'demuxer_readahead_secs', 'stream_buffer_size', 'ytdlp_concurrent_fragments',
             'enable_reconnect', 'reconnect_delay', 'mpv_decoder', 'ytdl_quality',
-            'performance_profile', 'ultra_scalers', 'ultra_video_sync',
+            'performance_profile', 'ultra_scalers',
             'enable_display_sync', 'override_display_fps',
             'ultra_interpolation', 'ultra_deband', 'ultra_fbo',
-            'enable_precise_resume', 'yt_mark_watched', 'os_platform',
+            'enable_precise_resume', 'yt_mark_watched',
             'ffmpeg_path', 'ytdlp_path',
-            'clear_on_completion', 'clear_on_item_finish'
+            'clear_on_completion'
         }
         return cls(**{k: data.get(k) for k in fields if k in data})
 

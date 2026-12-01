@@ -76,7 +76,9 @@ class MpvCommandBuilder:
         self.ipc_path = file_io.validate_safe_path(ipc_path)
         return self
 
-    _LOCAL_M3U_SERVER_RE = re.compile(r'^http://127\.0\.0\.1:\d+/playlist\.m3u\?token=[a-fA-F0-9]+$')
+    _LOCAL_M3U_SERVER_RE = re.compile(
+        r'^http://127\.0\.0\.1:\d+/playlist\.m3u\?token=[a-fA-F0-9]+(?:#mpv_organizer_id=[^#&\s]+)?$'
+    )
 
     @classmethod
     def _is_allowed_command_url(cls, sanitized_url):
@@ -199,16 +201,19 @@ class MpvCommandBuilder:
 
         # Custom flags must never inject --script-opts; only internal self.script_opts are permitted
         final_script_opts = list(self.script_opts)
-        filtered_custom = [a for a in parsed_custom if not a.startswith('--script-opts=')]
+        filtered_custom = [
+            a for a in parsed_custom
+            if not a.startswith('--script-opts=') and not a.startswith('--script-opts-append=')
+        ]
 
         args = [self.mpv_exe]
         if self.ipc_path: args.append(f'--input-ipc-server={self.ipc_path}')
         if self.idle_val: args.append(f'--idle={self.idle_val if isinstance(self.idle_val, str) else "yes"}')
         for s in self.scripts: args.append(f'--script={s}')
 
-        # --- COMBINED SCRIPT OPTS ---
-        if final_script_opts:
-            args.append(f"--script-opts={','.join(final_script_opts)}")
+        # --- SCRIPT OPTS (one --script-opts-append per option to avoid comma breakage in paths) ---
+        for opt in final_script_opts:
+            args.append(f"--script-opts-append={opt}")
 
         if self.title: args.append(f'--title={security.sanitize_string(self.title)}')
 
@@ -248,7 +253,7 @@ class MpvCommandBuilder:
         # Default to True if ultra profile is active, unless explicitly set to False by user
         display_sync = self.settings.get('enable_display_sync')
         if display_sync is None:
-             display_sync = self.settings.get('ultra_video_sync', profile == 'ultra')
+            display_sync = (profile == 'ultra')
 
         if display_sync:
             args.append("--video-sync=display-resample")
@@ -287,11 +292,15 @@ class MpvCommandBuilder:
             security.sanitize_ytdlp_options(self.ytdl_raw_options, allow_settings_flags=False)
             if self.ytdl_raw_options else ""
         )
-        existing_raw = sanitized_existing
+        existing_keys = {
+            seg.split('=', 1)[0].strip().lstrip('-').lower()
+            for seg in sanitized_existing.split(',')
+            if seg.strip()
+        }
         ytdl_opts_list = []
 
         # Security & Runtimes & Optimization
-        if self.settings.get("yt_ignore_config", True) and "ignore-config" not in existing_raw:
+        if self.settings.get("yt_ignore_config", True) and "ignore-config" not in existing_keys:
             ytdl_opts_list.append("ignore-config=")
 
         from . import url_analyzer
@@ -300,13 +309,17 @@ class MpvCommandBuilder:
             if isinstance(self.url, str)
             else any(url_analyzer.is_youtube_playlist_url(u) for u in (self.url or []))
         )
-        if not has_playlist_url and "no-playlist" not in existing_raw and "noplaylist" not in existing_raw:
+        if not has_playlist_url and "no-playlist" not in existing_keys and "noplaylist" not in existing_keys:
             ytdl_opts_list.append("no-playlist=")
 
-        if "js-runtimes" not in existing_raw:
+        if "js-runtimes" not in existing_keys:
             node_path = self.settings.get("node_path")
             if node_path and os.path.exists(node_path) and security.is_safe_executable_path(node_path, "node_path"):
-                ytdl_opts_list.append(f"js-runtimes=node:{node_path}")
+                if "," in node_path or "%" in node_path:
+                    logging.warning("[MPV_CMD] Skipping configured node_path containing ',' or '%' in ytdl-raw-options; falling back to PATH 'node'.")
+                    ytdl_opts_list.append("js-runtimes=node")
+                else:
+                    ytdl_opts_list.append(f"js-runtimes=node:{node_path}")
             else:
                 ytdl_opts_list.append("js-runtimes=node")
 
@@ -315,7 +328,7 @@ class MpvCommandBuilder:
             self.cookies_browser
             and self.cookies_browser != "None"
             and security.is_safe_cookie_browser(self.cookies_browser)
-            and "cookies-from-browser" not in existing_raw
+            and "cookies-from-browser" not in existing_keys
         ):
             ytdl_opts_list.append(f"cookies-from-browser={self.cookies_browser.strip()}")
 
@@ -323,11 +336,15 @@ class MpvCommandBuilder:
         if self.headers:
             headers_lower = {k.lower(): v for k, v in self.headers.items()}
             ua = headers_lower.get('user-agent')
-            if ua and "user-agent" not in existing_raw:
+            if ua and "user-agent" not in existing_keys:
                 # yt-dlp expects --ytdl-raw-options="user-agent=VALUE"
-                # IMPORTANT: Commas break the mpv parser for ytdl-raw-options.
-                # We strip them to keep the list valid without complex escaping.
-                safe_ua = security.sanitize_string(str(ua)).replace(",", "")
+                # Strip ',', '\\', and '%' to keep MPV's OPT_KEYVALUELIST parsing unambiguous.
+                safe_ua = (
+                    security.sanitize_string(str(ua))
+                    .replace(",", "")
+                    .replace("\\", "")
+                    .replace("%", "")
+                )
                 ytdl_opts_list.append(f"user-agent={safe_ua}")
 
         # Combine: Existing options first (sanitized), then our injected essentials
@@ -371,7 +388,7 @@ class MpvCommandBuilder:
         if self.has_terminal_flag: args = [a for a in args if a != '--terminal' and a != 'terminal']
         full_command = args + (['--'] + (self.url if isinstance(self.url, list) else [self.url]) if self.url else [])
 
-        if self.settings.get('os_platform', platform.system()) != "Windows" and self.has_terminal_flag:
+        if platform.system() != "Windows" and self.has_terminal_flag:
             term_cmd = []
 
             # Direct non-shell runner for holding terminal open without using 'sh -c'
@@ -438,7 +455,7 @@ class MpvCommandBuilder:
                 full_command = term_cmd
 
         cmd_str = ' '.join(_smart_quote(a) for a in full_command)
-        if self.settings.get('os_platform', platform.system()) == "Windows" and len(cmd_str) > 7500:
+        if platform.system() == "Windows" and len(cmd_str) > 7500:
             logging.error(f"CRITICAL: Command line length ({len(cmd_str)}) exceeds limit.")
             raise RuntimeError("Command too long for Windows.")
 
@@ -446,7 +463,8 @@ class MpvCommandBuilder:
         logging.info(f"Constructed MPV command: {redacted_cmd_str}")
         try:
             p = os.path.join(file_io.DATA_DIR, "last_mpv_command.txt")
-            with open(p, 'w', encoding='utf-8') as f:
+            fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 f.write(f"Launch Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n" + "="*60 + "\nQUOTED COMMAND:\n" + redacted_cmd_str)
         except OSError as e:
             logging.debug(f"[MPV_CMD] Could not save last MPV command to file: {e}")

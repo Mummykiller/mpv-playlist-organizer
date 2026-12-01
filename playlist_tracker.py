@@ -9,8 +9,7 @@ sys.dont_write_bytecode = True
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 
 from utils import ipc_utils
-from utils import url_analyzer
-from utils.fallback_sync import mark_video_as_watched_threaded
+from utils import tracker_watch_sync
 
 class PlaylistTracker:
     """
@@ -45,7 +44,6 @@ class PlaylistTracker:
         self.is_tracking = False
         self._quitting_notified = False
         self._stopped = False
-        self.clear_behavior = settings.get('playlist_clear_behavior', 'full_on_completion') # 'full_on_completion' or 'on_item_finish'
         self.is_naturally_completed = False
         self.lock = threading.RLock()
         self._commit_lock = threading.Lock()
@@ -57,6 +55,8 @@ class PlaylistTracker:
         self.last_commit_time = time.time()
         self.commit_interval = 10 # NEW: Faster commit interval (10s)
         self.last_mark_try_time = {} # NEW: Cooldown for retries per item ID
+        self.mark_watched_attempts = {} # Cap retries per item per session
+        self._last_resume_save_bucket = None
 
         for item in initial_playlist:
             self.add_item(item)
@@ -74,7 +74,7 @@ class PlaylistTracker:
         self.tracking_thread = threading.Thread(target=self._track)
         self.tracking_thread.daemon = True
         self.tracking_thread.start()
-        logging.info(f"[PY][Tracker] Playlist tracker started for folder '{self.folder_id}' with '{self.clear_behavior}' behavior.")
+        logging.info(f"[PY][Tracker] Playlist tracker started for folder '{self.folder_id}'.")
 
     def stop_tracking(self, mpv_return_code=None):
         """
@@ -271,6 +271,7 @@ class PlaylistTracker:
                                 self.pending_last_played_id = new_id # Mark as pending
                                 self.current_session_duration = 0
                                 self.last_time_pos = None # CRITICAL: Reset last_time_pos to ignore the first jump
+                                self._last_resume_save_bucket = None
 
                                 for item in self.playlist:
                                     if item.get('id') == new_id:
@@ -698,7 +699,7 @@ class PlaylistTracker:
                         if last_played_snap and not self.dirty_last_played_id:
                             self.dirty_last_played_id = last_played_snap
 
-    def _update_marked_as_watched(self, item_id, marked_status=None, watched_status=None, persist=True):
+    def _update_marked_as_watched(self, item_id, marked_status=None, watched_status=None, persist=True, notify_ui=True):
         """Notifies extension and queues status for disk commit. Supports partial updates."""
         if not item_id or item_id == -1 or item_id == "-1":
             return
@@ -725,168 +726,27 @@ class PlaylistTracker:
                     if watched_status is not None:
                         self.watched_cache[item_id] = watched_status
 
-            # 3. Notify the extension
-            msg = {
-                "action": "update_item_marked_as_watched",
-                "folder_id": self.folder_id,
-                "item_id": item_id,
-                "last_modified": last_modified
-            }
-            if marked_status is not None: msg["marked_as_watched"] = marked_status
-            if watched_status is not None: msg["watched"] = watched_status
+            # 3. Notify the extension (suppressed when echoing a browser-originated update)
+            if notify_ui:
+                msg = {
+                    "action": "update_item_marked_as_watched",
+                    "folder_id": self.folder_id,
+                    "item_id": item_id,
+                    "last_modified": last_modified
+                }
+                if marked_status is not None:
+                    msg["marked_as_watched"] = marked_status
+                if watched_status is not None:
+                    msg["watched"] = watched_status
 
-            self.send_message(msg)
+                self.send_message(msg)
 
         except Exception as e:
             logging.error(f"[PY][Tracker] Failed to update marked_as_watched: {e}")
 
     def _check_mark_watched(self, item_id):
-        """Checks if the item should be marked as watched on YouTube and triggers the call if so."""
-        target_item = None
-        with self.lock:
-            if item_id in self.watched_this_session:
-                return
-
-            # 0. Cooldown check: Don't spam retries every few milliseconds
-            now = time.time()
-            last_try = self.last_mark_try_time.get(item_id, 0)
-            if now - last_try < 5.0: # 5 second cooldown
-                return
-            self.last_mark_try_time[item_id] = now
-
-            for item in self.playlist:
-                if item.get('id') == item_id:
-                    target_item = item
-                    break
-
-        if not target_item:
-            logging.debug(f"[PY][Tracker] Cannot mark watched: Item ID {item_id} not found in internal playlist.")
-            return
-
-        # Diagnostic: Check if this is even a YouTube video (with URL fallback)
-        is_yt = target_item.get('is_youtube')
-        if is_yt is None:
-            is_yt = self.file_io.is_youtube_url(target_item.get('url')) or \
-                    self.file_io.is_youtube_url(target_item.get('original_url'))
-
-        # Ensure we check both the direct keys and potential nested settings
-        is_enabled = target_item.get('mark_watched')
-        if is_enabled is None:
-            is_enabled = target_item.get('settings', {}).get('yt_mark_watched', True)
-
-        has_marked_flag = target_item.get('marked_as_watched', False)
-        has_watched_flag = target_item.get('watched', False)
-
-        has_cookies = target_item.get('cookies_file') is not None
-        # NEW: Check item browser, fallback to global setting
-        browser = target_item.get('cookies_browser') or self.settings.get('browser_for_url_analysis')
-        has_browser = browser is not None
-        # Robust URL check: fallback to standard 'url' if 'original_url' missing
-        watch_url = target_item.get('original_url') or target_item.get('url')
-        has_url = watch_url is not None
-
-        logging.debug(f"[PY][Tracker] Mark-watched check for {item_id}: enabled={is_enabled}, has_marked={has_marked_flag}, cookies={has_cookies}, browser={has_browser}, url={has_url}")
-
-        title = target_item.get('title') or watch_url or item_id
-        if len(title) > 50:
-            title = title[:47] + "..."
-
-        # --- Phased Marking ---
-
-        # 1. Local Mark (The 30s threshold mark)
-        # This applied to ALL videos regardless of provider.
-        if not has_watched_flag:
-            logging.info(f"[PY][Tracker] Marking item {item_id} as watched (30s threshold reached).")
-            self._update_marked_as_watched(item_id, watched_status=True, persist=bool(self.folder_id))
-
-            # Force immediate commit so it shows in JSON files instantly
-            self._commit_to_disk()
-            has_watched_flag = True # Update local variable
-
-        # 2. External Mark (YouTube only)
-        if not is_yt:
-            # Non-YouTube is fully handled by the local mark above.
-            # We do NOT set 'marked_as_watched' for local files/direct streams.
-            with self.lock:
-                self.watched_this_session.add(item_id)
-            return
-
-        # YouTube-Specific authentication and sync logic
-        if is_enabled and not has_marked_flag:
-            # Lazy Extraction: ONLY for YouTube videos if cookies are missing
-            if has_url and not has_cookies and has_browser:
-                logging.info(f"[PY][Tracker] Lazy-extracting cookies from '{browser}' for history update...")
-                self._remote_log("AdaptiveHeaders: Extracting cookies for history...")
-
-                # Use volatile storage (RAM)
-                extracted_path = url_analyzer.get_cookies_file(browser, watch_url, force_refresh=False)
-
-                if extracted_path:
-                    with self.lock:
-                        target_item['cookies_file'] = extracted_path
-                    has_cookies = True
-                    logging.info(f"[PY][Tracker] Cookies extracted to {extracted_path}")
-                else:
-                    logging.warning(f"[PY][Tracker] Failed to lazy-extract cookies from '{browser}'.")
-
-            # Check if we are ready for the API call
-            if has_cookies and has_url:
-                # Check if already in progress to avoid double-triggers
-                with self.lock:
-                    if item_id in self.watched_this_session:
-                        return
-                    self.watched_this_session.add(item_id)
-
-                cookies = target_item['cookies_file']
-                headers = target_item.get('headers', {})
-                ua = headers.get('User-Agent')
-
-                logging.info(f"[PY][Tracker] Triggering watch history update for: {watch_url}")
-                self.send_message({"log": {"text": "[Tracker]: Mark-as-watched triggered for YouTube video.", "type": "info"}})
-                self._remote_log(f"AdaptiveHeaders: Marking {title} as watched on YouTube.")
-
-                if self.ipc_manager and self.ipc_manager.is_connected():
-                    self.ipc_manager.send({"command": ["show-text", "YouTube: Marking as watched...", 3000]})
-
-                def on_done(success, msg):
-                    if success:
-                        # ONLY set 'marked_as_watched' after success
-                        self._update_marked_as_watched(item_id, marked_status=True, persist=bool(self.folder_id))
-                        # Force immediate commit to disk for faster persistence
-                        self._commit_to_disk()
-                        self.send_message({"log": {"text": "[Tracker]: Successfully marked YouTube video as watched.", "type": "info"}})
-                    else:
-                        self.send_message({"log": {"text": f"[Tracker]: Failed to mark YouTube video as watched: {msg}", "type": "error"}})
-                        # Remove from session set on failure to allow retry later in this session (respecting cooldown)
-                        with self.lock:
-                            if item_id in self.watched_this_session:
-                                self.watched_this_session.remove(item_id)
-
-                    # Update MPV Feedback (Only if still connected)
-                    if self.ipc_manager and self.ipc_manager.is_connected():
-                        if success:
-                            self.ipc_manager.send({"command": ["show-text", "YouTube: Video marked as watched", 2000]})
-                            self._remote_log(f"AdaptiveHeaders: YouTube watch history updated for: {title}")
-                            self.ipc_manager.send({"command": ["set_property", "user-data/marked-as-watched", "yes"]})
-                        else:
-                            self.ipc_manager.send({"command": ["show-text", f"YouTube: Mark watched failed ({msg})", 3000]})
-                            self._remote_log(f"AdaptiveHeaders: Mark watched failed for {title}: {msg}")
-
-                # Start and track the thread
-                thread = mark_video_as_watched_threaded(watch_url, cookies, user_agent=ua, folder_id=self.folder_id, item_id=item_id, on_done=on_done)
-                with self.lock:
-                    self.pending_threads = [t for t in self.pending_threads if t.is_alive()]
-                    self.pending_threads.append(thread)
-            elif not has_cookies:
-                # Still waiting for cookies, retry on next check
-                pass
-        else:
-            # YouTube video but already marked or disabled
-            with self.lock:
-                self.watched_this_session.add(item_id)
-
-            # Note: We don't flood the OSD/Log for temporary skips (missing cookies/url)
-            # because they might resolve themselves in a few seconds.
+        """Checks if the item should be marked as watched on YouTube and triggers async sync."""
+        tracker_watch_sync.check_mark_watched(self, item_id)
 
     def _update_playback_status(self):
         """Notifies the host about general playback status changes (pause, idle, playlist)."""

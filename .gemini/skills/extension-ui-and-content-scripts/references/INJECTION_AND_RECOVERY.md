@@ -13,24 +13,26 @@ Declarative `content_scripts` in `manifest.json` serve as the primary injection 
 │ 1. Tab Readiness, URL & Domain Validation                               │
 │ • Require tab.status === "complete" (never tear down loading tabs)      │
 │ • Skip restricted schemes: chrome://, about:, Chrome Web Store          │
-│ • Skip domains configured in settings.uiPreferences.global.restrictedDom│
+│ • Skip domains in settings.uiPreferences.global.restrictedDomains       │
+│ • Honor 60s per-(tabId, tab.url) failure cooldown on unscriptable tabs  │
 ├─────────────────────────────────────────────────────────────────────────┤
-│ 2. Early Alive Check (Attempt 1 Only — Ping-First Recovery)             │
+│ 2. Early Alive Check (All Attempts — Ping-First Recovery, 1000ms Cap)   │
 │ • Send ping: chrome.tabs.sendMessage(tab.id, { action: "ping" })        │
 │ • If responsive: Sync UI state via handleContentScriptInit and RETURN.  │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ 3. Pre-Injection Teardown & DOM Sweep                                   │
-│ • Call existing controller teardown() / destroy() if present, and purge │
-│   lingering hosts from previous injections:                             │
-│   #m3u8-controller-host, #m3u8-minimized-host, #anilist-panel-host,     │
+│ • Call existing controller teardown() / destroy() and invoke            │
+│   #mpv-page-level-modal-host._closeModal() if present                   │
+│ • Purge lingering hosts: #m3u8-controller-host, #m3u8-minimized-host,   │
+│   #anilist-panel-host, #mpv-page-level-modal-host,                      │
 │   #mpv-organizer-host-styles                                            │
 │ • Resets window.mpvControllerInitialized = false                        │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ 4. Script Execution & Verification (No chrome.runtime.reload())         │
 │ • executeScript with chrome.runtime.getManifest().content_scripts[0].js │
 │ • Sleep 200ms -> Verification ping                                      │
-│ • If unresponsive -> Retry up to 3 times (2000ms delay)                 │
-│ • If 3 attempts fail -> Log error & broadcast user notice (No reload)   │
+│ • Track retry timers per tabId; retry up to 3 times (2000ms delay)      │
+│ • If 3 attempts fail -> Record cooldown, log error & notify (No reload) │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -58,6 +60,7 @@ When the extension reloads or updates, content scripts in open tabs lose their c
 ### Defensive Wrapper Pattern
 - **Classic Content Scripts:** Access `window.MPV_INTERNAL.isExtensionReloadError` (transpiled from `utils/commUtils.module.js`).
 - **ES Modules (`background/` or `utils/*.module.js`):** Import `isExtensionReloadError` from `utils/commUtils.module.js`.
+- **`utils/MessageBridge.js:send` Contract:** `MessageBridge.send` wraps `chrome.runtime.sendMessage` in `try/catch` and **resolves** `{ success: false, error }` instead of rejecting. Callers such as `utils/ControllerTimers.js:startHeartbeat` must inspect `!res?.success && (!controller.checkContext() || controller.isReloadError(res?.error))` and invoke `controller.teardown()`.
 
 ```javascript
 // Classic content script: const { isExtensionReloadError } = window.MPV_INTERNAL;

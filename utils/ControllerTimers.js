@@ -25,7 +25,18 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			this.heartbeatInterval = setInterval(
 				this.controller._safeWrap(async () => {
 					try {
-						await this.controller.bridge.send("heartbeat");
+						const res = await this.controller.bridge.send("heartbeat");
+						if (
+							!res?.success &&
+							(!this.controller.checkContext() ||
+								this.controller.isReloadError(res?.error))
+						) {
+							console.warn(
+								"[Content] Heartbeat context invalidated, tearing down:",
+								res?.error,
+							);
+							this.controller.teardown();
+						}
 					} catch (e) {
 						console.warn("[Content] Heartbeat failed, tearing down:", e);
 						this.controller.teardown();

@@ -86,7 +86,7 @@ def _cli_play_folder(args):
     launch_payload = playlist_items if len(playlist_items) > 1 else playlist_items[0]
     result = mpv_session.start(launch_payload, folder_id, settings, file_io)
 
-    if result.get("success") and not result.get("handled_directly"):
+    if result.get("success") and not result.get("handled_directly") and not result.get("already_active"):
         enriched_items = result.get("enriched_url_items") or []
         first_item = enriched_items[0] if enriched_items else {}
         result = mpv_session.start(

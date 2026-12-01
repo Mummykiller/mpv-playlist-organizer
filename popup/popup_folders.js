@@ -4,6 +4,9 @@
 import { domUtils } from "../utils/domUtils.module.js";
 import { sendMessageAsync } from "../utils/commUtils.module.js";
 
+const MAX_FOLDER_NAME_LENGTH = 128;
+const FORBIDDEN_FOLDER_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+
 export function createFolderManager(ctx) {
 	let folderToRename = null;
 	let isReorderModeActive = false;
@@ -92,8 +95,13 @@ export function createFolderManager(ctx) {
 			return;
 		}
 
-		if (newName.length > 64) {
-			showStatus("Folder name is too long (max 64 characters).", true);
+		if (newName.length > MAX_FOLDER_NAME_LENGTH) {
+			showStatus(`Folder name is too long (max ${MAX_FOLDER_NAME_LENGTH} characters).`, true);
+			return;
+		}
+
+		if (FORBIDDEN_FOLDER_NAMES.has(newName)) {
+			showStatus("That folder name is reserved.", true);
 			return;
 		}
 
@@ -173,8 +181,12 @@ export function createFolderManager(ctx) {
 			return showStatus("New folder name cannot be empty.", true);
 		}
 
-		if (newFolderId.length > 64) {
-			showStatus("New folder name is too long (max 64 characters).", true);
+		if (newFolderId.length > MAX_FOLDER_NAME_LENGTH) {
+			showStatus(`New folder name is too long (max ${MAX_FOLDER_NAME_LENGTH} characters).`, true);
+			return;
+		}
+		if (FORBIDDEN_FOLDER_NAMES.has(newFolderId)) {
+			showStatus("That folder name is reserved.", true);
 			return;
 		}
 		if (oldFolderId === newFolderId) {
@@ -260,23 +272,25 @@ export function createFolderManager(ctx) {
 
 	function addDragDropListeners(list) {
 		list.addEventListener("dragstart", (e) => {
-			draggedItem = e.target;
-			setTimeout(() => e.target.classList.add("dragging"), 0);
+			const item = e.target?.closest?.(".reorder-item, .list-item");
+			if (!item || item.parentElement !== list) return;
+			draggedItem = item;
+			setTimeout(() => item.classList.add("dragging"), 0);
 
-			const url = e.target.dataset.url;
+			const url = item.dataset.url;
 			if (url && e.dataTransfer) {
 				e.dataTransfer.setData("text/plain", url);
 			}
 		});
 
 		list.addEventListener("dragend", () => {
-			if (!draggedItem) return;
+			if (!draggedItem || draggedItem.parentElement !== list) return;
 			draggedItem.classList.remove("dragging");
 			draggedItem = null;
 		});
 
 		list.addEventListener("dragover", (e) => {
-			if (!draggedItem) return;
+			if (!draggedItem || draggedItem.parentElement !== list) return;
 			e.preventDefault();
 
 			const afterElement = domUtils.getDragAfterElement(
@@ -369,11 +383,18 @@ export function createFolderManager(ctx) {
 					action: "get_all_folder_ids",
 				});
 				if (!isReorderModeActive) return;
-				if (response.success) {
+				if (response?.success && Array.isArray(response.folderIds)) {
 					renderReorderList(container, response.folderIds);
+				} else {
+					cancelReorderMode();
+					showStatus(
+						response?.error || "Failed to load folders for reordering.",
+						true,
+					);
 				}
 			} catch (e) {
 				if (!isReorderModeActive) return;
+				cancelReorderMode();
 				showStatus("Failed to load folders for reordering.", true);
 			}
 		} else {
@@ -384,11 +405,15 @@ export function createFolderManager(ctx) {
 					.filter(Boolean);
 				if (newOrder.length > 0) {
 					try {
-						await sendMessageAsync({
+						const res = await sendMessageAsync({
 							action: "set_folder_order",
 							order: newOrder,
 						});
-						showStatus("Folder order saved.");
+						if (res?.success) {
+							showStatus("Folder order saved.");
+						} else {
+							showStatus(res?.error || "Failed to save folder order.", true);
+						}
 					} catch (e) {
 						showStatus("Failed to save folder order.", true);
 					}

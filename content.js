@@ -25,39 +25,48 @@ function safeSendMessage(message) {
 }
 
 // Global error listeners for unhandled content script errors (forward to browser_errors.log)
-window.addEventListener("error", (event) => {
-	const filename = event.filename || "";
-	const stack = event.error?.stack || "";
-	const extId = safeGetExtId();
-	if (
-		(extId && (filename.includes(extId) || stack.includes(extId))) ||
-		filename.includes("mpv-playlist-organizer")
-	) {
-		const err = event.error;
-		const msg = err ? (err.message || String(err)) : (event.message || "Unknown error");
-		safeSendMessage({
-			action: "log_browser_error",
-			context: "ContentScript",
-			message: msg,
-			stack: err?.stack || ""
-		});
-	}
-});
+if (!window.__mpvErrorHandlersAttached) {
+	window.__mpvErrorHandlersAttached = true;
 
-window.addEventListener("unhandledrejection", (event) => {
-	const reason = event.reason;
-	const stack = reason?.stack || "";
-	const extId = safeGetExtId();
-	if ((extId && stack.includes(extId)) || stack.includes("mpv-playlist-organizer")) {
-		const msg = reason ? (reason.message || String(reason)) : String(reason);
-		safeSendMessage({
-			action: "log_browser_error",
-			context: "ContentScript",
-			message: msg,
-			stack
-		});
-	}
-});
+	window.addEventListener("error", (event) => {
+		const filename = event.filename || "";
+		const stack = event.error?.stack || "";
+		const extId = safeGetExtId();
+		if (
+			(extId && (filename.includes(extId) || stack.includes(extId))) ||
+			filename.includes("mpv-playlist-organizer")
+		) {
+			const err = event.error;
+			const msg = err
+				? err.message || String(err)
+				: event.message || "Unknown error";
+			safeSendMessage({
+				action: "log_browser_error",
+				context: "ContentScript",
+				message: msg,
+				stack: err?.stack || "",
+			});
+		}
+	});
+
+	window.addEventListener("unhandledrejection", (event) => {
+		const reason = event.reason;
+		const stack = reason?.stack || "";
+		const extId = safeGetExtId();
+		if (
+			(extId && stack.includes(extId)) ||
+			stack.includes("mpv-playlist-organizer")
+		) {
+			const msg = reason ? reason.message || String(reason) : String(reason);
+			safeSendMessage({
+				action: "log_browser_error",
+				context: "ContentScript",
+				message: msg,
+				stack,
+			});
+		}
+	});
+}
 
 (() => {
 	if (window.mpvControllerInitialized) return;
@@ -93,7 +102,8 @@ window.addEventListener("unhandledrejection", (event) => {
 		// 1. Initialize site-specific automations (Runs in ALL frames)
 		if (MPV.Janitor) {
 			try {
-				new MPV.Janitor();
+				window.mpvJanitorInstance?.destroy?.();
+				window.mpvJanitorInstance = new MPV.Janitor();
 			} catch (janitorErr) {
 				MPV.logger?.warn?.(`[ContentScript] Janitor initialization failed: ${janitorErr.message}`, { data: janitorErr });
 			}
@@ -111,6 +121,11 @@ window.addEventListener("unhandledrejection", (event) => {
 			return; // Exit sub-frames immediately: no controller or UI in iframes
 		}
 
+		if (isScannerWindow) {
+			// Isolate scanner popups: never keep PlaybackStateManager active
+			MPV.playbackStateManager?.destroy?.();
+		}
+
 		// 2. Initialize Main Controller (Top frame only, or scanner)
 		const controller = new MPV.MpvController();
 		window.mpvControllerInstance = controller;
@@ -125,7 +140,18 @@ window.addEventListener("unhandledrejection", (event) => {
 			}
 		} else if (safeGetExtId() && chrome.runtime?.onMessage) {
 			try {
-				chrome.runtime.onMessage.addListener((req, sender, send) => {
+				const SCANNER_ALLOWED_ACTIONS = new Set([
+					"ping",
+					"scrape_and_get_details",
+				]);
+				controller.messageListener = (req, sender, send) => {
+					if (
+						!req ||
+						typeof req !== "object" ||
+						!SCANNER_ALLOWED_ACTIONS.has(req.action)
+					) {
+						return;
+					}
 					try {
 						return controller.handleMessage(req, sender, send);
 					} catch (msgErr) {
@@ -133,7 +159,8 @@ window.addEventListener("unhandledrejection", (event) => {
 						MPV.logger?.error?.(`[ContentScript] scanner handleMessage failed: ${msgErr.message}`, { persist: true, stack: msgErr.stack });
 						if (send) send({ success: false, error: msgErr.message });
 					}
-				});
+				};
+				chrome.runtime.onMessage.addListener(controller.messageListener);
 			} catch (e) {
 				console.debug("[MPV Content] scanner listener registration failed:", e?.message || e);
 			}

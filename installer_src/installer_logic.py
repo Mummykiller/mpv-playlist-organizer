@@ -7,13 +7,16 @@ import subprocess
 import sys
 import re
 import shlex
+from typing import Any
 import services
 import file_io
+from utils import security
 
 # Prevent __pycache__ generation
 sys.dont_write_bytecode = True
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 
+winreg: Any = None
 if platform.system() == "Windows":
     import winreg
 
@@ -27,6 +30,19 @@ DATA_DIR = file_io.DATA_DIR
 CONFIG_FILE = file_io.CONFIG_FILE
 
 EXTENSION_ID_PATTERN = re.compile(r"^[a-p]{32}$")
+SUPPORTED_BROWSERS = (
+    "brave",
+    "chrome",
+    "chromium",
+    "edge",
+    "vivaldi",
+    "opera",
+    "firefox",
+    "librewolf",
+    "waterfox",
+    "zen",
+)
+
 
 def validate_extension_id(extension_id: str) -> str:
     """Validates Chrome extension ID (must be exactly 32 lowercase letters a-p)."""
@@ -37,10 +53,31 @@ def validate_extension_id(extension_id: str) -> str:
         raise ValueError(f"Invalid Extension ID '{cleaned_id}'. Must be exactly 32 lowercase letters (a-p).")
     return cleaned_id
 
+
+def validate_browser_name(browser_name: str | None, allow_empty: bool = False) -> str:
+    """Validates a selected browser against security.ALLOWED_COOKIE_BROWSERS."""
+    if not browser_name or not isinstance(browser_name, str) or not browser_name.strip():
+        if allow_empty:
+            return ""
+        raise ValueError(
+            f"Browser name is required. Supported browsers: {', '.join(sorted(security.ALLOWED_COOKIE_BROWSERS))}."
+        )
+    cleaned = browser_name.strip().lower()
+    if cleaned not in security.ALLOWED_COOKIE_BROWSERS:
+        raise ValueError(
+            f"Unsupported browser '{browser_name.strip()}'. "
+            f"Allowed browsers: {', '.join(sorted(security.ALLOWED_COOKIE_BROWSERS))}."
+        )
+    return cleaned
+
+
+def _escape_bat_path(path: str) -> str:
+    """Escapes literal '%' characters for Windows .bat scripts so cmd.exe does not expand them."""
+    return str(path).replace("%", "%%")
+
+
 def _generate_user_agent(browser_name, os_name):
     """Generates a plausible User-Agent string based on browser and OS."""
-    base_ua = "Mozilla/5.0 ({os_part}; K) AppleWebKit/537.36 (KHTML, like Gecko)"
-
     os_map = {
         "Linux": "X11; Linux x86_64",
         "Windows": "Windows NT 10.0; Win64; x64",
@@ -48,6 +85,11 @@ def _generate_user_agent(browser_name, os_name):
     }
     os_part = os_map.get(os_name, os_name)
 
+    cleaned_browser = (browser_name or "").strip().lower()
+    if cleaned_browser in ("firefox", "librewolf", "waterfox", "zen"):
+        return f"Mozilla/5.0 ({os_part}; rv:128.0) Gecko/20100101 Firefox/128.0"
+
+    base_ua = "Mozilla/5.0 ({os_part}; K) AppleWebKit/537.36 (KHTML, like Gecko)"
     browser_map = {
         "brave": "Brave Chrome/120.0.0.0",
         "chrome": "Chrome/120.0.0.0",
@@ -56,7 +98,7 @@ def _generate_user_agent(browser_name, os_name):
         "vivaldi": "Vivaldi/6.5.3206.50 Chrome/120.0.0.0",
         "opera": "Opera/100.0.0.0"
     }
-    browser_part = browser_map.get(browser_name, "Chrome/120.0.0.0")
+    browser_part = browser_map.get(cleaned_browser, "Chrome/120.0.0.0")
 
     return f"{base_ua.format(os_part=os_part)} {browser_part} Safari/537.36"
 
@@ -229,44 +271,61 @@ class InstallerLogic:
             self.log("⚠️ Node.js NOT found (Recommended for 1440p+ YouTube)")
 
         if status['ytdlp']['found'] and browser:
-            self.log(f"Testing browser cookie extraction for '{browser}'...")
             try:
-                manual_path = self.manual_user_data_paths.get(browser.lower())
-                cmd = [status['ytdlp']['path'], "--cookies-from-browser", browser]
-                if manual_path:
-                    cmd = [status['ytdlp']['path'], "--cookies-from-browser", f"{browser}:{manual_path}"]
+                validated_browser = validate_browser_name(browser)
+            except ValueError as e:
+                msg = f"❌ {e}"
+                results.append(msg)
+                self.log(msg)
+                has_critical_error = True
+                validated_browser = None
 
-                cmd.extend(["--simulate", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+            if validated_browser:
+                self.log(f"Testing browser cookie extraction for '{validated_browser}'...")
+                try:
+                    manual_path = self.manual_user_data_paths.get(validated_browser)
+                    cmd = [status['ytdlp']['path'], "--cookies-from-browser", validated_browser]
+                    if manual_path:
+                        cmd = [status['ytdlp']['path'], "--cookies-from-browser", f"{validated_browser}:{manual_path}"]
 
-                startupinfo = None
-                if platform.system() == "Windows":
-                    startupinfo = subprocess.STARTUPINFO()
-                    startupinfo.dwFlags |= subprocess.STARTF_USESTDHANDLES | subprocess.STARTF_USESHOWWINDOW
-                    startupinfo.wShowWindow = subprocess.SW_HIDE
+                    cmd.extend(["--simulate", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, startupinfo=startupinfo, timeout=20)
+                    startupinfo = None
+                    if platform.system() == "Windows":
+                        startupinfo = subprocess.STARTUPINFO()
+                        startupinfo.dwFlags |= subprocess.STARTF_USESTDHANDLES | subprocess.STARTF_USESHOWWINDOW
+                        startupinfo.wShowWindow = subprocess.SW_HIDE
 
-                if proc.returncode == 0:
-                    msg = f"✅ Cookie access successful for {browser}"
-                    results.append(msg)
-                    self.log(msg)
-                else:
-                    err = proc.stderr.strip()
-                    msg = f"❌ Cookie access failed for {browser}"
-                    if "lock" in err.lower() or "open" in err.lower():
-                        msg += "\n   (Tip: Close the browser and try again)"
-                    results.append(msg)
-                    self.log(f"❌ Cookie access failed for {browser}")
-                    self.log(f"Cookie error: {err}")
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        startupinfo=startupinfo,
+                        env=security.get_scrubbed_env(),
+                        timeout=20,
+                    )
+
+                    if proc.returncode == 0:
+                        msg = f"✅ Cookie access successful for {validated_browser}"
+                        results.append(msg)
+                        self.log(msg)
+                    else:
+                        err = proc.stderr.strip()
+                        msg = f"❌ Cookie access failed for {validated_browser}"
+                        if "lock" in err.lower() or "open" in err.lower():
+                            msg += "\n   (Tip: Close the browser and try again)"
+                        results.append(msg)
+                        self.log(f"❌ Cookie access failed for {validated_browser}")
+                        self.log(f"Cookie error: {err}")
+                        has_critical_error = True
+                except subprocess.TimeoutExpired:
+                    results.append(f"❌ Cookie test timed out for {validated_browser}.\n   (Tip: Check your network or browser profile.)")
+                    self.log(f"❌ Cookie test timed out for {validated_browser}.")
                     has_critical_error = True
-            except subprocess.TimeoutExpired:
-                results.append(f"❌ Cookie test timed out for {browser}.\n   (Tip: Check your network or browser profile.)")
-                self.log(f"❌ Cookie test timed out for {browser}.")
-                has_critical_error = True
-            except Exception as e:
-                results.append(f"❌ Cookie test error: {e}")
-                self.log(f"❌ Cookie test error: {e}")
-                has_critical_error = True
+                except Exception as e:
+                    results.append(f"❌ Cookie test error: {e}")
+                    self.log(f"❌ Cookie test error: {e}")
+                    has_critical_error = True
         elif not browser:
             msg = "⚠️ No browser selected for cookie test"
             results.append(msg)
@@ -307,6 +366,7 @@ class WindowsLogic(InstallerLogic):
 
     def install(self, extension_id, create_bypass, browser_for_bypass, enable_youtube_bypass):
         extension_id = validate_extension_id(extension_id)
+        browser_for_bypass = validate_browser_name(browser_for_bypass, allow_empty=not create_bypass) or "brave"
         self.log("Detected Windows OS.")
         mpv_path = shutil.which('mpv.exe')
         if not mpv_path:
@@ -335,7 +395,6 @@ class WindowsLogic(InstallerLogic):
         node_path = status['node'].get('path')
 
         config_to_save = {
-            "os_platform": "Windows",
             "mpv_path": mpv_path,
             "mpv_decoder": best_decoder,
             "ffmpeg_path": ffmpeg_path,
@@ -348,11 +407,12 @@ class WindowsLogic(InstallerLogic):
         file_io.set_settings(config_to_save)
         self.log(f"Configuration saved to {file_io.CONFIG_FILE}")
 
-        python_executable = self._get_console_python()
+        python_executable = _escape_bat_path(self._get_console_python())
+        escaped_script_name = _escape_bat_path(SCRIPT_NAME)
         wrapper_path = os.path.join(INSTALL_DIR, "run_native_host.bat")
-        # Ensure Python path and script path are quoted correctly for Windows batch
+        # Ensure Python path and script path are quoted and '%' is escaped for Windows batch
         with open(wrapper_path, 'w', encoding='utf-8') as f:
-            f.write(f'@echo off\nset PYTHONDONTWRITEBYTECODE=1\n"{python_executable}" "%~dp0{SCRIPT_NAME}" %*')
+            f.write(f'@echo off\nset PYTHONDONTWRITEBYTECODE=1\n"{python_executable}" "%~dp0{escaped_script_name}" %*')
         self.log("Created wrapper script: run_native_host.bat")
 
         # Native messaging manifests MUST use forward slashes or escaped backslashes in JSON,
@@ -411,8 +471,8 @@ class WindowsLogic(InstallerLogic):
                 self.log(f"Removed: {os.path.basename(file_path)}")
 
     def install_cli(self):
-        python_executable = self._get_console_python()
-        script_path = os.path.join(INSTALL_DIR, SCRIPT_NAME)
+        python_executable = _escape_bat_path(self._get_console_python())
+        script_path = _escape_bat_path(os.path.join(INSTALL_DIR, SCRIPT_NAME))
         wrapper_path = os.path.join(INSTALL_DIR, "mpv-cli.bat")
         with open(wrapper_path, 'w', encoding='utf-8') as f:
             f.write(f'@echo off\nset PYTHONDONTWRITEBYTECODE=1\n"{python_executable}" "{script_path}" %*\n')
@@ -422,9 +482,11 @@ class WindowsLogic(InstallerLogic):
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment', 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
                 current_path, _ = winreg.QueryValueEx(key, 'Path')
-                if INSTALL_DIR.lower() in [p.lower() for p in current_path.split(';')]:
+                existing_entries = [p.strip().lower() for p in current_path.split(';') if p.strip()]
+                if INSTALL_DIR.lower() in existing_entries:
                     return "Directory is already in the user PATH."
-                new_path = f"{current_path};{INSTALL_DIR}"
+                cleaned_current = current_path.rstrip(';')
+                new_path = f"{cleaned_current};{INSTALL_DIR}" if cleaned_current else INSTALL_DIR
                 winreg.SetValueEx(key, 'Path', 0, winreg.REG_EXPAND_SZ, new_path)
                 self.log("Successfully added directory to user PATH in registry.")
                 return "Success"
@@ -442,8 +504,25 @@ class UnixLogic(InstallerLogic):
 
     def install(self, extension_id, create_bypass, browser_for_bypass, enable_youtube_bypass):
         extension_id = validate_extension_id(extension_id)
+        browser_for_bypass = validate_browser_name(browser_for_bypass, allow_empty=not create_bypass) or "brave"
         self.log(f"Detected {platform.system()} OS.")
-        mpv_path = shutil.which('mpv') or "mpv"
+        mpv_path = shutil.which('mpv')
+        if not mpv_path:
+            try:
+                existing_mpv = file_io.get_mpv_executable()
+                if existing_mpv and existing_mpv != "mpv" and os.path.isfile(existing_mpv) and os.access(existing_mpv, os.X_OK):
+                    mpv_path = existing_mpv
+                    self.log(f"mpv found in existing config: {mpv_path}")
+            except (OSError, json.JSONDecodeError, KeyError) as e:
+                logging.debug(f"[INSTALLER] Could not get mpv executable from config: {e}")
+
+        if not mpv_path and self.ask_file:
+            self.log("mpv not found. Prompting user to select it...")
+            mpv_path = self.ask_file("Select mpv executable", [("All Files", "*")])
+
+        if not mpv_path:
+            mpv_path = "mpv"
+
         os.makedirs(file_io.DATA_DIR, exist_ok=True)
         gpu_vendor = services.get_gpu_vendor()
         if platform.system() == "Darwin":
@@ -455,7 +534,6 @@ class UnixLogic(InstallerLogic):
 
         status = services.check_mpv_and_ytdlp_status(lambda: mpv_path, lambda msg: None, force_refresh=True)
         config_to_save = {
-            "os_platform": platform.system(),
             "mpv_path": mpv_path,
             "mpv_decoder": unix_decoder,
             "ffmpeg_path": status['ffmpeg'].get('path'),
@@ -477,7 +555,7 @@ class UnixLogic(InstallerLogic):
 
         manifest_path = os.path.join(DATA_DIR, f"{HOST_NAME}-chrome.json")
         native_manifest_path = os.path.normpath(manifest_path)
-        with open(native_manifest_path, 'w') as f:
+        with open(native_manifest_path, 'w', encoding='utf-8') as f:
             json.dump({"name": HOST_NAME, "description": HOST_DESCRIPTION, "path": wrapper_path, "type": "stdio", "allowed_origins": [f"chrome-extension://{extension_id}/"]}, f, indent=4)
 
         browser_paths = self.get_browser_configs()
@@ -541,7 +619,7 @@ class UnixLogic(InstallerLogic):
         quoted_dir = shlex.quote(INSTALL_DIR)
         session_cmd = f'export PATH="$PATH:"{quoted_dir}'
         rc_file = self._detect_unix_shell_rc()
-        persist_cmd = f"echo {shlex.quote(session_cmd)} >> {rc_file}"
+        persist_cmd = f"printf '%s\\n' {shlex.quote(session_cmd)} >> {rc_file}"
         full_cmd = f"{persist_cmd} && {session_cmd}"
 
         self.log(f"Automatic PATH modification is not supported on {platform.system()}.")

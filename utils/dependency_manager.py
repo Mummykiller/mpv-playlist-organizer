@@ -22,7 +22,33 @@ _DEPENDENCY_STATUS_CACHE = {
     "data": None,
     "timestamp": 0
 }
+_DEPENDENCY_STATUS_LOCK = threading.Lock()
 CACHE_EXPIRY_SECONDS = 300 # 5 minutes
+
+
+def _is_valid_configured_executable(path, setting_key):
+    """Returns path if it is an existing, executable, security-approved binary."""
+    if not path or not isinstance(path, str):
+        return None
+    if os.path.isfile(path) and os.access(path, os.X_OK) and security.is_safe_executable_path(path, setting_key):
+        return path
+    return None
+
+
+def _get_platform_search_dirs(system):
+    """Returns extra binary search directories for Linux and macOS."""
+    if system == "Linux":
+        return [
+            "/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin", "/sbin",
+            os.path.expanduser("~/.local/bin"), os.path.expanduser("~/bin")
+        ]
+    if system == "Darwin":
+        return [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            os.path.expanduser("~/.local/bin"),
+        ]
+    return []
 
 def _find_ytdlp_executable():
     """Finds the yt-dlp executable in the system's PATH."""
@@ -78,6 +104,20 @@ def _get_node_version(path_to_exe):
 def _get_linux_sudo_command_prefix(ytdlp_path, send_message_func):
     """Checks if write access is denied for ytdlp_path on Linux and finds a sudo tool."""
     if platform.system() == "Linux" and not os.access(ytdlp_path, os.W_OK):
+        if not security.is_safe_executable_path(ytdlp_path, "ytdlp_path"):
+            logging.warning(f"[yt-dlp] Refusing privilege escalation for unapproved binary path: {ytdlp_path}")
+            send_message_func({"log": {"text": "[yt-dlp]: Refused privileged update for unapproved binary path.", "type": "error"}})
+            return None
+        try:
+            real_ytdlp = os.path.realpath(ytdlp_path)
+            if os.stat(real_ytdlp).st_uid != 0:
+                logging.warning(f"[yt-dlp] Refusing privilege escalation for non-root-owned binary: {real_ytdlp}")
+                send_message_func({"log": {"text": "[yt-dlp]: Refused privileged update: binary is not owned by root.", "type": "error"}})
+                return None
+        except OSError as e:
+            logging.warning(f"[yt-dlp] Could not stat binary before privilege escalation: {e}")
+            return None
+
         send_message_func({"log": {"text": "[yt-dlp]: Write access denied. Attempting to run with administrator privileges...", "type": "info"}})
         for tool in ["pkexec", "gksu", "kdesu"]:
             if shutil.which(tool):
@@ -168,9 +208,9 @@ def update_ytdlp(send_message_func):
         send_message_func({"log": {"text": f"[yt-dlp]: New version: {version_after}", "type": "info"}})
         success_msg = f"Successfully updated yt-dlp from {version_before} to {version_after}." if version_after != version_before else f"yt-dlp is already at the latest version ({version_after})."
 
-        global _DEPENDENCY_STATUS_CACHE
-        _DEPENDENCY_STATUS_CACHE["data"] = None
-        _DEPENDENCY_STATUS_CACHE["timestamp"] = 0
+        with _DEPENDENCY_STATUS_LOCK:
+            _DEPENDENCY_STATUS_CACHE["data"] = None
+            _DEPENDENCY_STATUS_CACHE["timestamp"] = 0
 
         send_message_func({"log": {"text": f"[yt-dlp]: {success_msg}", "type": "info"}})
         return {"success": True, "message": success_msg}
@@ -183,22 +223,43 @@ def update_ytdlp(send_message_func):
 
 def check_mpv_and_ytdlp_status(get_mpv_executable_func, send_message_func, force_refresh=False):
     """Checks for the presence and version of mpv, yt-dlp, and ffmpeg executables."""
-    global _DEPENDENCY_STATUS_CACHE
     now = time.time()
-    if not force_refresh and _DEPENDENCY_STATUS_CACHE["data"] and (now - _DEPENDENCY_STATUS_CACHE["timestamp"] < CACHE_EXPIRY_SECONDS):
-        logging.debug("Using cached dependency status.")
-        return _DEPENDENCY_STATUS_CACHE["data"]
+    if not force_refresh:
+        with _DEPENDENCY_STATUS_LOCK:
+            cached_data = _DEPENDENCY_STATUS_CACHE["data"]
+            cached_ts = _DEPENDENCY_STATUS_CACHE["timestamp"]
+        if cached_data and (now - cached_ts < CACHE_EXPIRY_SECONDS):
+            logging.debug("Using cached dependency status.")
+            return cached_data
 
     mpv_status = {"found": False, "path": None, "error": None}
     ytdlp_status = {"found": False, "path": None, "version": None, "error": None}
     ffmpeg_status = {"found": False, "path": None, "version": None, "error": None}
     node_status = {"found": False, "path": None, "version": None, "error": None}
     system = platform.system()
+    config = file_io.get_settings()
+    extra_search_dirs = _get_platform_search_dirs(system)
 
     mpv_exe_name = "mpv.exe" if system == "Windows" else "mpv"
-    # Defensive: Ensure get_mpv_executable_func() returns a string before calling os.path.exists
-    mpv_candidate = get_mpv_executable_func()
-    mpv_path = shutil.which(mpv_exe_name) or (mpv_candidate if mpv_candidate and os.path.exists(mpv_candidate) else None)
+    configured_mpv = config.get("mpv_path")
+    mpv_path = None
+    if configured_mpv and isinstance(configured_mpv, str):
+        if os.path.isdir(configured_mpv):
+            configured_mpv = os.path.join(configured_mpv, mpv_exe_name)
+        mpv_path = _is_valid_configured_executable(configured_mpv, "mpv_path")
+
+    if not mpv_path:
+        mpv_candidate = get_mpv_executable_func()
+        if mpv_candidate and isinstance(mpv_candidate, str) and os.path.isfile(mpv_candidate) and os.access(mpv_candidate, os.X_OK):
+            mpv_path = mpv_candidate
+        else:
+            mpv_path = shutil.which(mpv_exe_name)
+            if not mpv_path:
+                for d in extra_search_dirs:
+                    p = os.path.join(d, mpv_exe_name)
+                    if os.path.isfile(p) and os.access(p, os.X_OK):
+                        mpv_path = p
+                        break
 
     if mpv_path:
         mpv_status["found"] = True
@@ -207,13 +268,20 @@ def check_mpv_and_ytdlp_status(get_mpv_executable_func, send_message_func, force
         mpv_status["error"] = f"'{mpv_exe_name}' not found in system PATH or config."
 
     ytdlp_exe_name = "yt-dlp.exe" if system == "Windows" else "yt-dlp"
-    ytdlp_path = shutil.which(ytdlp_exe_name)
+    ytdlp_path = _is_valid_configured_executable(config.get("ytdlp_path"), "ytdlp_path") or shutil.which(ytdlp_exe_name)
 
-    # NEW: On Windows, check the same folder as mpv.exe if not found in PATH
+    if not ytdlp_path:
+        for d in extra_search_dirs:
+            p = os.path.join(d, ytdlp_exe_name)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                ytdlp_path = p
+                break
+
+    # On Windows, check the same folder as mpv.exe if not found in PATH
     if not ytdlp_path and system == "Windows" and mpv_status["found"]:
         mpv_dir = os.path.dirname(mpv_status["path"])
         ytdlp_candidate = os.path.join(mpv_dir, ytdlp_exe_name)
-        if os.path.exists(ytdlp_candidate):
+        if os.path.isfile(ytdlp_candidate):
             ytdlp_path = ytdlp_candidate
 
     if ytdlp_path:
@@ -226,22 +294,15 @@ def check_mpv_and_ytdlp_status(get_mpv_executable_func, send_message_func, force
         ytdlp_status["error"] = f"'{ytdlp_exe_name}' not found in system PATH."
 
     ffmpeg_exe_name = "ffmpeg.exe" if system == "Windows" else "ffmpeg"
-    ffmpeg_path = shutil.which(ffmpeg_exe_name)
-    config = file_io.get_settings()
-    if not ffmpeg_path:
-        ffmpeg_path = config.get("ffmpeg_path")
-        if ffmpeg_path and not (os.path.exists(ffmpeg_path) and os.access(ffmpeg_path, os.X_OK)):
-            ffmpeg_path = None
+    ffmpeg_path = _is_valid_configured_executable(config.get("ffmpeg_path"), "ffmpeg_path") or shutil.which(ffmpeg_exe_name)
 
     if not ffmpeg_path:
-        search_dirs = []
-        if system == "Linux":
-            search_dirs.extend(["/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin", "/sbin", os.path.expanduser("~/.local/bin"), os.path.expanduser("~/bin")])
+        search_dirs = list(extra_search_dirs)
         if mpv_status["found"] and os.path.isabs(mpv_status["path"]):
             search_dirs.append(os.path.dirname(mpv_status["path"]))
         for d in search_dirs:
             p = os.path.join(d, ffmpeg_exe_name)
-            if os.path.exists(p) and os.access(p, os.X_OK):
+            if os.path.isfile(p) and os.access(p, os.X_OK):
                 ffmpeg_path = p
                 break
 
@@ -256,8 +317,13 @@ def check_mpv_and_ytdlp_status(get_mpv_executable_func, send_message_func, force
         ffmpeg_status["error"] = "FFmpeg not found. Required for 1440p/4K resolution."
 
     node_exe_name = "node.exe" if system == "Windows" else "node"
-    node_candidate = config.get("node_path")
-    node_path = shutil.which(node_exe_name) or (node_candidate if node_candidate and os.path.exists(node_candidate) else None)
+    node_path = _is_valid_configured_executable(config.get("node_path"), "node_path") or shutil.which(node_exe_name)
+    if not node_path:
+        for d in extra_search_dirs:
+            p = os.path.join(d, node_exe_name)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                node_path = p
+                break
     if node_path:
         node_status["found"] = True
         node_status["path"] = node_path
@@ -269,6 +335,7 @@ def check_mpv_and_ytdlp_status(get_mpv_executable_func, send_message_func, force
         node_status["error"] = "Node.js not found. Highly recommended for 1440p+ YouTube playback."
 
     result = {"success": True, "mpv": mpv_status, "ytdlp": ytdlp_status, "ffmpeg": ffmpeg_status, "node": node_status}
-    _DEPENDENCY_STATUS_CACHE["data"] = result
-    _DEPENDENCY_STATUS_CACHE["timestamp"] = now
+    with _DEPENDENCY_STATUS_LOCK:
+        _DEPENDENCY_STATUS_CACHE["data"] = result
+        _DEPENDENCY_STATUS_CACHE["timestamp"] = now
     return result

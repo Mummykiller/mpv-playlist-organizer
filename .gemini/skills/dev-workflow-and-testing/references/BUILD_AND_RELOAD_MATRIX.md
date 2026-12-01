@@ -22,9 +22,9 @@ Only the target files listed in `testing_tools/generate_js.py:CONFIG` are auto-g
 - **ES modules (background / popup):** `contextMenu.js`, `item_processor.js`, `nativeLink.js`, `playlistManager.js`, `settings.js`, `storageManager.js`.
 
 ### Transpilation Mechanism (`testing_tools/generate_js.py:render_module_js`)
-1. Strips ES module `import { ... } from "..."` statements and maps imported symbols to their global namespace aliases (`const normalizeKeys = window.MPV_INTERNAL.normalizeKeys;`).
-2. Converts `export class`, `export function`, and `export const` declarations into namespace assignments (`const Foo = MPV.Foo = class Foo ...`).
-3. Wraps the output in an IIFE initializing `window.<NAMESPACE> = window.<NAMESPACE> || {};`.
+1. Strips ES module `import { ... } from "..."` statements (handling single/double quotes and `as` aliases) and maps imported symbols to their global namespace aliases (`const normalizeKeys = window.MPV_INTERNAL.normalizeKeys;`).
+2. Converts `export class`, `export function`, `export const`, and `export { ... };` declarations into namespace assignments (`const Foo = MPV.Foo = class Foo ...`), preserving multi-line template literals without tab-prefixing inner lines.
+3. Wraps the output in an IIFE initializing `window.<NAMESPACE> = window.<NAMESPACE> || {};`, fails fast if any residual top-level `import`/`export` remains, and atomically writes the output with `0o644` permissions (`os.chmod(tmp_path, 0o644)` before `os.replace`).
 
 ---
 

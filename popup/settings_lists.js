@@ -1,6 +1,44 @@
 // popup/settings_lists.js
 // Extracted list/pill editors and buffering presets for OptionsManager.
 
+let pillListEditQueue = Promise.resolve();
+
+function enqueuePillListOp(taskFn) {
+	const next = pillListEditQueue.then(taskFn);
+	pillListEditQueue = next.catch(() => {});
+	return next;
+}
+
+export function normalizeRestrictedDomain(rawInput) {
+	if (typeof rawInput !== "string") return null;
+	const trimmed = rawInput.trim().toLowerCase();
+	if (!trimmed || /\s/.test(trimmed)) return null;
+
+	let hostname = "";
+	try {
+		const parsed = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+		if (parsed.username || parsed.password) return null;
+		hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+	} catch (e) {
+		console.debug("[Settings] Invalid domain format:", e);
+		return null;
+	}
+
+	if (!hostname || hostname.length > 253) return null;
+	if (hostname === "localhost") return "localhost";
+
+	const labels = hostname.split(".");
+	if (labels.length < 2) return null;
+	const labelRe = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+	if (!labels.every((label) => labelRe.test(label))) return null;
+
+	const tld = labels[labels.length - 1];
+	if (!/^(?:[a-z]{2,63}|xn--[a-z0-9]{1,59})$/.test(tld)) return null;
+
+	return hostname;
+}
+
 export function renderRestrictedDomainsList(domains = []) {
 	const container = document.getElementById("restricted-domains-list-container");
 	if (!container) return;
@@ -15,77 +53,73 @@ export function renderRestrictedDomainsList(domains = []) {
 	});
 }
 
-export async function addRestrictedDomain(ctx) {
+export function addRestrictedDomain(ctx) {
 	const input = document.getElementById("restricted-domain-input");
-	if (!input) return;
-	let newDomain = input.value.trim().toLowerCase();
-	if (!newDomain) return;
+	if (!input) return Promise.resolve();
+	const raw = input.value.trim();
+	if (!raw) return Promise.resolve();
 
-	try {
-		if (newDomain.includes("://")) {
-			newDomain = new URL(newDomain).hostname;
-		} else {
-			newDomain = newDomain.split("/")[0];
+	const newDomain = normalizeRestrictedDomain(raw);
+	if (!newDomain) {
+		ctx.showStatus('Invalid format. Use "domain.com" or "localhost"', true);
+		return Promise.resolve();
+	}
+
+	input.value = "";
+
+	return enqueuePillListOp(async () => {
+		try {
+			const response = await ctx.sendMessageAsync({
+				action: "get_ui_preferences",
+			});
+			const currentDomains = response?.preferences?.restrictedDomains || [];
+
+			if (!currentDomains.includes(newDomain)) {
+				const newDomains = [...currentDomains, newDomain];
+				const saveRes = await ctx.sendMessageAsync({
+					action: "set_ui_preferences",
+					preferences: { restrictedDomains: newDomains },
+				});
+				if (saveRes && saveRes.success === false) {
+					throw new Error(saveRes.error || "Failed to save restricted domain.");
+				}
+				renderRestrictedDomainsList(newDomains);
+				ctx.showStatus(`Domain "${newDomain}" restricted.`);
+			} else {
+				ctx.showStatus("Domain already in list.", true);
+			}
+		} catch (err) {
+			ctx.showStatus(
+				`Failed to add restricted domain: ${err?.message || err}`,
+				true,
+			);
 		}
-	} catch (e) {
-		console.debug("[Settings] Invalid domain format:", e);
-	}
+	});
+}
 
-	if (!/^[a-z0-9]+([-.]{1}[a-z0-9]+)*\.[a-z]{2,13}$/.test(newDomain)) {
-		ctx.showStatus('Invalid format. Use "domain.com"', true);
-		return;
-	}
-
-	try {
-		const response = await ctx.sendMessageAsync({
-			action: "get_ui_preferences",
-		});
-		const currentDomains = response?.preferences?.restrictedDomains || [];
-
-		if (!currentDomains.includes(newDomain)) {
-			const newDomains = [...currentDomains, newDomain];
+export function removeRestrictedDomain(ctx, domainToRemove) {
+	return enqueuePillListOp(async () => {
+		try {
+			const response = await ctx.sendMessageAsync({
+				action: "get_ui_preferences",
+			});
+			const currentDomains = response?.preferences?.restrictedDomains || [];
+			const newDomains = currentDomains.filter((d) => d !== domainToRemove);
 			const saveRes = await ctx.sendMessageAsync({
 				action: "set_ui_preferences",
 				preferences: { restrictedDomains: newDomains },
 			});
 			if (saveRes && saveRes.success === false) {
-				throw new Error(saveRes.error || "Failed to save restricted domain.");
+				throw new Error(saveRes.error || "Failed to remove restricted domain.");
 			}
 			renderRestrictedDomainsList(newDomains);
-			ctx.showStatus(`Domain "${newDomain}" restricted.`);
-		} else {
-			ctx.showStatus("Domain already in list.", true);
+		} catch (err) {
+			ctx.showStatus(
+				`Failed to remove restricted domain: ${err?.message || err}`,
+				true,
+			);
 		}
-		input.value = "";
-	} catch (err) {
-		ctx.showStatus(
-			`Failed to add restricted domain: ${err?.message || err}`,
-			true,
-		);
-	}
-}
-
-export async function removeRestrictedDomain(ctx, domainToRemove) {
-	try {
-		const response = await ctx.sendMessageAsync({
-			action: "get_ui_preferences",
-		});
-		const currentDomains = response?.preferences?.restrictedDomains || [];
-		const newDomains = currentDomains.filter((d) => d !== domainToRemove);
-		const saveRes = await ctx.sendMessageAsync({
-			action: "set_ui_preferences",
-			preferences: { restrictedDomains: newDomains },
-		});
-		if (saveRes && saveRes.success === false) {
-			throw new Error(saveRes.error || "Failed to remove restricted domain.");
-		}
-		renderRestrictedDomainsList(newDomains);
-	} catch (err) {
-		ctx.showStatus(
-			`Failed to remove restricted domain: ${err?.message || err}`,
-			true,
-		);
-	}
+	});
 }
 
 export function renderMpvFlagsList(flags = []) {
@@ -231,59 +265,64 @@ export function renderBuiltInFilterList() {
 	});
 }
 
-export async function addScraperFilterWord(ctx) {
+export function addScraperFilterWord(ctx) {
 	const input = document.getElementById("scraper-filter-input");
-	if (!input) return;
+	if (!input) return Promise.resolve();
 	const newWord = input.value.trim().toLowerCase();
-	if (!newWord) return;
+	if (!newWord) return Promise.resolve();
 
-	try {
-		const response = await ctx.sendMessageAsync({
-			action: "get_ui_preferences",
-		});
-		const currentWords = response?.preferences?.scraperFilterWords || [];
+	input.value = "";
 
-		if (!currentWords.includes(newWord)) {
-			const newWords = [...currentWords, newWord];
+	return enqueuePillListOp(async () => {
+		try {
+			const response = await ctx.sendMessageAsync({
+				action: "get_ui_preferences",
+			});
+			const currentWords = response?.preferences?.scraperFilterWords || [];
+
+			if (!currentWords.includes(newWord)) {
+				const newWords = [...currentWords, newWord];
+				const saveRes = await ctx.sendMessageAsync({
+					action: "set_ui_preferences",
+					preferences: { scraperFilterWords: newWords },
+				});
+				if (saveRes && saveRes.success === false) {
+					throw new Error(saveRes.error || "Failed to save scraper filter word.");
+				}
+				renderScraperFilterList(newWords);
+			}
+		} catch (err) {
+			ctx.showStatus(
+				`Failed to add scraper filter word: ${err?.message || err}`,
+				true,
+			);
+		}
+	});
+}
+
+export function removeScraperFilterWord(ctx, wordToRemove) {
+	return enqueuePillListOp(async () => {
+		try {
+			const response = await ctx.sendMessageAsync({
+				action: "get_ui_preferences",
+			});
+			const currentWords = response?.preferences?.scraperFilterWords || [];
+			const newWords = currentWords.filter((word) => word !== wordToRemove);
 			const saveRes = await ctx.sendMessageAsync({
 				action: "set_ui_preferences",
 				preferences: { scraperFilterWords: newWords },
 			});
 			if (saveRes && saveRes.success === false) {
-				throw new Error(saveRes.error || "Failed to save scraper filter word.");
+				throw new Error(saveRes.error || "Failed to remove scraper filter word.");
 			}
 			renderScraperFilterList(newWords);
+		} catch (err) {
+			ctx.showStatus(
+				`Failed to remove scraper filter word: ${err?.message || err}`,
+				true,
+			);
 		}
-		input.value = "";
-	} catch (err) {
-		ctx.showStatus(
-			`Failed to add scraper filter word: ${err?.message || err}`,
-			true,
-		);
-	}
-}
-
-export async function removeScraperFilterWord(ctx, wordToRemove) {
-	try {
-		const response = await ctx.sendMessageAsync({
-			action: "get_ui_preferences",
-		});
-		const currentWords = response?.preferences?.scraperFilterWords || [];
-		const newWords = currentWords.filter((word) => word !== wordToRemove);
-		const saveRes = await ctx.sendMessageAsync({
-			action: "set_ui_preferences",
-			preferences: { scraperFilterWords: newWords },
-		});
-		if (saveRes && saveRes.success === false) {
-			throw new Error(saveRes.error || "Failed to remove scraper filter word.");
-		}
-		renderScraperFilterList(newWords);
-	} catch (err) {
-		ctx.showStatus(
-			`Failed to remove scraper filter word: ${err?.message || err}`,
-			true,
-		);
-	}
+	});
 }
 
 export function getBufferingPresets() {

@@ -390,5 +390,131 @@ class TestLoggingSystem(BaseTestCase):
                 self.assertIn(" - ", line, f"Corrupted unformatted line in {name}: {line}")
                 self.assertFalse(line.startswith(" "), f"Interleaved line start in {name}: {line}")
 
+    def test_windows_forward_slash_masking(self):
+        """Section 2.3: mask_path redacts both native backslash and forward-slash normalized Windows paths."""
+        home_win = r"C:\Users\Alice"
+        data_win = r"C:\Users\Alice\AppData\Roaming\MPVPlaylistOrganizer"
+        app_win = r"C:\Users\Alice\Projects\mpv-playlist-organizer"
+
+        msg = (
+            "Error opening C:/Users/Alice/AppData/Roaming/MPVPlaylistOrganizer/config.json "
+            "from C:/Users/Alice/Projects/mpv-playlist-organizer/native_host.py "
+            "for user C:/Users/Alice/Videos/clip.mkv"
+        )
+        masked = security.mask_path(msg, data_win, app_win, home_win)
+        self.assertIn("<DATA_DIR>/config.json", masked)
+        self.assertIn("<APP_DIR>/native_host.py", masked)
+        self.assertIn("<HOME>/Videos/clip.mkv", masked)
+        self.assertNotIn("Alice", masked)
+
+    def test_unified_diagnostics_masks_logs_and_caps_js_diagnostics(self):
+        """Section 2.3: handle_get_unified_diagnostics masks paths in log tails and caps oversized js_diagnostics."""
+        from unittest.mock import MagicMock
+        from utils.handlers.data_handler import DataHandler, MAX_JS_DIAGNOSTICS_BYTES
+        from utils import native_link
+
+        # Write an unmasked crash-like entry directly to native_host.log
+        with open(self.main_log, "a", encoding="utf-8") as f:
+            f.write(f"Crash at {self.test_dir}/secret_playlist.json?token=supersecret123\n")
+
+        ctx = MagicMock()
+        ctx.data_dir = self.test_dir
+        ctx.script_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        ctx.diagnostic_collector = None
+        handler = DataHandler(ctx)
+
+        huge_js_diag = {"blob": "X" * (MAX_JS_DIAGNOSTICS_BYTES + 10_000)}
+        req = native_link.DataSyncRequest(action="get_unified_diagnostics", data=huge_js_diag)
+        res = handler.handle_get_unified_diagnostics(req)
+
+        self.assertTrue(res.get("success"))
+        native_log_out = res.get("nativeLog", "")
+        self.assertIn("<DATA_DIR>/secret_playlist.json", native_log_out)
+        self.assertIn("token=[REDACTED]", native_log_out)
+        self.assertNotIn(self.test_dir, native_log_out)
+        self.assertNotIn("supersecret123", native_log_out)
+
+        js_diag_out = res.get("jsDiagnostics", {})
+        self.assertTrue(js_diag_out.get("truncated"))
+        self.assertLessEqual(len(js_diag_out.get("preview", "")), MAX_JS_DIAGNOSTICS_BYTES)
+
+    def test_send_message_binary_default_str_and_error_fallback(self):
+        """Sections 1.4 & 2.3: send_message_binary uses default=str, preserves TranslatedEnvelope, and emits fallback frame with request_id."""
+        import io
+        import json
+        import struct
+        from datetime import datetime
+        from unittest.mock import patch
+        import native_host
+        from utils import native_link
+
+        def decode_frame(raw_bytes):
+            self.assertGreaterEqual(len(raw_bytes), 4)
+            length = struct.unpack("@I", raw_bytes[:4])[0]
+            return json.loads(raw_bytes[4:4 + length].decode("utf-8"))
+
+        # 1. default=str handles non-JSON-native objects like datetime/set cleanly
+        fake_stdout = io.BytesIO()
+        fake_wrapper = type("FakeStdout", (), {"buffer": fake_stdout})()
+        with patch.object(sys, "stdout", fake_wrapper):
+            native_host.send_message_binary({
+                "action": "test_event",
+                "request_id": "req-dt",
+                "when": datetime(2026, 1, 1, 12, 0, 0),
+                "tags": {"a"},
+            })
+        decoded = decode_frame(fake_stdout.getvalue())
+        self.assertEqual(decoded["request_id"], "req-dt")
+        self.assertIn("2026-01-01", decoded["when"])
+
+        # 2. TranslatedEnvelope with PreservedList skips redundant _translate_keys
+        fake_stdout2 = io.BytesIO()
+        fake_wrapper2 = type("FakeStdout", (), {"buffer": fake_stdout2})()
+        env = native_link.success(
+            data=[{"snake_item_key": 1}],
+            preserve_data_keys=True,
+            request_id="req-list",
+        )
+        with patch.object(sys, "stdout", fake_wrapper2):
+            native_host.send_message_binary(env)
+        decoded2 = decode_frame(fake_stdout2.getvalue())
+        self.assertEqual(decoded2["request_id"], "req-list")
+        self.assertEqual(decoded2["data"], [{"snake_item_key": 1}])
+
+        # 3. Serialization failure emits fallback native_link.failure preserving request_id
+        class ExplodingValue:
+            def __str__(self):
+                raise RuntimeError("boom during serialization")
+
+        fake_stdout3 = io.BytesIO()
+        fake_wrapper3 = type("FakeStdout", (), {"buffer": fake_stdout3})()
+        bad_payload = {"action": "bad_op", "request_id": "req-fail-42", "bad": ExplodingValue()}
+        with patch.object(sys, "stdout", fake_wrapper3):
+            native_host.send_message_binary(bad_payload)
+        decoded3 = decode_frame(fake_stdout3.getvalue())
+        self.assertFalse(decoded3["success"])
+        self.assertEqual(decoded3["request_id"], "req-fail-42")
+        self.assertIn("Internal serialization error", decoded3["error"])
+
+    def test_last_mpv_command_file_permissions(self):
+        """Section 2.3: MpvCommandBuilder writes last_mpv_command.txt with 0o600 permissions on POSIX."""
+        import platform
+        import stat
+        import file_io
+        import services
+
+        if platform.system() == "Windows":
+            self.skipTest("POSIX permissions test")
+
+        orig_data_dir = file_io.DATA_DIR
+        file_io.initialize_paths(self.test_dir)
+        try:
+            services.construct_mpv_command(mpv_exe="mpv", url="https://example.com/v.mp4")
+            cmd_file = os.path.join(self.test_dir, "last_mpv_command.txt")
+            self.assertTrue(os.path.exists(cmd_file))
+            self.assertEqual(stat.S_IMODE(os.stat(cmd_file).st_mode), 0o600)
+        finally:
+            file_io.initialize_paths(orig_data_dir)
+
 if __name__ == '__main__':
     unittest.main()

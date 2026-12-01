@@ -15,20 +15,18 @@ def setup_script_env():
     os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 
     current_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+    module_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    # Check if we are in 'utils' subdirectory or executed directly
-    # Heuristic: Look for 'native_host.py' to find root
-
-    # Check if current_dir is root
+    # Check if we are in 'utils' subdirectory, executed directly, or imported via test/wrapper
     if os.path.exists(os.path.join(current_dir, 'native_host.py')):
-        if current_dir not in sys.path:
-            sys.path.insert(0, current_dir)
-
-    # Check if parent is root (e.g. running utils/script.py)
+        project_root = current_dir
     elif os.path.exists(os.path.join(os.path.dirname(current_dir), 'native_host.py')):
         project_root = os.path.dirname(current_dir)
-        if project_root not in sys.path:
-            sys.path.insert(0, project_root)
+    else:
+        project_root = module_root
+
+    if project_root and project_root not in sys.path:
+        sys.path.insert(0, project_root)
 
 class BaseCLI:
     """

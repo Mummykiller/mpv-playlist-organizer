@@ -8,6 +8,7 @@ import {
 	syncYtToolsRegistration,
 	setYtToolsEnabled,
 	handleSaveYouTubeLinkToLibrary,
+	handleYtLibraryMutation,
 	initYtToolsActionIconSync,
 	YT_LIBRARY_MENU_ID,
 } from "./background/yt_tools_service.js";
@@ -29,7 +30,7 @@ import { logger } from "./utils/SystemLogger.module.js";
 import { addNativeListener, setLogBroadcaster } from "./utils/nativeConnection.module.js";
 import { nativeLink } from "./utils/nativeLink.js";
 import * as playlistManager from "./utils/playlistManager.js";
-import { isValidWebUrl } from "./utils/security.module.js";
+import { isSafeWebUrl } from "./utils/security.module.js";
 
 setLogBroadcaster(broadcastLog);
 
@@ -479,7 +480,21 @@ const actionHandlers = {
 		);
 		return res;
 	},
+	shinku_yt_library_mutate: handleYtLibraryMutation,
 };
+
+const POPUP_ONLY_ADMIN_ACTIONS = new Set([
+	"import_from_file",
+	"export_data",
+	"export_playlists",
+	"export_all_playlists_separately",
+	"export_folder_playlist",
+	"export_settings",
+	"open_export_folder",
+	"manual_ytdlp_update",
+	"force_refresh_dependencies",
+	"set_yt_tools_enabled",
+]);
 
 // Centralized Python Log Listener
 addNativeListener("log", (data) => {
@@ -650,9 +665,16 @@ async function startNativeHostHeartbeat() {
 startNativeHostHeartbeat();
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-	if (sender.id && sender.id !== chrome.runtime.id) return false;
+	if (sender?.id !== chrome.runtime.id) return false;
 	if (request?.log && !request?.action) return false;
 	if (!request?.action || !Object.hasOwn(actionHandlers, request.action)) {
+		return false;
+	}
+	if (POPUP_ONLY_ADMIN_ACTIONS.has(request.action) && sender?.tab) {
+		sendResponse({
+			success: false,
+			error: `Forbidden: action '${request.action}' requires extension popup context.`,
+		});
 		return false;
 	}
 	const handler = actionHandlers[request.action];
@@ -705,6 +727,9 @@ chrome.runtime.onInstalled.addListener(async () => {
 if (chrome.runtime.onStartup?.addListener) {
 	chrome.runtime.onStartup.addListener(async () => {
 		try {
+			await activeTasksInitPromise;
+			activeTasks.clear();
+			await chrome.storage.local.remove("mpv_active_tasks").catch(() => {});
 			await syncYtToolsRegistration().catch((e) => logger.debug(`[YT Tools] onStartup sync skipped: ${e?.message}`));
 			await updateContextMenus(storage);
 			await reinjectContentScripts();
@@ -726,6 +751,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 			syncMetadataCache().catch((e) => logger.debug(`[Background] Alarm metadata sync failed: ${e.message}`));
 		} else if (alarm.name === "sync-to-native-host") {
 			flushPendingSync().catch((e) => logger.debug(`[Background] Sync alarm failed: ${e.message}`));
+		} else if (alarm.name.startsWith(m3u8_scanner_handlers.SCANNER_CLEANUP_ALARM_PREFIX)) {
+			m3u8_scanner_handlers
+				.handleScannerCleanupAlarm(alarm.name)
+				.catch((e) => logger.debug(`[Background] Scanner cleanup alarm failed: ${e.message}`));
 		} else if (alarm.name === AUTO_ADD_ALARM_NAME) {
 			(async () => {
 				await autoAddInitPromise;
@@ -745,7 +774,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 	try {
 		const { menuItemId, linkUrl, srcUrl, pageUrl } = info;
 		const targetUrl = linkUrl || srcUrl || pageUrl;
-		if (!targetUrl || !isValidWebUrl(targetUrl)) {
+		if (!targetUrl || !isSafeWebUrl(targetUrl)) {
 			logger.warn(`[Background] Rejected unsafe/invalid context menu URL: ${String(targetUrl || "").slice(0, 128)}`);
 			return;
 		}
@@ -820,6 +849,59 @@ function isScriptableUrl(urlStr) {
 }
 
 const injectingTabs = new Set();
+const injectionRetryTimers = new Map(); // tabId -> timeoutId
+const injectionFailureCooldowns = new Map(); // tabId -> { url, until }
+const INJECTION_FAILURE_COOLDOWN_MS = 60000;
+const INJECTION_PING_TIMEOUT_MS = 1000;
+
+function clearInjectionRetryTimer(tabId) {
+	if (injectionRetryTimers.has(tabId)) {
+		clearTimeout(injectionRetryTimers.get(tabId));
+		injectionRetryTimers.delete(tabId);
+	}
+}
+
+function scheduleInjectionRetry(tabId, nextAttempt, delayMs) {
+	clearInjectionRetryTimer(tabId);
+	const timerId = setTimeout(() => {
+		injectionRetryTimers.delete(tabId);
+		injectIntoTab(tabId, nextAttempt);
+	}, delayMs);
+	injectionRetryTimers.set(tabId, timerId);
+}
+
+function pingTabWithTimeout(tabId, timeoutMs = INJECTION_PING_TIMEOUT_MS) {
+	return new Promise((resolve) => {
+		let settled = false;
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			resolve(false);
+		}, timeoutMs);
+		chrome.tabs
+			.sendMessage(tabId, { action: "ping" })
+			.then((res) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve(Boolean(res?.success));
+			})
+			.catch((err) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				logger.debug(`[Background] Ping failed for tab ${tabId}: ${err?.message}`);
+				resolve(false);
+			});
+	});
+}
+
+if (chrome.tabs?.onRemoved?.addListener) {
+	chrome.tabs.onRemoved.addListener((tabId) => {
+		clearInjectionRetryTimer(tabId);
+		injectionFailureCooldowns.delete(tabId);
+	});
+}
 
 async function injectIntoTab(tabOrId, attempt = 1) {
 	const tabId = typeof tabOrId === "object" ? tabOrId.id : tabOrId;
@@ -843,6 +925,8 @@ async function injectIntoTab(tabOrId, attempt = 1) {
 			return null;
 		});
 		if (!tab) {
+			clearInjectionRetryTimer(tabId);
+			injectionFailureCooldowns.delete(tabId);
 			logger.debug(`[Background] injectIntoTab: Tab ${tabId} no longer exists. Skipping.`, { persist: false });
 			return;
 		}
@@ -858,8 +942,22 @@ async function injectIntoTab(tabOrId, attempt = 1) {
 		}
 
 		if (!isScriptableUrl(tab.url)) {
+			clearInjectionRetryTimer(tabId);
 			logger.debug(`[Background] injectIntoTab: Tab ${tabId} (${tab.url}) is a restricted or non-scriptable page. Skipping.`);
 			return;
+		}
+
+		if (attempt === 1) {
+			const cooldown = injectionFailureCooldowns.get(tabId);
+			if (cooldown) {
+				if (cooldown.url === tab.url && Date.now() < cooldown.until) {
+					logger.debug(`[Background] injectIntoTab: Tab ${tabId} is in failure cooldown for ${tab.url}. Skipping.`, { persist: false });
+					return;
+				}
+				if (cooldown.url !== tab.url || Date.now() >= cooldown.until) {
+					injectionFailureCooldowns.delete(tabId);
+				}
+			}
 		}
 
 		const MAX_ATTEMPTS = 3;
@@ -880,34 +978,29 @@ async function injectIntoTab(tabOrId, attempt = 1) {
 						url.hostname === domain || url.hostname.endsWith("." + domain),
 				)
 			) {
+				clearInjectionRetryTimer(tabId);
 				logger.debug(`[Background] Skipping injection for restricted domain: ${url.hostname}`, { persist: false });
 				return;
 			}
 
-			// 2. Early Exit Check - ONLY on the first attempt.
-			if (attempt === 1) {
-				const isAlive = await chrome.tabs
-					.sendMessage(tab.id, { action: "ping" })
-					.then((res) => res?.success)
-					.catch((err) => {
-						logger.debug(`[Background] Early exit ping failed: ${err?.message}`);
-						return false;
-					});
-
-				if (isAlive) {
-					logger.debug(`[Background] Tab ${tab.id} already has a responsive script. Syncing...`, { persist: false });
-					let origin = null;
-					try {
-						origin = new URL(tab.url).origin;
-					} catch (e) {
-						logger.debug(`[Background] URL origin parse failed: ${e.message}`);
-					}
-					await ui_state_handlers.handleContentScriptInit(
-						{},
-						{ tab: tab, origin: origin },
-					);
-					return;
+			// 2. Early Exit Liveness Check on ALL attempts (attempt >= 1) with 1000ms timeout
+			// so delayed retries never tear down an already-recovered controller.
+			const isAlive = await pingTabWithTimeout(tab.id, INJECTION_PING_TIMEOUT_MS);
+			if (isAlive) {
+				clearInjectionRetryTimer(tabId);
+				injectionFailureCooldowns.delete(tabId);
+				logger.debug(`[Background] Tab ${tab.id} already has a responsive script. Syncing...`, { persist: false });
+				let origin = null;
+				try {
+					origin = new URL(tab.url).origin;
+				} catch (e) {
+					logger.debug(`[Background] URL origin parse failed: ${e.message}`);
 				}
+				await ui_state_handlers.handleContentScriptInit(
+					{},
+					{ tab: tab, origin: origin },
+				);
+				return;
 			}
 
 			logger.debug(`[Background] Injecting content script into tab ${tab.id} (Attempt ${attempt}/${MAX_ATTEMPTS})...`, { persist: false });
@@ -922,6 +1015,14 @@ async function injectIntoTab(tabOrId, attempt = 1) {
 							typeof window.mpvControllerInstance.teardown === "function"
 						) {
 							window.mpvControllerInstance.teardown();
+						}
+						const modalHost = document.getElementById("mpv-page-level-modal-host");
+						if (modalHost) {
+							if (typeof modalHost._closeModal === "function") {
+								modalHost._closeModal(false);
+							} else {
+								modalHost.remove();
+							}
 						}
 						[
 							"m3u8-controller-host",
@@ -946,24 +1047,25 @@ async function injectIntoTab(tabOrId, attempt = 1) {
 
 			// 4. Verification Ping (with a small delay to allow scripts to boot)
 			await new Promise(r => setTimeout(r, 200));
-			const confirmedAlive = await chrome.tabs
-				.sendMessage(tab.id, { action: "ping" })
-				.then((res) => res?.success)
-				.catch((err) => {
-					logger.debug(`[Background] Verification ping failed: ${err?.message}`);
-					return false;
-				});
+			const confirmedAlive = await pingTabWithTimeout(tab.id, INJECTION_PING_TIMEOUT_MS);
 
 			if (!confirmedAlive && attempt < MAX_ATTEMPTS) {
 				logger.warn(`[Background] Injection Verification FAILED for tab ${tab.id}. Retrying in ${RETRY_DELAY/1000}s...`, { persist: true });
-				setTimeout(() => injectIntoTab(tabId, attempt + 1), RETRY_DELAY);
+				scheduleInjectionRetry(tabId, attempt + 1, RETRY_DELAY);
 			} else if (!confirmedAlive && attempt === MAX_ATTEMPTS) {
+				clearInjectionRetryTimer(tabId);
+				injectionFailureCooldowns.set(tabId, {
+					url: tab.url,
+					until: Date.now() + INJECTION_FAILURE_COOLDOWN_MS,
+				});
 				logger.error(`[Background] ALL injection attempts failed for tab ${tab.id}. Content script could not be verified.`, { persist: true });
 				broadcastLog({
 					text: `[System]: Failed to connect to page controller on tab ${tab.id} after ${MAX_ATTEMPTS} attempts. Please refresh the tab.`,
 					type: "error",
 				});
 			} else if (confirmedAlive) {
+				clearInjectionRetryTimer(tabId);
+				injectionFailureCooldowns.delete(tabId);
 				logger.debug(`[Background] Content script successfully injected and verified for tab ${tab.id} (Attempt ${attempt}).`, { persist: false });
 			}
 		} catch (err) {
@@ -974,14 +1076,24 @@ async function injectIntoTab(tabOrId, attempt = 1) {
 				errorMsg.includes("The extensions gallery cannot be scripted");
 
 			if (isPermissionError) {
+				clearInjectionRetryTimer(tabId);
+				injectionFailureCooldowns.set(tabId, {
+					url: tab.url,
+					until: Date.now() + INJECTION_FAILURE_COOLDOWN_MS,
+				});
 				logger.debug(`[Background] Skipping injection for tab ${tabId} (${errorMsg}).`, { persist: false });
 				return;
 			}
 
 			if (attempt < MAX_ATTEMPTS) {
 				logger.warn(`[Background] Error in injection attempt ${attempt} for tab ${tabId}: ${errorMsg}. Retrying...`, { persist: true });
-				setTimeout(() => injectIntoTab(tabId, attempt + 1), RETRY_DELAY);
+				scheduleInjectionRetry(tabId, attempt + 1, RETRY_DELAY);
 			} else {
+				clearInjectionRetryTimer(tabId);
+				injectionFailureCooldowns.set(tabId, {
+					url: tab.url,
+					until: Date.now() + INJECTION_FAILURE_COOLDOWN_MS,
+				});
 				logger.error(`[Background] Fatal injection error after ${MAX_ATTEMPTS} attempts for tab ${tabId}: ${errorMsg}`, { persist: true });
 				broadcastLog({
 					text: `[System]: Content script injection failed for tab ${tabId}: ${errorMsg}`,

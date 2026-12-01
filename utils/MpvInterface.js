@@ -114,7 +114,7 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				data,
 				...extra
 			});
-			if (res?.success) {
+			if (Boolean(res?.success && res.item)) {
 				const MPV = window.MPV_INTERNAL;
 				const pbState = MPV?.playbackStateManager?.state;
 				if (pbState?.isRunning && (!pbState.folderId || pbState.folderId.toLowerCase() === folderId.toLowerCase())) {

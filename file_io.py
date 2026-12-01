@@ -40,7 +40,12 @@ def get_user_data_dir():
 
     target = os.path.join(base, app_name)
     try:
-        os.makedirs(target, exist_ok=True)
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        if system != "Windows":
+            try:
+                os.chmod(target, 0o700)
+            except OSError as chmod_err:
+                logging.debug(f"[PY][IO] Could not chmod DATA_DIR {target}: {chmod_err}")
         if not os.access(target, os.W_OK):
             raise OSError("Directory not writable")
         return target
@@ -48,7 +53,12 @@ def get_user_data_dir():
         import tempfile
         fallback = os.path.join(tempfile.gettempdir(), app_name)
         try:
-            os.makedirs(fallback, exist_ok=True)
+            os.makedirs(fallback, mode=0o700, exist_ok=True)
+            if system != "Windows":
+                try:
+                    os.chmod(fallback, 0o700)
+                except OSError as chmod_err:
+                    logging.debug(f"[PY][IO] Could not chmod fallback DATA_DIR {fallback}: {chmod_err}")
             if not os.access(fallback, os.W_OK):
                 raise OSError("Fallback directory not writable")
             return fallback
@@ -352,9 +362,17 @@ def _merge_playlists(existing_playlist, new_playlist):
 
         existing_item = existing_map.get(item_id)
         if existing_item:
-            # Compare timestamps (ms)
-            new_ts = new_item.get('last_modified', 0)
-            old_ts = existing_item.get('last_modified', 0)
+            # Compare timestamps (ms), coercing malformed/None values safely
+            def _coerce_ts(val):
+                if val is None or isinstance(val, bool):
+                    return 0
+                try:
+                    return int(val)
+                except (ValueError, TypeError):
+                    return 0
+
+            new_ts = _coerce_ts(new_item.get('last_modified'))
+            old_ts = _coerce_ts(existing_item.get('last_modified'))
 
             if new_ts >= old_ts:
                 merged_playlist.append(new_item)
@@ -509,7 +527,7 @@ def _safe_json_load(filepath, default_factory=dict):
                     logging.error(f"[PY][IO] Expected JSON object in {path}, got {type(loaded).__name__}")
                     return None
                 return loaded
-        except (json.JSONDecodeError, IOError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
             logging.error(f"[PY][IO] Failed to load JSON from {path}: {e}")
             return None
 
@@ -540,13 +558,18 @@ def get_mpv_executable():
     # 1. Fallback to Configured Path (Highest priority if user set it)
     config = get_settings()
     configured_mpv_path = config.get("mpv_path")
-    if configured_mpv_path:
+    if configured_mpv_path and isinstance(configured_mpv_path, str):
+        candidate = None
         if os.path.isdir(configured_mpv_path):
             full_path = os.path.join(configured_mpv_path, mpv_default_name)
-            if os.path.exists(full_path):
-                return os.path.abspath(full_path)
-        elif os.path.exists(configured_mpv_path):
-            return os.path.abspath(configured_mpv_path)
+            if os.path.isfile(full_path):
+                candidate = os.path.abspath(full_path)
+        elif os.path.isfile(configured_mpv_path):
+            candidate = os.path.abspath(configured_mpv_path)
+        if candidate and security.is_safe_executable_path(candidate, "mpv_path"):
+            return candidate
+        if configured_mpv_path != mpv_default_name:
+            logging.warning(f"[PY][IO] Ignoring unsafe or invalid configured mpv_path: {configured_mpv_path}")
 
     # 2. Prioritize System PATH
     found_in_path = shutil.which(mpv_default_name)
@@ -565,7 +588,7 @@ def get_mpv_executable():
 
     for d in search_dirs:
         local_path = os.path.join(d, mpv_default_name)
-        if os.path.exists(local_path):
+        if os.path.isfile(local_path) and security.is_safe_executable_path(local_path, "mpv_path"):
             return os.path.abspath(local_path)
 
     return mpv_default_name
@@ -592,34 +615,22 @@ def sanitize_ytdlp_options(options_str, allow_settings_flags=False):
     return security.sanitize_ytdlp_options(options_str, allow_settings_flags=allow_settings_flags)
 
 def merge_ytdlp_options(*args, allow_settings_flags=False):
-    """Merges multiple ytdl-raw-options strings into one, deduplicating keys. Handles escaped commas."""
+    """Merges multiple ytdl-raw-options strings into one, deduplicating keys."""
     merged_map = {}
     for options_str in args:
-        if not options_str:
+        if not options_str or not isinstance(options_str, str):
             continue
-        # Split by comma NOT preceded by backslash
-        parts = re.split(r'(?<!\\),', options_str)
-        last_key = None
-        for part in parts:
+        for part in options_str.split(','):
             part = part.strip()
             if not part:
                 continue
             if '=' in part:
                 key, value = part.split('=', 1)
                 clean_k = key.strip().lower()
-                merged_map[clean_k] = value
-                last_key = clean_k
+                clean_v = value.replace(',', '').replace('\\', '').replace('%', '')
+                merged_map[clean_k] = clean_v
             else:
-                clean_part = part.strip().lower().lstrip('-')
-                if (
-                    last_key in ('extractor-args', '--extractor-args')
-                    and last_key in merged_map
-                    and clean_part not in security.YTDLP_ALL_ALLOWED_FLAGS
-                ):
-                    merged_map[last_key] = f"{merged_map[last_key]}\\,{part}"
-                else:
-                    merged_map[part.strip().lower()] = ""
-                    last_key = part.strip().lower()
+                merged_map[part.strip().lower()] = ""
 
     final_parts = []
     for k, v in merged_map.items():
@@ -768,7 +779,6 @@ def get_settings():
     """Reads settings from config.json, providing default values for new keys (PY-M8)."""
     global _settings_cache, _settings_mtime, _settings_cache_file
     default_settings = {
-        "os_platform": platform.system(),
         "mpv_path": None, # Will be filled by installer or found in PATH
         "ffmpeg_path": None,
         "node_path": None,
@@ -796,7 +806,6 @@ def get_settings():
         "ytdl_quality": "best",
         "performance_profile": "default",
         "ultra_scalers": True,
-        "ultra_video_sync": True,
         "enable_display_sync": True,
         "override_display_fps": "",
         "ultra_interpolation": "oversample",
@@ -807,8 +816,6 @@ def get_settings():
         "mpv_decoder": "auto",
         "automatic_mpv_flags": [dict(f) for f in DEFAULT_AUTOMATIC_MPV_FLAGS],
         "live_removal": True,
-        "enable_per_item_mark_watched": True,
-        "clear_on_item_finish": False
     }
 
     # Fast path: check in-memory cache if mtime is unchanged

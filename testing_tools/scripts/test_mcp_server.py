@@ -507,6 +507,248 @@ class TestMcpServer(unittest.TestCase):
             self.assertIn("line 9", tailed["lines"][-1])
             self.assertNotIn("secret9", tailed["lines"][-1])
 
+    def test_resolve_data_dir_side_effect_free_and_cross_platform(self):
+        """_resolve_data_dir() computes platform DATA_DIR purely from env without creating directories."""
+        with tempfile.TemporaryDirectory(prefix="mpv_data_dir_ro_") as tmp_root:
+            nonexistent_xdg = os.path.join(tmp_root, "never_created_xdg")
+            with (
+                patch.object(tools_impl.platform, "system", return_value="Linux"),
+                patch.dict(os.environ, {"XDG_DATA_HOME": nonexistent_xdg}, clear=False),
+            ):
+                resolved_linux = tools_impl._resolve_data_dir()
+            self.assertEqual(resolved_linux, os.path.join(nonexistent_xdg, "MPVPlaylistOrganizer"))
+            self.assertFalse(os.path.exists(nonexistent_xdg))
+            self.assertFalse(os.path.exists(resolved_linux))
+
+            nonexistent_appdata = os.path.join(tmp_root, "never_created_appdata")
+            with (
+                patch.object(tools_impl.platform, "system", return_value="Windows"),
+                patch.dict(os.environ, {"APPDATA": nonexistent_appdata}, clear=False),
+            ):
+                resolved_win = tools_impl._resolve_data_dir()
+            self.assertEqual(resolved_win, os.path.join(nonexistent_appdata, "MPVPlaylistOrganizer"))
+            self.assertFalse(os.path.exists(nonexistent_appdata))
+
+            with (
+                patch.object(tools_impl.platform, "system", return_value="Darwin"),
+                patch.dict(os.environ, {"HOME": tmp_root}, clear=False),
+            ):
+                resolved_mac = tools_impl._resolve_data_dir()
+            self.assertEqual(
+                resolved_mac,
+                os.path.join(tmp_root, "Library", "Application Support", "MPVPlaylistOrganizer"),
+            )
+            self.assertFalse(os.path.exists(resolved_mac))
+
+    def test_bug_store_readonly_non_creation_and_bool_guards(self):
+        """bug_store read-only queries do not create missing DB files and reject bool arguments."""
+        with tempfile.TemporaryDirectory(prefix="mpv_bugstore_ro_") as tmp_root:
+            missing_dir = os.path.join(tmp_root, "nested_missing")
+            missing_db = os.path.join(missing_dir, "bugs.db")
+
+            q_res = bug_store.query_bug_patterns(db_path=missing_db)
+            self.assertTrue(q_res["ok"], q_res)
+            self.assertEqual(q_res["count"], 0)
+            self.assertEqual(q_res["items"], [])
+            self.assertFalse(os.path.exists(missing_db))
+            self.assertFalse(os.path.exists(missing_dir))
+
+            g_res = bug_store.get_bug_pattern("nonexistent-slug", db_path=missing_db)
+            self.assertFalse(g_res["ok"])
+            self.assertIn("not found", g_res["error"])
+            self.assertFalse(os.path.exists(missing_db))
+
+            # Bool guards for numeric & typed query arguments
+            self.assertFalse(bug_store.query_bug_patterns(min_hits=True, db_path=missing_db)["ok"])
+            self.assertFalse(bug_store.query_bug_patterns(min_hits=False, db_path=missing_db)["ok"])
+            self.assertFalse(bug_store.query_bug_patterns(limit=True, db_path=missing_db)["ok"])
+            self.assertFalse(bug_store.query_bug_patterns(limit=False, db_path=missing_db)["ok"])
+            self.assertFalse(bug_store.query_bug_patterns(include_graduated=1, db_path=missing_db)["ok"])  # type: ignore[arg-type]
+            self.assertFalse(bug_store.query_bug_patterns(category=True, db_path=missing_db)["ok"])  # type: ignore[arg-type]
+            self.assertFalse(bug_store.query_bug_patterns(search=True, db_path=missing_db)["ok"])  # type: ignore[arg-type]
+
+    def test_verify_repo_targeted_validation_and_lint_fail_closed(self):
+        """verify_repo(mode='targeted') enforces ^test_.*\\.(py|js)$ and mode='lint' fails closed on missing linters."""
+        for bad_target in (
+            "",
+            None,
+            "generate_js.py",
+            "bridge_contract.js",
+            "../test_escape.py",
+            "test_..bad.py",
+            "sub/test_foo.py",
+            "test_foo.sh",
+        ):
+            res = tools_impl.verify_repo(mode="targeted", target=bad_target)
+            self.assertFalse(res["ok"], f"Should reject targeted={bad_target!r}: {res}")
+            self.assertIn("test_*.py or test_*.js", res["error"])
+
+        # JS targeted failure combines both stdout and stderr
+        with (
+            patch.object(tools_impl.os.path, "isfile", return_value=True),
+            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/node"),
+            patch.object(tools_impl, "_run_cmd", return_value=(1, "ASSERT stdout detail", "ERR stderr detail")),
+        ):
+            js_fail = tools_impl.verify_repo(mode="targeted", target="test_dummy.js")
+        self.assertFalse(js_fail["ok"])
+        joined = "\n".join(js_fail.get("failure_lines", []))
+        self.assertIn("ASSERT stdout detail", joined)
+        self.assertIn("ERR stderr detail", joined)
+
+        # Required linters (ruff, biome, pyright, node) fail closed when missing
+        with (
+            patch.object(tools_impl.shutil, "which", return_value=None),
+            patch.object(tools_impl.os.path, "isfile", return_value=False),
+            patch.object(tools_impl, "_lint_python_ast", return_value={"ok": True, "errors": 0, "files_checked": 1}),
+            patch.object(tools_impl, "_lint_lua", return_value={"luac": {"ok": True, "skipped": True}}),
+            patch.object(tools_impl, "_lint_shellcheck", return_value={"ok": True, "skipped": True}),
+        ):
+            lint_missing = tools_impl.verify_repo(mode="lint")
+        self.assertFalse(lint_missing["ok"], lint_missing)
+        self.assertFalse(lint_missing["linters"]["ruff"]["ok"])
+        self.assertFalse(lint_missing["linters"]["biome"]["ok"])
+        self.assertFalse(lint_missing["linters"]["pyright"]["ok"])
+        self.assertFalse(lint_missing["linters"]["js_syntax"]["ok"])
+        self.assertIn("python_ast", lint_missing["linters"])
+
+    def test_lint_biome_flags_and_error_severity_filtering(self):
+        """_lint_biome passes --diagnostic-level=error --max-diagnostics=50 and drops non-error diagnostics."""
+        seen_cmds = []
+
+        biome_payload = json.dumps(
+            {
+                "diagnostics": [
+                    {
+                        "severity": "warning",
+                        "category": "lint/correctness/noUnusedVariables",
+                        "description": "unused var warning",
+                        "location": {"path": {"file": "a.js"}},
+                    },
+                    {
+                        "severity": "error",
+                        "category": "lint/correctness/noUnusedImports",
+                        "description": "real import error",
+                        "location": {"path": {"file": "b.js"}},
+                    },
+                ]
+            }
+        )
+
+        def fake_run(cmd, timeout=120):
+            seen_cmds.append(cmd)
+            return 1, biome_payload, ""
+
+        with (
+            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/biome"),
+            patch.object(tools_impl, "_run_cmd", side_effect=fake_run),
+        ):
+            res = tools_impl._lint_biome()
+
+        self.assertIn("--diagnostic-level=error", seen_cmds[0])
+        self.assertIn("--max-diagnostics=50", seen_cmds[0])
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["errors"], 1)
+        self.assertEqual(len(res["diagnostics"]), 1)
+        self.assertEqual(res["diagnostics"][0]["file"], "b.js")
+        self.assertEqual(res["diagnostics"][0]["message"], "real import error")
+
+    def test_generate_js_permissions_export_blocks_aliases_and_template_literals(self):
+        """generate_js writes 0o644, transpiles export blocks & import aliases, preserves multiline templates, and fails on residual imports/exports."""
+        if PROJECT_ROOT not in sys.path:
+            sys.path.insert(0, PROJECT_ROOT)
+        from testing_tools import generate_js, native_host_harness
+
+        with tempfile.TemporaryDirectory(prefix="mpv_genjs_test_") as tmp_dir:
+            src_rel = "sample.module.js"
+            tgt_rel = "sample.js"
+            src_path = os.path.join(tmp_dir, src_rel)
+            tgt_path = os.path.join(tmp_dir, tgt_rel)
+
+            source_code = (
+                "import { alpha as alphaAlias, beta } from './dep.module.js';\n"
+                "import * as StarDep from './star.module.js';\n"
+                "const multi = `line1\n"
+                "line2_no_tab\n"
+                "line3_${alphaAlias}\n"
+                "line4`;\n"
+                "function helper() { return beta + StarDep.val; }\n"
+                "export { multi, helper as runHelper };\n"
+            )
+            with open(src_path, "w", encoding="utf-8") as fh:
+                fh.write(source_code)
+
+            cfg = {
+                "source": src_rel,
+                "target": tgt_rel,
+                "namespace": "MPV_TEST_NS",
+                "dependencies": {
+                    "./dep.module.js": "window.MPV_DEP",
+                    "./star.module.js": "window.MPV_STAR",
+                },
+            }
+            ok = generate_js.process_file(cfg, project_root=tmp_dir)
+            self.assertTrue(ok)
+            self.assertTrue(os.path.isfile(tgt_path))
+
+            if os.name != "nt":
+                mode = os.stat(tgt_path).st_mode & 0o777
+                self.assertEqual(mode, 0o644, f"Expected 0o644, got {oct(mode)}")
+
+            with open(tgt_path, "r", encoding="utf-8") as fh:
+                rendered = fh.read()
+
+            self.assertIn("const alphaAlias = window.MPV_DEP.alpha;", rendered)
+            self.assertIn("const beta = window.MPV_DEP.beta;", rendered)
+            self.assertIn("const StarDep = window.MPV_STAR;", rendered)
+            self.assertIn("MPV.multi = multi;", rendered)
+            self.assertIn("MPV.runHelper = helper;", rendered)
+            # Inner lines of the multi-line template literal must NOT be tab-prefixed
+            self.assertIn("\nline2_no_tab\n", rendered)
+            self.assertIn("\nline3_${alphaAlias}\n", rendered)
+            self.assertIn("\nline4`;", rendered)
+            self.assertNotIn("\tline2_no_tab", rendered)
+
+            # Execute rendered JS under Node to verify exact runtime string & exports
+            node_bin = shutil.which("node")
+            if node_bin:
+                check_js = (
+                    "global.window = { MPV_DEP: { alpha: 'A', beta: 'B' }, MPV_STAR: { val: 'S' } };\n"
+                    f"require({json.dumps(tgt_path)});\n"
+                    "const ns = global.window.MPV_TEST_NS;\n"
+                    "if (ns.multi !== 'line1\\nline2_no_tab\\nline3_A\\nline4') throw new Error('Bad template: ' + JSON.stringify(ns.multi));\n"
+                    "if (ns.runHelper() !== 'BS') throw new Error('Bad helper: ' + ns.runHelper());\n"
+                )
+                node_res = subprocess.run([node_bin, "-e", check_js], capture_output=True, text=True, timeout=10)
+                self.assertEqual(node_res.returncode, 0, msg=node_res.stderr or node_res.stdout)
+
+            # Residual top-level export default or re-export must fail fast
+            for residual_src in (
+                "export default 42;\n",
+                "export { foo } from './dep.module.js';\n",
+                "import './side_effect.js';\n",
+            ):
+                with open(src_path, "w", encoding="utf-8") as fh:
+                    fh.write(residual_src)
+                with self.assertRaises(ValueError):
+                    generate_js.render_module_js(cfg, project_root=tmp_dir)
+
+            # Cross-platform native_host_harness isolated DATA_DIR path resolution
+            with patch.object(native_host_harness.platform, "system", return_value="Linux"):
+                self.assertEqual(
+                    native_host_harness._resolve_isolated_data_dir(tmp_dir),
+                    os.path.join(tmp_dir, "MPVPlaylistOrganizer"),
+                )
+            with patch.object(native_host_harness.platform, "system", return_value="Darwin"):
+                self.assertEqual(
+                    native_host_harness._resolve_isolated_data_dir(tmp_dir),
+                    os.path.join(tmp_dir, "Library", "Application Support", "MPVPlaylistOrganizer"),
+                )
+            with patch.object(native_host_harness.platform, "system", return_value="Windows"):
+                self.assertEqual(
+                    native_host_harness._resolve_isolated_data_dir(tmp_dir),
+                    os.path.join(tmp_dir, "AppData", "Roaming", "MPVPlaylistOrganizer"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

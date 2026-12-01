@@ -6,6 +6,16 @@
 (function () {
   "use strict";
 
+  const EXCLUDED_YT_HOSTS = new Set([
+    "music.youtube.com",
+    "studio.youtube.com",
+    "accounts.youtube.com",
+    "tv.youtube.com"
+  ]);
+  if (EXCLUDED_YT_HOSTS.has(String(window.location.hostname || "").toLowerCase())) {
+    return;
+  }
+
   if (typeof window.__shinkuYtContentTeardown === "function") {
     try {
       window.__shinkuYtContentTeardown();
@@ -68,7 +78,7 @@
   let isReceivingTabPause = false;
   let origIsTypeSupported = null;
   let audioCtx = null;
-  const videoGainNodes = typeof WeakMap === "function" ? new WeakMap() : null;
+  const hiddenCategories = new Set();
 
   function extractVideoId(urlStr) {
     try {
@@ -669,7 +679,7 @@
     return channelEl && channelEl.textContent ? channelEl.textContent.trim() : "";
   }
 
-  function bookmarkVideo() {
+  function bookmarkVideo(saveRequestId = null) {
     if (!toolsEnabled || !pageID) {
       return;
     }
@@ -695,7 +705,11 @@
 
     shinkuLibrary = { ...shinkuLibrary, [pageID]: { ...(shinkuLibrary[pageID] || {}), ...entry } };
     updatePlusButtonState();
-    postToBridge("SHINKU__saveToLibrary", { videoId: pageID, entry });
+    postToBridge("SHINKU__saveToLibrary", {
+      videoId: pageID,
+      entry,
+      ...(saveRequestId ? { saveRequestId } : {})
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1253,7 +1267,7 @@
 
   function syncVolumeBoost() {
     const video = getVideo();
-    if (!video || !videoGainNodes) return;
+    if (!video) return;
     const ps = getPlayerSettings();
     const enabled = isPlayerMasterOn() && Boolean(ps["volume-boost-enable"]) && isWatchPage();
     const levelPct = Number(ps["volume-boost-level"]);
@@ -1261,8 +1275,8 @@
       ? Math.max(1, Math.min(3, (Number.isFinite(levelPct) ? levelPct : 150) / 100))
       : 1;
 
-    let entry = videoGainNodes.get(video);
-    if (!entry) {
+    let entry = video.__shinkuAudioBoost;
+    if (!entry || !entry.gainNode || !entry.audioCtx) {
       if (!enabled) return;
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (typeof AudioCtx !== "function") return;
@@ -1272,18 +1286,26 @@
         const gainNode = audioCtx.createGain();
         source.connect(gainNode);
         gainNode.connect(audioCtx.destination);
-        entry = { gainNode };
-        videoGainNodes.set(video, entry);
+        entry = { audioCtx, gainNode };
+        Object.defineProperty(video, "__shinkuAudioBoost", {
+          value: entry,
+          writable: true,
+          configurable: true,
+          enumerable: false
+        });
       } catch (_err) {
         console.debug("[Shinku YT] Volume boost setup skipped:", _err?.message || _err);
         return;
       }
+    } else if (!audioCtx) {
+      audioCtx = entry.audioCtx;
     }
     entry.gainNode.gain.value = targetGain;
     // Once a <video> is routed through MediaElementAudioSourceNode, its audio stays
     // wired to audioCtx.destination even after boost is turned off—resume if suspended.
-    if (audioCtx && audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
-      audioCtx.resume().catch((err) => console.debug("[Shinku YT] AudioContext resume skipped:", err));
+    const activeCtx = entry.audioCtx;
+    if (activeCtx && activeCtx.state === "suspended" && typeof activeCtx.resume === "function") {
+      activeCtx.resume().catch((err) => console.debug("[Shinku YT] AudioContext resume skipped:", err));
     }
   }
 
@@ -1875,6 +1897,14 @@
   }
 
   function restoreHiddenItems(category) {
+    if (category) {
+      if (!hiddenCategories.has(category)) {
+        return;
+      }
+      hiddenCategories.delete(category);
+    } else {
+      hiddenCategories.clear();
+    }
     const selector = category
       ? `[data-shinku-hidden="${category}"]`
       : "[data-shinku-hidden]";
@@ -1937,6 +1967,7 @@
       if (category && enabledCategories[category]) {
         el.setAttribute("data-shinku-hidden", category);
         el.style.display = "none";
+        hiddenCategories.add(category);
       } else if (
         enabledCategories.keyword &&
         !SHELF_CONTAINER_TAGS.has(el.tagName) &&
@@ -1944,6 +1975,7 @@
       ) {
         el.setAttribute("data-shinku-hidden", "keyword");
         el.style.display = "none";
+        hiddenCategories.add("keyword");
       }
     }
   }
@@ -2913,6 +2945,50 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     }
   }
 
+  const ENDSCREEN_MUTATION_SELECTOR =
+    ".html5-endscreen, .ytp-endscreen-content, .ytp-fullscreen-grid, .ytp-fullscreen-grid-stills-container, .ytp-modern-videowall-still, .ytp-videowall-still, a.ytp-suggestion-link, .ytp-ce-element";
+
+  function nodeTouchesEndscreen(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (typeof node.matches === "function" && node.matches(ENDSCREEN_MUTATION_SELECTOR)) {
+      return true;
+    }
+    if (typeof node.closest === "function" && node.closest(ENDSCREEN_MUTATION_SELECTOR)) {
+      return true;
+    }
+    if (typeof node.querySelector === "function" && node.querySelector(ENDSCREEN_MUTATION_SELECTOR)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isRelevantFeedMutation(mutations) {
+    if (!Array.isArray(mutations) || mutations.length === 0) return true;
+    for (const m of mutations) {
+      const target = m.target && m.target.nodeType === 1 ? m.target : m.target?.parentElement;
+      if (!target || typeof target.closest !== "function") return true;
+      if (target.closest("ytd-live-chat-frame")) {
+        continue;
+      }
+      if (target.closest("#movie_player")) {
+        if (nodeTouchesEndscreen(target)) return true;
+        let touchesEndscreen = false;
+        if (m.addedNodes) {
+          for (const node of m.addedNodes) {
+            if (nodeTouchesEndscreen(node)) {
+              touchesEndscreen = true;
+              break;
+            }
+          }
+        }
+        if (touchesEndscreen) return true;
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
   function initContentFilter() {
     if (!toolsEnabled) {
       return;
@@ -2934,14 +3010,15 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     if (feedObserver) {
       return;
     }
-    feedObserver = new MutationObserver(() => {
+    feedObserver = new MutationObserver((mutations) => {
       if (
         toolsEnabled &&
         (isFrameMasterOn() ||
           isHoverGuardOn() ||
           isThumbnailBookmarkOn() ||
           isThumbnailMasterOn() ||
-          isDistractionMasterOn())
+          isDistractionMasterOn()) &&
+        isRelevantFeedMutation(mutations)
       ) {
         scheduleContentFilter();
       }
@@ -3222,7 +3299,7 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
         break;
       }
       case "SHINKU__saveCurrentVideo": {
-        bookmarkVideo();
+        bookmarkVideo(msg.data?.saveRequestId || null);
         break;
       }
       default:

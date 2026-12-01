@@ -82,10 +82,13 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		 * @returns {string|null}
 		 */
 		getEpisodeFingerprint() {
-			const hostname = window.location.hostname;
-			
+			const hostname = (window.location.hostname || "").toLowerCase();
+
 			// 1. AnimeHeaven Logic
-			if (hostname.includes("animeheaven.me")) {
+			if (
+				hostname === "animeheaven.me" ||
+				hostname.endsWith(".animeheaven.me")
+			) {
 				// Try to find the active episode in the sidebar/list
 				const activeEp = document.querySelector(".ep.active, .episode.active, [class*='active'] .num");
 				if (activeEp) return `animeheaven-${activeEp.textContent.trim()}`;
@@ -128,20 +131,43 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 					return { url: url, title: null, isProvisional: true, fingerprint };
 				}
 
-				const titleSelectors = [
-					"h1.ytd-watch-metadata yt-formatted-string.ytd-video-primary-info-renderer",
-					"#title > h1 > yt-formatted-string",
-					"#title-text",
-					".ytp-title-link",
-					'meta[property="og:title"]',
-				];
-				const channelSelectors = [
-					"#owner-name a",
-					"#channel-name a",
-					"ytd-channel-name a",
-					".ytd-channel-name",
-					'meta[property="og:site_name"]',
-				];
+				const isShorts = (window.location.pathname || "").startsWith(
+					"/shorts/",
+				);
+				const titleSelectors = isShorts
+					? [
+							"ytd-reel-player-header-renderer h2",
+							"ytd-reel-video-renderer[is-active] h2",
+							"ytd-watch-metadata h1 yt-formatted-string",
+							"#title > h1 > yt-formatted-string",
+							"#title-text",
+							".ytp-title-link",
+						]
+					: [
+							"ytd-watch-metadata h1 yt-formatted-string",
+							"h1.ytd-watch-metadata yt-formatted-string.ytd-video-primary-info-renderer",
+							"#title > h1 > yt-formatted-string",
+							"#title-text",
+							".ytp-title-link",
+							"ytd-reel-player-header-renderer h2",
+						];
+				const channelSelectors = isShorts
+					? [
+							"ytd-reel-player-header-renderer ytd-channel-name a",
+							"ytd-reel-video-renderer[is-active] ytd-channel-name a",
+							"#owner-name a",
+							"#channel-name a",
+							"ytd-channel-name a",
+							".ytd-channel-name",
+						]
+					: [
+							"ytd-watch-metadata ytd-channel-name a",
+							"#owner-name a",
+							"#channel-name a",
+							"ytd-channel-name a",
+							".ytd-channel-name",
+							"ytd-reel-player-header-renderer ytd-channel-name a",
+						];
 
 				const findFirst = (selectors, attribute = "textContent") => {
 					for (const selector of selectors) {

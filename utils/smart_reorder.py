@@ -81,18 +81,22 @@ class SmartReorder:
 
         return season, episode
 
+    def _are_norm_similar(self, norm1, norm2):
+        """Checks similarity of two pre-normalized titles using quick_ratio() pre-filter."""
+        if not norm1 or not norm2:
+            return False
+        matcher = difflib.SequenceMatcher(None, norm1, norm2)
+        if matcher.quick_ratio() < self.threshold:
+            return False
+        return matcher.ratio() >= self.threshold
+
     def are_similar(self, title1, title2):
         """
         Checks if two titles are similar based on the threshold.
         """
         norm1 = self.normalize_title(title1)
         norm2 = self.normalize_title(title2)
-
-        if not norm1 or not norm2:
-            return False
-
-        ratio = difflib.SequenceMatcher(None, norm1, norm2).ratio()
-        return ratio >= self.threshold
+        return self._are_norm_similar(norm1, norm2)
 
     def organize(self, playlist):
         """
@@ -115,13 +119,13 @@ class SmartReorder:
                 'episode': episode
             })
 
-        # 2. Grouping
+        # 2. Grouping (reuses precomputed norm_title + quick_ratio pre-filter)
         groups = []
         for entry in enriched:
             found_group = False
+            entry_norm = entry['norm_title']
             for group in groups:
-                # Compare against the first item in the group
-                if self.are_similar(entry['item'].get('title', ''), group[0]['item'].get('title', '')):
+                if self._are_norm_similar(entry_norm, group[0]['norm_title']):
                     group.append(entry)
                     found_group = True
                     break

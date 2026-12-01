@@ -229,7 +229,7 @@ export function buildPlaybackSettingsPayload(globalPrefs = {}, overrides = {}) {
 		automaticMpvFlags: globalPrefs.automaticMpvFlags || [],
 		forceTerminal: globalPrefs.forceTerminal ?? false,
 		clearOnCompletion:
-			overrides.clearOnCompletion ?? globalPrefs.clearOnCompletion ?? false,
+			overrides.clearOnCompletion ?? globalPrefs.clearOnCompletion ?? "no",
 		startPaused: overrides.startPaused ?? false,
 		// Networking & Performance Sync
 		disableNetworkOverrides: globalPrefs.disableNetworkOverrides ?? false,

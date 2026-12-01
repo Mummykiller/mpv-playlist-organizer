@@ -1,15 +1,6 @@
-/* --- Hardware-level Fullscreen Guard --- */
-/* This ensures the UI is hidden as soon as it is injected if a video is already fullscreen */
-:root:has(*:fullscreen) #m3u8-controller-host, 
-:root:has(*:fullscreen) #m3u8-minimized-host,
-:root:has(*:fullscreen) #anilist-panel-host { 
-    display: none !important; 
-}
-
 /* --- CSS Variables for a Modern Theme --- */
 /* Default values for AniList image size, can be overridden by JS */
-:host,
-#anilist-panel-host {
+:host {
 	/* This is now the base width of the item container, controlled by the slider */
 	--anilist-item-width: 50px;
 	--anilist-image-height: 70px;
@@ -47,7 +38,7 @@
 
 /* This ensures the controller host has the highest possible z-index,
    forcing it to appear on top of other elements like YouTube's video player. */
-#m3u8-controller-host {
+:host(#m3u8-controller-host) {
 	position: fixed;
 	z-index: 2147483647 !important;
 }
@@ -799,63 +790,6 @@ select:focus-visible {
 	color: var(--text-error);
 }
 
-/* --- Confirmation Modal --- */
-#confirmation-modal {
-	position: absolute; /* Cover the entire controller */
-	top: 0;
-	left: 0;
-	right: 0;
-	bottom: 0;
-	background-color: rgba(0, 0, 0, 0.75); /* Semi-transparent overlay */
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	z-index: 100; /* Ensure it's on top of other UI elements */
-	border-radius: var(--radius); /* Match parent radius */
-	padding: 20px;
-	box-sizing: border-box;
-}
-
-.modal-content {
-	background-color: var(--bg-secondary);
-	padding: 20px;
-	border-radius: var(--radius);
-	box-shadow: var(--shadow);
-	text-align: center;
-	border: 1px solid var(--border-primary);
-	display: flex;
-	flex-direction: column;
-	gap: 16px;
-	max-width: 90%;
-}
-
-#modal-message {
-	margin: 0;
-	font-size: 15px;
-	color: var(--text-primary);
-	line-height: 1.4;
-}
-
-.modal-actions {
-	display: flex;
-	justify-content: center;
-	gap: 12px;
-}
-
-.modal-actions button {
-	background-color: var(--accent-danger);
-}
-.modal-actions button:hover {
-	background-color: var(--accent-danger-hover);
-}
-.modal-actions button + button {
-	/* The cancel button */
-	background-color: var(--bg-tertiary);
-}
-.modal-actions button + button:hover {
-	background-color: var(--surface-hover-color);
-}
-
 /* --- AniList Releases Section --- */
 #anilist-releases-container {
 	border-radius: var(--radius);
@@ -935,6 +869,10 @@ select:focus-visible {
 	font-size: 12px;
 	cursor: grab;
 	flex-grow: 1; /* Make it fill available space to be a larger drag target */
+}
+
+.anilist-panel-header.locked .anilist-release-delay-info {
+	cursor: default;
 }
 
 #btn-close-anilist-panel {
@@ -1029,8 +967,10 @@ select:focus-visible {
 	gap: 8px;
 	padding: 6px;
 	background-color: var(--bg-tertiary);
+	border: 1px solid transparent;
 	border-radius: 4px;
 	text-decoration: none; /* Remove underline from the anchor tag */
+	transition: border-color 0.2s ease;
 }
 
 .anilist-release-item:hover {

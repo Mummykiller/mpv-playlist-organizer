@@ -4,8 +4,15 @@ import platform
 import json
 import file_io
 from installer_src.installer_logic import (
-    HOST_NAME, INSTALL_DIR, get_logic_for_platform, validate_extension_id
+    HOST_NAME,
+    INSTALL_DIR,
+    SUPPORTED_BROWSERS,
+    get_logic_for_platform,
+    validate_browser_name,
+    validate_extension_id,
 )
+
+_BROWSER_PROMPT_LIST = "/".join(SUPPORTED_BROWSERS)
 
 class CommandLineApp:
     def __init__(self):
@@ -85,7 +92,12 @@ class CommandLineApp:
         selected_browser = "brave"
         use_youtube = False
         if use_bypass:
-            selected_browser = input("Which browser do you use? (brave/chrome/chromium/edge/vivaldi/opera) [brave]: ").strip().lower() or "brave"
+            raw_browser = input(f"Which browser do you use? ({_BROWSER_PROMPT_LIST}) [brave]: ").strip().lower() or "brave"
+            try:
+                selected_browser = validate_browser_name(raw_browser)
+            except ValueError as e:
+                print(f"Error: {e}")
+                return
             use_youtube = input("Enable YouTube Account Integration? (y/n) [n]: ").lower().startswith('y')
 
         print("\nChecking Dependencies...")
@@ -116,7 +128,12 @@ class CommandLineApp:
 
     def perform_diagnostics(self):
         self._print_header("DIAGNOSTICS")
-        browser = input("Which browser to test for cookie access? [brave]: ").strip().lower() or "brave"
+        raw_browser = input(f"Which browser to test for cookie access? ({_BROWSER_PROMPT_LIST}) [brave]: ").strip().lower() or "brave"
+        try:
+            browser = validate_browser_name(raw_browser)
+        except ValueError as e:
+            print(f"Error: {e}")
+            return
         print(f"Starting diagnostics for '{browser}'...\n")
         report, has_error = self.logic.run_diagnostics(browser)
         print("\n--- Diagnostics Report ---")
@@ -128,7 +145,12 @@ class CommandLineApp:
 
     def perform_detection(self):
         self._print_header("EXTENSION ID DETECTION")
-        browser = input("Which browser to scan? (brave/chrome/chromium/edge/vivaldi/opera) [brave]: ").strip().lower() or "brave"
+        raw_browser = input(f"Which browser to scan? ({_BROWSER_PROMPT_LIST}) [brave]: ").strip().lower() or "brave"
+        try:
+            browser = validate_browser_name(raw_browser)
+        except ValueError as e:
+            print(f"Error: {e}")
+            return
         print(f"Scanning {browser} profiles...")
         ext_id = self.logic.find_extension_id(browser)
         if ext_id:

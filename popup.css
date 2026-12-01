@@ -1881,6 +1881,7 @@ button.btn-closing::after {
 	gap: 12px;
 }
 
+/* BEGIN SHINKU YT TOOLS */
 /* ========================================================================
    Shinku's YouTube Tools
    ======================================================================== */
@@ -2429,3 +2430,4 @@ button.btn-closing::after {
 	accent-color: var(--accent-primary);
 	cursor: pointer;
 }
+/* END SHINKU YT TOOLS */
