@@ -227,9 +227,17 @@ export function createYouTubeToolsManager(ctx = {}) {
 	let renderedControls = [];
 	let collapsedUpdaters = [];
 	let doneFolderExpanded = false;
+	const ACTIVE_PAGE_SIZE = 50;
+	let activeVisibleLimit = ACTIVE_PAGE_SIZE;
+	const DONE_PAGE_SIZE = 50;
+	let doneVisibleLimit = DONE_PAGE_SIZE;
+	let lastActiveEntries = [];
+	let lastDoneEntries = [];
+	let clearAllConfirmTimer = null;
 	let userSwitchedExtTab = false;
 	let pendingSettingWrites = 0;
 	const inFlightSettingsSigs = new Map();
+	let inFlightSigCleanupTimer = null;
 	let settingsWriteQueue = Promise.resolve();
 	let libraryWriteQueue = Promise.resolve();
 	const selectedDoneIds = new Set();
@@ -252,10 +260,18 @@ export function createYouTubeToolsManager(ctx = {}) {
 		for (const cat of new Set([...Object.keys(defaults), ...Object.keys(src)])) {
 			if (FORBIDDEN_KEYS.has(cat)) continue;
 			const defVal = defaults[cat];
-			const rawSrcVal = src[cat];
+			const rawSrcVal = Object.prototype.hasOwnProperty.call(src, cat) ? src[cat] : undefined;
 			const srcVal = rawSrcVal && typeof rawSrcVal === "object" && !Array.isArray(rawSrcVal) ? rawSrcVal : null;
 			if (defVal && typeof defVal === "object" && !Array.isArray(defVal)) {
-				const catObj = { ...defVal, ...(srcVal || {}) };
+				const catObj = { ...defVal };
+				if (srcVal) {
+					for (const key of Object.keys(srcVal)) {
+						if (FORBIDDEN_KEYS.has(key)) continue;
+						if (srcVal[key] !== undefined) {
+							catObj[key] = srcVal[key];
+						}
+					}
+				}
 				if (
 					cat === "video-player-settings" &&
 					Object.prototype.hasOwnProperty.call(catObj, "Video-settings")
@@ -266,11 +282,39 @@ export function createYouTubeToolsManager(ctx = {}) {
 					delete catObj["Video-settings"];
 				}
 				merged[cat] = catObj;
+			} else if (srcVal) {
+				const cleanCat = {};
+				for (const key of Object.keys(srcVal)) {
+					if (FORBIDDEN_KEYS.has(key)) continue;
+					if (srcVal[key] !== undefined) {
+						cleanCat[key] = srcVal[key];
+					}
+				}
+				merged[cat] = cleanCat;
 			} else {
 				merged[cat] = rawSrcVal !== undefined ? rawSrcVal : defVal;
 			}
 		}
 		return merged;
+	}
+
+	function setSelectValueSafe(selectEl, groupId, key, rawVal) {
+		const options = Array.from(selectEl.options || []);
+		if (options.length === 0) return;
+		const strVal = rawVal !== undefined && rawVal !== null ? String(rawVal) : "";
+		if (options.some((opt) => opt.value === strVal)) {
+			selectEl.value = strVal;
+			return;
+		}
+		const defaultVal =
+			groupId && globalThis.SHINKU_YT_DEFAULTS?.[groupId]?.[key] !== undefined
+				? String(globalThis.SHINKU_YT_DEFAULTS[groupId][key])
+				: "";
+		if (defaultVal && options.some((opt) => opt.value === defaultVal)) {
+			selectEl.value = defaultVal;
+		} else {
+			selectEl.value = options[0].value;
+		}
 	}
 
 	function getSettingValue(groupId, key) {
@@ -295,7 +339,10 @@ export function createYouTubeToolsManager(ctx = {}) {
 	}
 
 	function resetPopupScrollTop() {
-		const scrollable = document.getElementById("scrollable-content");
+		const scrollable =
+			document.getElementById("scrollable-content") ||
+			document.scrollingElement ||
+			document.body;
 		if (scrollable) {
 			scrollable.scrollTop = 0;
 		}
@@ -316,6 +363,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 			const isActive = btn.dataset.extTab === tab;
 			btn.classList.toggle("active", isActive);
 			btn.setAttribute("aria-selected", String(isActive));
+			btn.tabIndex = isActive ? 0 : -1;
 		});
 
 		const setupBanner = document.getElementById("native-host-setup-banner");
@@ -354,6 +402,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 			const isActive = btn.dataset.ytSubview === subview;
 			btn.classList.toggle("active", isActive);
 			btn.setAttribute("aria-selected", String(isActive));
+			btn.tabIndex = isActive ? 0 : -1;
 		});
 
 		if (libraryPanel) libraryPanel.style.display = subview === "library" ? "block" : "none";
@@ -361,11 +410,16 @@ export function createYouTubeToolsManager(ctx = {}) {
 		resetPopupScrollTop();
 	}
 
-	function removeLibraryItems(videoIds, successMessage) {
+	function removeLibraryItems(videoIds, successMessage, triggerBtn = null) {
 		const idSet = new Set(
 			Array.from(videoIds, (id) => String(id)).filter((id) => id && !FORBIDDEN_KEYS.has(id))
 		);
 		if (idSet.size === 0) return Promise.resolve();
+
+		const wasDisabled = triggerBtn ? triggerBtn.disabled : false;
+		if (triggerBtn) {
+			triggerBtn.disabled = true;
+		}
 
 		const nextTask = libraryWriteQueue.then(async () => {
 			try {
@@ -380,17 +434,36 @@ export function createYouTubeToolsManager(ctx = {}) {
 				for (const id of idSet) {
 					selectedDoneIds.delete(id);
 				}
-				showStatus?.(successMessage || `Removed ${idSet.size} video${idSet.size === 1 ? "" : "s"} from YouTube Library.`);
+				const removedCount =
+					typeof response.removedCount === "number" && Number.isFinite(response.removedCount)
+						? response.removedCount
+						: idSet.size;
+				const msg =
+					typeof successMessage === "function"
+						? successMessage(removedCount)
+						: successMessage || `Removed ${removedCount} video${removedCount === 1 ? "" : "s"} from YouTube Library.`;
+				showStatus?.(msg);
 			} catch (err) {
 				showStatus?.(`Failed to remove video: ${err.message}`, true);
+			} finally {
+				if (triggerBtn) {
+					triggerBtn.disabled = wasDisabled;
+				}
 			}
 		});
 		libraryWriteQueue = nextTask.catch(() => {});
 		return nextTask;
 	}
 
-	async function removeLibraryItem(videoId) {
-		return removeLibraryItems([videoId], "Removed video from YouTube Library.");
+	async function removeLibraryItem(videoId, triggerBtn = null) {
+		return removeLibraryItems(
+			[videoId],
+			(count) =>
+				count === 1
+					? "Removed video from YouTube Library."
+					: `Removed ${count} video${count === 1 ? "" : "s"} from YouTube Library.`,
+			triggerBtn
+		);
 	}
 
 	function openYouTubeVideo(videoId, currentTime) {
@@ -419,7 +492,6 @@ export function createYouTubeToolsManager(ctx = {}) {
 		const card = document.createElement("div");
 		card.className = item.done ? "yt-library-card yt-done-card" : "yt-library-card";
 		card.title = item.done ? "Open video from start" : "Open video at saved timestamp";
-		card.addEventListener("click", () => openYouTubeVideo(videoId, item.done ? 0 : currentTime));
 
 		if (selectable) {
 			const checkbox = document.createElement("input");
@@ -481,22 +553,51 @@ export function createYouTubeToolsManager(ctx = {}) {
 
 		info.append(titleEl, uploaderEl, metaRow, progressTrack);
 
+		const cardMain = document.createElement("div");
+		cardMain.className = "yt-library-card-main";
+		cardMain.setAttribute("role", "button");
+		cardMain.tabIndex = 0;
+		cardMain.setAttribute(
+			"aria-label",
+			item.done ? `Open ${title} from start` : `Open ${title} at saved timestamp`
+		);
+		cardMain.style.display = "flex";
+		cardMain.style.alignItems = "center";
+		cardMain.style.gap = "10px";
+		cardMain.style.flex = "1";
+		cardMain.style.minWidth = "0";
+		cardMain.style.cursor = "pointer";
+		const openCardVideo = () => openYouTubeVideo(videoId, item.done ? 0 : currentTime);
+		cardMain.addEventListener("click", openCardVideo);
+		cardMain.addEventListener("keydown", (e) => {
+			if (e.key === "Enter" || e.key === " ") {
+				e.preventDefault();
+				openCardVideo();
+			}
+		});
+		cardMain.append(thumbWrap, info);
+
 		const removeBtn = document.createElement("button");
 		removeBtn.type = "button";
 		removeBtn.className = "yt-lib-remove-btn";
 		removeBtn.title = "Remove from library";
+		removeBtn.setAttribute("aria-label", `Remove ${title} from library`);
 		removeBtn.textContent = "×";
 		removeBtn.addEventListener("click", (e) => {
 			e.stopPropagation();
-			removeLibraryItem(videoId);
+			removeLibraryItem(videoId, removeBtn);
 		});
 
-		card.append(thumbWrap, info, removeBtn);
+		card.append(cardMain, removeBtn);
 		return card;
 	}
 
 	function renderDoneFolder(doneEntries) {
 		if (!doneFolderEl) return;
+		if (clearAllConfirmTimer !== null) {
+			clearTimeout(clearAllConfirmTimer);
+			clearAllConfirmTimer = null;
+		}
 		doneFolderEl.replaceChildren();
 
 		if (doneEntries.length === 0) {
@@ -530,7 +631,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 		headerBtn.append(titleWrap, countBadge);
 		headerBtn.addEventListener("click", () => {
 			doneFolderExpanded = !doneFolderExpanded;
-			renderLibrary(currentLibraryRaw);
+			renderDoneFolder(lastDoneEntries);
 		});
 
 		doneFolderEl.appendChild(headerBtn);
@@ -574,6 +675,8 @@ export function createYouTubeToolsManager(ctx = {}) {
 				selectedCount > 0 ? `Clear Selected (${selectedCount})` : "Clear Selected";
 		}
 
+		const visibleDoneEntries = doneEntries.slice(0, doneVisibleLimit);
+
 		selectAllCb.addEventListener("change", () => {
 			if (selectAllCb.checked) {
 				for (const it of doneEntries) {
@@ -586,8 +689,8 @@ export function createYouTubeToolsManager(ctx = {}) {
 			}
 			const checkboxes = listEl.querySelectorAll(".yt-done-select-checkbox");
 			checkboxes.forEach((cb, idx) => {
-				if (doneEntries[idx]) {
-					cb.checked = selectedDoneIds.has(doneEntries[idx].id);
+				if (visibleDoneEntries[idx]) {
+					cb.checked = selectedDoneIds.has(visibleDoneEntries[idx].id);
 				}
 			});
 			syncDoneToolbarState();
@@ -595,12 +698,47 @@ export function createYouTubeToolsManager(ctx = {}) {
 
 		clearSelectedBtn.addEventListener("click", () => {
 			const toRemove = doneEntries.filter((it) => selectedDoneIds.has(it.id)).map((it) => it.id);
-			removeLibraryItems(toRemove, `Cleared ${toRemove.length} selected video${toRemove.length === 1 ? "" : "s"} from Done.`);
+			removeLibraryItems(
+				toRemove,
+				(count) => `Cleared ${count} selected video${count === 1 ? "" : "s"} from Done.`,
+				clearSelectedBtn
+			).finally(() => {
+				if (clearSelectedBtn.isConnected) {
+					syncDoneToolbarState();
+				}
+			});
 		});
 
+		let clearAllArmed = false;
 		clearAllBtn.addEventListener("click", () => {
+			if (!clearAllArmed) {
+				clearAllArmed = true;
+				clearAllBtn.textContent = "Confirm Clear?";
+				clearAllBtn.classList.add("is-confirming");
+				if (clearAllConfirmTimer !== null) {
+					clearTimeout(clearAllConfirmTimer);
+				}
+				clearAllConfirmTimer = setTimeout(() => {
+					clearAllConfirmTimer = null;
+					clearAllArmed = false;
+					clearAllBtn.textContent = "Clear Folder";
+					clearAllBtn.classList.remove("is-confirming");
+				}, 4000);
+				return;
+			}
+			if (clearAllConfirmTimer !== null) {
+				clearTimeout(clearAllConfirmTimer);
+				clearAllConfirmTimer = null;
+			}
+			clearAllArmed = false;
+			clearAllBtn.textContent = "Clear Folder";
+			clearAllBtn.classList.remove("is-confirming");
 			const toRemove = doneEntries.map((it) => it.id);
-			removeLibraryItems(toRemove, `Cleared all ${toRemove.length} video${toRemove.length === 1 ? "" : "s"} from Done.`);
+			removeLibraryItems(
+				toRemove,
+				(count) => `Cleared all ${count} video${count === 1 ? "" : "s"} from Done.`,
+				clearAllBtn
+			);
 		});
 
 		actionsWrap.append(clearSelectedBtn, clearAllBtn);
@@ -609,7 +747,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 
 		const listEl = document.createElement("div");
 		listEl.className = "yt-done-folder-list";
-		for (const item of doneEntries) {
+		for (const item of visibleDoneEntries) {
 			listEl.appendChild(
 				createLibraryCard(item, {
 					selectable: true,
@@ -617,15 +755,58 @@ export function createYouTubeToolsManager(ctx = {}) {
 				})
 			);
 		}
+		const remaining = doneEntries.length - visibleDoneEntries.length;
+		if (remaining > 0) {
+			const showMoreBtn = document.createElement("button");
+			showMoreBtn.type = "button";
+			showMoreBtn.className = "yt-done-action-btn yt-library-show-more-btn";
+			showMoreBtn.textContent = `Show more (${remaining} remaining)`;
+			showMoreBtn.addEventListener("click", () => {
+				doneVisibleLimit += DONE_PAGE_SIZE;
+				renderDoneFolder(lastDoneEntries);
+			});
+			listEl.appendChild(showMoreBtn);
+		}
 		doneFolderEl.appendChild(listEl);
 		syncDoneToolbarState();
+	}
+
+	function renderActiveCards(activeEntries, doneCount) {
+		if (!libraryListEl || !libraryEmptyEl) return;
+		libraryListEl.replaceChildren();
+
+		if (activeEntries.length === 0) {
+			libraryListEl.style.display = "none";
+			libraryEmptyEl.style.display = doneCount === 0 ? "block" : "none";
+			return;
+		}
+
+		libraryListEl.style.display = "flex";
+		libraryEmptyEl.style.display = "none";
+
+		const visibleEntries = activeEntries.slice(0, activeVisibleLimit);
+		for (const item of visibleEntries) {
+			libraryListEl.appendChild(createLibraryCard(item));
+		}
+
+		const remaining = activeEntries.length - visibleEntries.length;
+		if (remaining > 0) {
+			const showMoreBtn = document.createElement("button");
+			showMoreBtn.type = "button";
+			showMoreBtn.className = "yt-done-action-btn yt-library-show-more-btn";
+			showMoreBtn.textContent = `Show more (${remaining} remaining)`;
+			showMoreBtn.addEventListener("click", () => {
+				activeVisibleLimit += ACTIVE_PAGE_SIZE;
+				renderActiveCards(lastActiveEntries, lastDoneEntries.length);
+			});
+			libraryListEl.appendChild(showMoreBtn);
+		}
 	}
 
 	function renderLibrary(rawLibrary) {
 		currentLibraryRaw = rawLibrary;
 		if (!libraryListEl || !libraryEmptyEl) return;
 
-		libraryListEl.replaceChildren();
 		const entries = normalizeLibraryEntries(rawLibrary);
 		const activeEntries = entries.filter((item) => !item.done);
 		const doneEntries = entries.filter((item) => Boolean(item.done));
@@ -649,17 +830,10 @@ export function createYouTubeToolsManager(ctx = {}) {
 			}
 		}
 
-		if (activeEntries.length === 0) {
-			libraryListEl.style.display = "none";
-			libraryEmptyEl.style.display = doneEntries.length === 0 ? "block" : "none";
-		} else {
-			libraryListEl.style.display = "flex";
-			libraryEmptyEl.style.display = "none";
-			for (const item of activeEntries) {
-				libraryListEl.appendChild(createLibraryCard(item));
-			}
-		}
+		lastActiveEntries = activeEntries;
+		lastDoneEntries = doneEntries;
 
+		renderActiveCards(activeEntries, doneEntries.length);
 		renderDoneFolder(doneEntries);
 	}
 
@@ -682,17 +856,27 @@ export function createYouTubeToolsManager(ctx = {}) {
 			currentSettings = { ...currentSettings, [key]: value };
 		}
 
-		const snapshotToWrite =
-			typeof structuredClone === "function"
-				? structuredClone(currentSettings)
-				: JSON.parse(JSON.stringify(currentSettings));
-		const sig = JSON.stringify(snapshotToWrite);
-		inFlightSettingsSigs.set(sig, (inFlightSettingsSigs.get(sig) || 0) + 1);
+		const decrementInFlightSig = (targetSig) => {
+			const remaining = inFlightSettingsSigs.get(targetSig) || 0;
+			if (remaining <= 1) inFlightSettingsSigs.delete(targetSig);
+			else inFlightSettingsSigs.set(targetSig, remaining - 1);
+		};
 
 		const performWrite = async () => {
+			const snapshotToWrite =
+				typeof structuredClone === "function"
+					? structuredClone(currentSettings)
+					: JSON.parse(JSON.stringify(currentSettings));
+			const sig = JSON.stringify(snapshotToWrite);
+			if (inFlightSigCleanupTimer !== null) {
+				clearTimeout(inFlightSigCleanupTimer);
+				inFlightSigCleanupTimer = null;
+			}
+			inFlightSettingsSigs.set(sig, (inFlightSettingsSigs.get(sig) || 0) + 1);
 			try {
 				await chrome.storage.local.set({ shinkuExtensionSettings: snapshotToWrite });
 			} catch (err) {
+				decrementInFlightSig(sig);
 				if (groupId && currentSettings[groupId]?.[key] === value) {
 					const rolledGroup = { ...currentSettings[groupId] };
 					if (hadPrevious) rolledGroup[key] = prevValue;
@@ -709,8 +893,13 @@ export function createYouTubeToolsManager(ctx = {}) {
 				showStatus?.(`Failed to save YouTube setting: ${err.message}`, true);
 			} finally {
 				pendingSettingWrites = Math.max(0, pendingSettingWrites - 1);
-				if (pendingSettingWrites === 0) {
-					inFlightSettingsSigs.clear();
+				if (pendingSettingWrites === 0 && inFlightSettingsSigs.size > 0) {
+					inFlightSigCleanupTimer = setTimeout(() => {
+						inFlightSigCleanupTimer = null;
+						if (pendingSettingWrites === 0) {
+							inFlightSettingsSigs.clear();
+						}
+					}, 2000);
 				}
 			}
 		};
@@ -787,10 +976,15 @@ export function createYouTubeToolsManager(ctx = {}) {
 			childrenContainer.className = "yt-settings-children";
 			const groupChildControls = [];
 
-			let isMinimized = masterKey ? !Boolean(getSettingValue(group.groupId, masterKey)) : false;
+			let prevEnabled = masterKey ? Boolean(getSettingValue(group.groupId, masterKey)) : true;
+			let isMinimized = masterKey ? !prevEnabled : false;
 
 			const applyGroupVisualState = () => {
 				const isEnabled = masterKey ? Boolean(getSettingValue(group.groupId, masterKey)) : true;
+				if (masterKey && isEnabled !== prevEnabled) {
+					isMinimized = !isEnabled;
+					prevEnabled = isEnabled;
+				}
 				container.classList.toggle("is-disabled", !isEnabled);
 				container.classList.toggle("is-collapsed", isMinimized);
 				disabledPill.style.display = isEnabled ? "none" : "inline-flex";
@@ -825,6 +1019,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 				masterCheckbox.addEventListener("change", () => {
 					const nextEnabled = masterCheckbox.checked;
 					saveSetting(group.groupId, masterKey, nextEnabled);
+					prevEnabled = nextEnabled;
 					isMinimized = !nextEnabled;
 					applyGroupVisualState();
 				});
@@ -886,9 +1081,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 						select.appendChild(optionEl);
 					}
 					const currentVal = getSettingValue(group.groupId, key);
-					if (currentVal !== undefined) {
-						select.value = String(currentVal);
-					}
+					setSelectValueSafe(select, group.groupId, key, currentVal);
 					select.addEventListener("change", () => saveSetting(group.groupId, key, select.value));
 					controlEl = select;
 				} else if (type === "number" || type === "range") {
@@ -912,7 +1105,8 @@ export function createYouTubeToolsManager(ctx = {}) {
 						if (item.max !== undefined && Number.isFinite(Number(item.max)) && num > Number(item.max)) {
 							return;
 						}
-						if (num !== getSettingValue(group.groupId, key)) {
+						const prevVal = getSettingValue(group.groupId, key);
+						if (prevVal === undefined || num !== Number(prevVal)) {
 							saveSetting(group.groupId, key, num);
 						}
 					});
@@ -924,7 +1118,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 							return;
 						}
 						let num = Number(trimmed);
-						if (Number.isNaN(num)) {
+						if (!Number.isFinite(num)) {
 							const prevVal = getSettingValue(group.groupId, key);
 							input.value = prevVal !== undefined ? String(prevVal) : "";
 							return;
@@ -1008,7 +1202,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 			if (document.activeElement === controlEl) continue;
 			const val = getSettingValue(groupId, key);
 			if (type === "select" || type === "quality") {
-				if (val !== undefined) controlEl.value = String(val);
+				setSelectValueSafe(controlEl, groupId, key, val);
 			} else if (type === "number" || type === "range" || type === "text") {
 				controlEl.value = val !== undefined ? String(val) : "";
 			} else {
@@ -1030,15 +1224,49 @@ export function createYouTubeToolsManager(ctx = {}) {
 				}
 			});
 		}
+		const bindTablistKeydown = (buttons, onSelect) => {
+			const list = Array.from(buttons);
+			if (list.length === 0) return;
+			list.forEach((btn, idx) => {
+				btn.addEventListener("keydown", (e) => {
+					let targetIdx = -1;
+					if (e.key === "ArrowRight") {
+						targetIdx = (idx + 1) % list.length;
+					} else if (e.key === "ArrowLeft") {
+						targetIdx = (idx - 1 + list.length) % list.length;
+					} else if (e.key === "Home") {
+						targetIdx = 0;
+					} else if (e.key === "End") {
+						targetIdx = list.length - 1;
+					} else {
+						return;
+					}
+					e.preventDefault();
+					const targetBtn = list[targetIdx];
+					onSelect(targetBtn);
+					targetBtn.focus();
+				});
+			});
+		};
+
 		tabButtons.forEach((btn) => {
+			btn.tabIndex = btn.classList.contains("active") ? 0 : -1;
 			btn.addEventListener("click", () => {
 				userSwitchedExtTab = true;
 				switchExtTab(btn.dataset.extTab);
 			});
 		});
+		bindTablistKeydown(tabButtons, (targetBtn) => {
+			userSwitchedExtTab = true;
+			switchExtTab(targetBtn.dataset.extTab);
+		});
 
 		subviewButtons.forEach((btn) => {
+			btn.tabIndex = btn.classList.contains("active") ? 0 : -1;
 			btn.addEventListener("click", () => switchSubview(btn.dataset.ytSubview));
+		});
+		bindTablistKeydown(subviewButtons, (targetBtn) => {
+			switchSubview(targetBtn.dataset.ytSubview);
 		});
 
 		if (masterEnableCheckbox) {
@@ -1075,7 +1303,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 			if (changes.shinkuExtensionSettings) {
 				const incomingSig = JSON.stringify(changes.shinkuExtensionSettings.newValue);
 				const count = inFlightSettingsSigs.get(incomingSig) || 0;
-				if (pendingSettingWrites > 0 && count > 0) {
+				if (count > 0) {
 					if (count === 1) inFlightSettingsSigs.delete(incomingSig);
 					else inFlightSettingsSigs.set(incomingSig, count - 1);
 					return;

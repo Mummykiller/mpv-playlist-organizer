@@ -1955,6 +1955,11 @@ button.btn-closing::after {
 	background-color: #fff;
 }
 
+.yt-toggle-switch input:focus-visible + .yt-toggle-slider {
+	border-color: var(--accent-primary);
+	box-shadow: 0 0 0 2px rgba(88, 101, 242, 0.4);
+}
+
 .yt-subview-tabs {
 	display: inline-flex;
 	gap: 4px;
@@ -2024,7 +2029,6 @@ button.btn-closing::after {
 	background-color: var(--bg-secondary);
 	border: 1px solid var(--border-primary);
 	border-radius: var(--radius);
-	cursor: pointer;
 	transition: background-color var(--transition-speed) ease, border-color var(--transition-speed) ease;
 }
 
@@ -2218,10 +2222,17 @@ button.btn-closing::after {
 	transition: background-color var(--transition-speed) ease, border-color var(--transition-speed) ease, opacity var(--transition-speed) ease;
 }
 
-.yt-done-action-btn:hover:not(:disabled) {
+.yt-done-action-btn:hover:not(:disabled),
+.yt-done-action-btn.is-confirming:not(:disabled) {
 	background-color: rgba(237, 66, 69, 0.15);
 	border-color: var(--accent-danger);
 	color: var(--accent-danger);
+}
+
+.yt-library-show-more-btn {
+	align-self: center;
+	margin-top: 4px;
+	padding: 6px 12px;
 }
 
 .yt-done-action-btn:disabled {
@@ -2253,6 +2264,12 @@ button.btn-closing::after {
 	margin: 0;
 	cursor: pointer;
 	accent-color: var(--accent-primary);
+}
+
+.yt-done-select-checkbox:hover,
+#yt-done-select-all:hover,
+.yt-setting-checkbox:hover {
+	box-shadow: none;
 }
 
 /* --- YouTube Settings Groups --- */

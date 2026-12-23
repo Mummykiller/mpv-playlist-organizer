@@ -151,7 +151,13 @@ async function runTests() {
 	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("minimized"));
 	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("mode"));
 	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("position"));
+	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("showMinimizedStub"));
 	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("pinned"));
+	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("lockAnilistPanel"));
+	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("forcePanelAttached"));
+	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("anilistAttachOnOpen"));
+	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("oneClickAdd"));
+	assert.ok(DOMAIN_SPECIFIC_KEYS.includes("enableAnilistIntegration"));
 	console.log("  [OK] DOMAIN_SPECIFIC_KEYS contract");
 
 	// 10. Debounce utility

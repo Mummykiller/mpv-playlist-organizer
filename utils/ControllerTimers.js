@@ -15,12 +15,25 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			this.visualWatchdogInterval = null;
 			this._timeouts = new Set();
 			this._rafIds = new Set();
+			this._orphanTeardownListener = null;
 		}
 
 		startHeartbeat(intervalMs = 30000) {
 			if (this.heartbeatInterval) {
 				clearInterval(this.heartbeatInterval);
 				this.heartbeatInterval = null;
+			}
+			if (!this._orphanTeardownListener && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+				this._orphanTeardownListener = () => {
+					if (this.controller.isTearingDown) return;
+					// Only tear down if our extension context is actually invalidated;
+					// prevents a page script from spoofing the event to kill a live controller.
+					if (!this.controller.checkContext()) {
+						console.debug("[Content] Orphaned controller received reload handoff, tearing down.");
+						this.controller.teardown();
+					}
+				};
+				document.addEventListener("mpv-organizer-teardown-orphan", this._orphanTeardownListener);
 			}
 			this.heartbeatInterval = setInterval(
 				this.controller._safeWrap(async () => {
@@ -31,14 +44,18 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 							(!this.controller.checkContext() ||
 								this.controller.isReloadError(res?.error))
 						) {
-							console.warn(
-								"[Content] Heartbeat context invalidated, tearing down:",
+							console.debug(
+								"[Content] Extension reloaded; tearing down stale controller:",
 								res?.error,
 							);
 							this.controller.teardown();
 						}
 					} catch (e) {
-						console.warn("[Content] Heartbeat failed, tearing down:", e);
+						if (!this.controller.checkContext() || this.controller.isReloadError(e)) {
+							console.debug("[Content] Extension reloaded; tearing down stale controller:", e?.message || e);
+						} else {
+							console.warn("[Content] Heartbeat failed, tearing down:", e);
+						}
 						this.controller.teardown();
 					}
 				}),
@@ -130,6 +147,14 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		}
 
 		destroy() {
+			if (
+				this._orphanTeardownListener &&
+				typeof document !== "undefined" &&
+				typeof document.removeEventListener === "function"
+			) {
+				document.removeEventListener("mpv-organizer-teardown-orphan", this._orphanTeardownListener);
+				this._orphanTeardownListener = null;
+			}
 			if (this.heartbeatInterval) {
 				clearInterval(this.heartbeatInterval);
 				this.heartbeatInterval = null;

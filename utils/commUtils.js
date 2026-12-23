@@ -20,10 +20,16 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		"mode",
 		"position",
 		"minimizedStubPosition",
+		"showMinimizedStub",
 		"pinned",
 		"anilistPanelVisible",
 		"anilistPanelPosition",
 		"anilistPanelSize",
+		"lockAnilistPanel",
+		"forcePanelAttached",
+		"anilistAttachOnOpen",
+		"oneClickAdd",
+		"enableAnilistIntegration",
 	];
 
 	const debounce = MPV.debounce = function debounce(func, wait) {

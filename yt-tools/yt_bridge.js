@@ -65,6 +65,10 @@
   let initRetryTimer2 = null;
   let toolsEnabled = false;
   let mainContentAlive = false;
+  let bridgePort = null;
+  let portAcked = false;
+  const pendingBridgePorts = [];
+  let initEpoch = 0;
   let libraryWriteQueue = Promise.resolve();
   let saveRequestCounter = 0;
   const pendingSaveCurrentVideoRequests = new Map();
@@ -113,6 +117,7 @@
         if (savedCat && Object.prototype.hasOwnProperty.call(savedCat, key) && savedCat[key] !== undefined) {
           merged[category][key] = savedCat[key];
         } else if (
+          category === "video-player-settings" &&
           key === "video-settings" &&
           savedCat &&
           Object.prototype.hasOwnProperty.call(savedCat, "Video-settings") &&
@@ -168,11 +173,70 @@
     return { merged, changed };
   }
 
-  function postToMain(type, data) {
+  function postToMain(type, data, extra) {
     try {
-      window.postMessage({ type, data }, TARGET_ORIGIN);
+      const payload = extra ? { ...extra, type, data } : { type, data };
+      if (portAcked && bridgePort) {
+        bridgePort.postMessage(payload);
+      } else {
+        window.postMessage(payload, TARGET_ORIGIN);
+      }
     } catch (_err) {
       console.debug("[Shinku YT Bridge] postToMain failed:", _err?.message || _err);
+    }
+  }
+
+  function closePortSafe(port) {
+    if (!port) return;
+    try {
+      port.onmessage = null;
+      port.close?.();
+    } catch (_err) {
+      console.debug("[Shinku YT Bridge] closePortSafe skipped:", _err?.message || _err);
+    }
+  }
+
+  function clearPendingBridgePorts(keepPort) {
+    while (pendingBridgePorts.length > 0) {
+      const p = pendingBridgePorts.pop();
+      if (p && p !== keepPort) {
+        closePortSafe(p);
+      }
+    }
+  }
+
+  function closeBridgePort() {
+    if (bridgePort) {
+      closePortSafe(bridgePort);
+      bridgePort = null;
+    }
+    clearPendingBridgePorts(null);
+    portAcked = false;
+  }
+
+  function sendBridgeReady() {
+    try {
+      if (typeof MessageChannel === "function") {
+        const bridgeChannel = new MessageChannel();
+        const port1 = bridgeChannel.port1;
+        while (pendingBridgePorts.length >= 3) {
+          closePortSafe(pendingBridgePorts.shift());
+        }
+        pendingBridgePorts.push(port1);
+        port1.onmessage = (e) => {
+          if (!isContextValid()) {
+            teardownInvalidatedBridge();
+            return;
+          }
+          handleMainMessage(e.data, true, port1);
+        };
+        port1.start?.();
+        window.postMessage({ type: "SHINKU__bridgeReady", data: {} }, TARGET_ORIGIN, [bridgeChannel.port2]);
+      } else {
+        window.postMessage({ type: "SHINKU__bridgeReady", data: {} }, TARGET_ORIGIN);
+      }
+    } catch (_err) {
+      console.debug("[Shinku YT Bridge] sendBridgeReady failed:", _err?.message || _err);
     }
   }
 
@@ -229,15 +293,32 @@
   }
 
   let initSettingsDone = false;
+  let initSettingsInFlight = false;
+  let isWritingInitSettings = false;
+  let pendingInitSettingsJson = null;
 
   function settlePendingSaveCurrentVideo(saveRequestId, response) {
     const pending = pendingSaveCurrentVideoRequests.get(saveRequestId);
     if (!pending) return;
     pendingSaveCurrentVideoRequests.delete(saveRequestId);
     clearTimeout(pending.timer);
+    let finalResponse = response;
+    if (
+      response &&
+      response.saved &&
+      pending.videoId &&
+      response.videoId &&
+      response.videoId !== pending.videoId
+    ) {
+      finalResponse = {
+        success: false,
+        saved: false,
+        error: "Video changed before save completed"
+      };
+    }
     if (typeof pending.sendResponse === "function") {
       try {
-        pending.sendResponse(response);
+        pending.sendResponse(finalResponse);
       } catch (_err) {
         console.debug("[Shinku YT Bridge] sendResponse skipped:", _err?.message || _err);
       }
@@ -254,9 +335,25 @@
     clearInitRetries();
     stopNavInterval();
     clearPendingSaveCurrentVideoRequests();
+    closeBridgePort();
     window.removeEventListener("message", onWindowMessage);
     window.removeEventListener("yt-navigate-finish", checkAndNotifyNavigation);
     window.removeEventListener("popstate", checkAndNotifyNavigation);
+    try {
+      if (chrome?.storage?.onChanged?.removeListener && onStorageChanged) {
+        chrome.storage.onChanged.removeListener(onStorageChanged);
+      }
+    } catch (_err) {
+      console.debug("[Shinku YT Bridge] remove storage listener skipped:", _err?.message || _err);
+    }
+    try {
+      if (chrome?.runtime?.onMessage?.removeListener && onRuntimeMessage) {
+        chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+      }
+    } catch (_err) {
+      console.debug("[Shinku YT Bridge] remove runtime listener skipped:", _err?.message || _err);
+    }
+    window.__shinkuYtBridgeLoaded = false;
   }
 
   function checkAndNotifyNavigation() {
@@ -273,19 +370,41 @@
     }
     lastNavSignature = sig;
     const videoId = extractVideoId(window.location.href);
-    window.postMessage(
-      {
-        type: "SHINKU__NEW_YOUTUBE_URL",
-        videoId,
-        data: { videoId, url: window.location.href }
-      },
-      TARGET_ORIGIN
-    );
+    postToMain("SHINKU__NEW_YOUTUBE_URL", { videoId, url: window.location.href }, { videoId });
+  }
+
+  function scheduleInitRetries() {
+    clearInitRetries();
+    const runRetry = () => {
+      if (!isContextValid()) {
+        teardownInvalidatedBridge();
+        return;
+      }
+      if (!portAcked && typeof MessageChannel === "function") {
+        sendBridgeReady();
+      }
+      if (toolsEnabled) {
+        postToMain("SHINKU__userSetting", cachedSettings);
+      }
+    };
+    initRetryTimer1 = setTimeout(() => {
+      initRetryTimer1 = null;
+      runRetry();
+    }, 150);
+    initRetryTimer2 = setTimeout(() => {
+      initRetryTimer2 = null;
+      runRetry();
+    }, 600);
   }
 
   async function initSettings() {
+    const myEpoch = ++initEpoch;
+    initSettingsInFlight = true;
     try {
       const result = await chrome.storage.local.get([SETTINGS_KEY, "shinkuYtToolsEnabled"]);
+      if (myEpoch !== initEpoch || !isContextValid()) {
+        return;
+      }
       initSettingsDone = true;
       if (result.shinkuYtToolsEnabled !== true) {
         toolsEnabled = false;
@@ -300,23 +419,35 @@
       cachedSettings = merged;
 
       if (changed) {
-        await chrome.storage.local.set({ [SETTINGS_KEY]: merged });
+        isWritingInitSettings = true;
+        try {
+          pendingInitSettingsJson = JSON.stringify(merged);
+        } catch (_err) {
+          pendingInitSettingsJson = null;
+        }
+        try {
+          await chrome.storage.local.set({ [SETTINGS_KEY]: merged });
+        } finally {
+          isWritingInitSettings = false;
+          pendingInitSettingsJson = null;
+        }
+        if (myEpoch !== initEpoch || !isContextValid()) {
+          return;
+        }
       }
 
       // Post immediately and retry briefly in case MAIN-world script attaches slightly later
-      clearInitRetries();
-      postToMain("SHINKU__userSetting", merged);
-      initRetryTimer1 = setTimeout(() => {
-        initRetryTimer1 = null;
-        if (toolsEnabled) postToMain("SHINKU__userSetting", cachedSettings);
-      }, 150);
-      initRetryTimer2 = setTimeout(() => {
-        initRetryTimer2 = null;
-        if (toolsEnabled) postToMain("SHINKU__userSetting", cachedSettings);
-      }, 600);
+      postToMain("SHINKU__userSetting", cachedSettings || merged);
+      scheduleInitRetries();
     } catch (_err) {
-      initSettingsDone = true;
+      if (myEpoch === initEpoch) {
+        initSettingsDone = false;
+      }
       console.debug("[Shinku YT Bridge] initSettings skipped:", _err?.message || _err);
+    } finally {
+      if (myEpoch === initEpoch) {
+        initSettingsInFlight = false;
+      }
     }
   }
 
@@ -418,11 +549,29 @@
       return Promise.resolve(false);
     }
 
+    if (payload.saveRequestId) {
+      const pending = pendingSaveCurrentVideoRequests.get(payload.saveRequestId);
+      if (pending && pending.videoId && videoId !== pending.videoId) {
+        settlePendingSaveCurrentVideo(payload.saveRequestId, {
+          success: false,
+          saved: false,
+          error: "Video changed before save completed"
+        });
+        return Promise.resolve(false);
+      }
+    }
+
     const nextWrite = libraryWriteQueue.then(async () => {
+      if (!toolsEnabled || !isContextValid()) {
+        if (payload.saveRequestId) {
+          settlePendingSaveCurrentVideo(payload.saveRequestId, { success: false, saved: false });
+        }
+        return false;
+      }
       let ok = false;
       try {
         let mutateMsg;
-        if (payload.remove) {
+        if (payload.remove === true) {
           mutateMsg = {
             action: "shinku_yt_library_mutate",
             op: "save",
@@ -475,26 +624,55 @@
     }
     try {
       const result = await chrome.storage.local.get([LIBRARY_KEY]);
-      if (!toolsEnabled) return;
+      if (!toolsEnabled || !isContextValid()) return;
       const library = normalizeLibraryObject(result[LIBRARY_KEY]);
       postToMain("SHINKU__Library", library);
     } catch (_err) {
       console.debug("[Shinku YT Bridge] handleRequestLibrary failed:", _err?.message || _err);
+      if (!toolsEnabled || !isContextValid()) return;
       postToMain("SHINKU__Library", {});
     }
   }
 
-  // Listen for MAIN-world messages
-  function onWindowMessage(event) {
-    if (!isContextValid()) {
-      teardownInvalidatedBridge();
-      return;
-    }
-    if (event.source !== window || event.origin !== TARGET_ORIGIN) {
-      return;
-    }
-    const msg = event.data;
+  function handleMainMessage(msg, fromPort, sourcePort) {
     if (!msg || typeof msg.type !== "string") {
+      return;
+    }
+
+    if (fromPort && msg.type === "SHINKU__portAck") {
+      if (portAcked && bridgePort && sourcePort && sourcePort !== bridgePort) {
+        closePortSafe(sourcePort);
+        return;
+      }
+      if (sourcePort) {
+        bridgePort = sourcePort;
+      }
+      portAcked = true;
+      mainContentAlive = true;
+      clearPendingBridgePorts(bridgePort);
+      return;
+    }
+
+    if (fromPort && portAcked && bridgePort && sourcePort && sourcePort !== bridgePort) {
+      return;
+    }
+
+    if (fromPort && msg.type === "SHINKU__contentTeardown") {
+      closeBridgePort();
+      mainContentAlive = false;
+      sendBridgeReady();
+      scheduleInitRetries();
+      return;
+    }
+
+    if (msg.type === "SHINKU__saveToLibraryFailed") {
+      if (msg.data?.saveRequestId) {
+        settlePendingSaveCurrentVideo(msg.data.saveRequestId, {
+          success: false,
+          saved: false,
+          videoId: msg.data.videoId || null
+        });
+      }
       return;
     }
 
@@ -509,6 +687,9 @@
     } else if (msg.type === "SHINKU__requestSettings") {
       mainContentAlive = true;
       if (!initSettingsDone) {
+        if (!initSettingsInFlight) {
+          initSettings();
+        }
         return;
       }
       if (!toolsEnabled) {
@@ -520,72 +701,115 @@
       }
     }
   }
+
+  // Listen for MAIN-world messages (only accept RPCs on raw window.postMessage
+  // when MessageChannel is unavailable in stripped test environments).
+  function onWindowMessage(event) {
+    if (!isContextValid()) {
+      teardownInvalidatedBridge();
+      return;
+    }
+    if (event.source !== window || event.origin !== TARGET_ORIGIN) {
+      return;
+    }
+    if (typeof MessageChannel === "function") {
+      if (!portAcked && event.data?.type === "SHINKU__requestSettings") {
+        sendBridgeReady();
+      }
+      return;
+    }
+    handleMainMessage(event.data, false);
+  }
   window.addEventListener("message", onWindowMessage);
 
   // Watch chrome.storage changes and forward to MAIN world
-  if (chrome.storage && chrome.storage.onChanged) {
-    chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName !== "local") {
-        return;
+  const onStorageChanged = (changes, areaName) => {
+    if (areaName !== "local") {
+      return;
+    }
+    let settingsUpdated = false;
+    let isInitSelfWrite = false;
+    if (changes[SETTINGS_KEY]) {
+      const { merged } = mergeSettingsWithDefaults(changes[SETTINGS_KEY].newValue);
+      if (isWritingInitSettings && pendingInitSettingsJson !== null) {
+        try {
+          isInitSelfWrite = JSON.stringify(merged) === pendingInitSettingsJson;
+        } catch (_err) {
+          isInitSelfWrite = false;
+        }
       }
-      if (changes.shinkuYtToolsEnabled) {
-        initSettingsDone = true;
-        if (changes.shinkuYtToolsEnabled.newValue) {
-          toolsEnabled = true;
-          startNavInterval();
-          postToMain("SHINKU__toolsEnabled", cachedSettings || getDefaults());
+      cachedSettings = merged;
+      settingsUpdated = true;
+    }
+    let sentToolsEnabled = false;
+    if (changes.shinkuYtToolsEnabled) {
+      ++initEpoch;
+      initSettingsDone = true;
+      if (changes.shinkuYtToolsEnabled.newValue === true) {
+        toolsEnabled = true;
+        startNavInterval();
+        if (cachedSettings) {
+          if (!portAcked && typeof MessageChannel === "function") {
+            sendBridgeReady();
+            scheduleInitRetries();
+          } else {
+            postToMain("SHINKU__toolsEnabled", cachedSettings);
+            sentToolsEnabled = true;
+          }
         } else {
-          toolsEnabled = false;
-          clearInitRetries();
-          stopNavInterval();
-          clearPendingSaveCurrentVideoRequests();
-          postToMain("SHINKU__toolsDisabled", {});
+          initSettings();
         }
+      } else {
+        toolsEnabled = false;
+        clearInitRetries();
+        stopNavInterval();
+        clearPendingSaveCurrentVideoRequests();
+        postToMain("SHINKU__toolsDisabled", {});
       }
-      if (changes[SETTINGS_KEY]) {
-        const { merged } = mergeSettingsWithDefaults(changes[SETTINGS_KEY].newValue);
-        cachedSettings = merged;
-        if (toolsEnabled) {
-          postToMain("SHINKU__updateUserSetting", merged);
-        }
-      }
-      if (changes[LIBRARY_KEY]) {
-        if (!toolsEnabled) return;
-        const lib = normalizeLibraryObject(changes[LIBRARY_KEY].newValue);
-        postToMain("SHINKU__updatingLibrary", lib);
-      }
-    });
+    }
+    if (settingsUpdated && toolsEnabled && !sentToolsEnabled && !isInitSelfWrite && initSettingsDone) {
+      postToMain("SHINKU__updateUserSetting", cachedSettings);
+    }
+    if (changes[LIBRARY_KEY]) {
+      if (!toolsEnabled) return;
+      const lib = normalizeLibraryObject(changes[LIBRARY_KEY].newValue);
+      postToMain("SHINKU__updatingLibrary", lib);
+    }
+  };
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener(onStorageChanged);
   }
 
   // Listen for extension runtime messages (e.g. context menu save)
-  if (chrome.runtime && chrome.runtime.onMessage) {
-    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (!message || typeof message !== "object") {
+  const onRuntimeMessage = (message, _sender, sendResponse) => {
+    if (!message || typeof message !== "object") {
+      return false;
+    }
+    const action = message.action || message.type;
+    if (action === "shinku_yt_save_current_video") {
+      const currentVideoId = extractVideoId(window.location.href);
+      if (!toolsEnabled || !mainContentAlive || !currentVideoId) {
+        if (typeof sendResponse === "function") {
+          sendResponse({ success: false, saved: false });
+        }
         return false;
       }
-      const action = message.action || message.type;
-      if (action === "shinku_yt_save_current_video") {
-        const currentVideoId = extractVideoId(window.location.href);
-        if (!toolsEnabled || !mainContentAlive || !currentVideoId) {
-          if (typeof sendResponse === "function") {
-            sendResponse({ success: false, saved: false });
-          }
-          return false;
-        }
-        const saveRequestId = `ctx_${++saveRequestCounter}_${Date.now()}`;
-        const timer = setTimeout(() => {
-          settlePendingSaveCurrentVideo(saveRequestId, {
-            success: false,
-            saved: false,
-            error: "Timeout waiting for content script save"
-          });
-        }, SAVE_CURRENT_VIDEO_TIMEOUT_MS);
-        pendingSaveCurrentVideoRequests.set(saveRequestId, { timer, sendResponse, videoId: currentVideoId });
-        postToMain("SHINKU__saveCurrentVideo", { saveRequestId });
-        return true;
-      }
-      return false;
-    });
+      const saveRequestId = `ctx_${++saveRequestCounter}_${Date.now()}`;
+      const timer = setTimeout(() => {
+        settlePendingSaveCurrentVideo(saveRequestId, {
+          success: false,
+          saved: false,
+          error: "Timeout waiting for content script save"
+        });
+      }, SAVE_CURRENT_VIDEO_TIMEOUT_MS);
+      pendingSaveCurrentVideoRequests.set(saveRequestId, { timer, sendResponse, videoId: currentVideoId });
+      postToMain("SHINKU__saveCurrentVideo", { saveRequestId });
+      return true;
+    }
+    return false;
+  };
+  if (chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener(onRuntimeMessage);
   }
 
   // YouTube SPA navigation detection
@@ -594,6 +818,6 @@
   window.addEventListener("popstate", checkAndNotifyNavigation);
 
   // Initialize settings and announce bridge readiness for MAIN-world handshake
-  postToMain("SHINKU__bridgeReady", {});
+  sendBridgeReady();
   initSettings();
 })();

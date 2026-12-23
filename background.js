@@ -1010,6 +1010,10 @@ async function injectIntoTab(tabOrId, attempt = 1) {
 				.executeScript({
 					target: { tabId: tab.id },
 					func: () => {
+						// Signal any orphaned content script in a previous isolated world to tear down immediately
+						if (typeof CustomEvent === "function") {
+							document.dispatchEvent(new CustomEvent("mpv-organizer-teardown-orphan"));
+						}
 						if (
 							window.mpvControllerInstance &&
 							typeof window.mpvControllerInstance.teardown === "function"

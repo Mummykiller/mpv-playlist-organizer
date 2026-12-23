@@ -678,6 +678,7 @@ async function testPopupJsIntegrationFlows() {
 
 	const runtimeListeners = [];
 	const getUiPrefsCalls = [];
+	const setUiPrefsCalls = [];
 	let windowClosedCount = 0;
 
 	dom.window.close = () => {
@@ -722,6 +723,10 @@ async function testPopupJsIntegrationFlows() {
 							launchGeometry: "",
 						},
 					});
+				}
+				if (msg?.action === "set_ui_preferences") {
+					setUiPrefsCalls.push(msg);
+					return reply({ success: true });
 				}
 				if (msg?.action === "get_ui_state_for_tab") {
 					return reply({
@@ -798,7 +803,7 @@ async function testPopupJsIntegrationFlows() {
 			"Tab-specific quick toggle reflects uiState.preferences.showMinimizedStub"
 		);
 
-		// 2. preferences_changed also omits tabId
+		// 2. preferences_changed also omits tabId and does not clobber tab-specific mini stub toggle
 		const callsBefore = getUiPrefsCalls.length;
 		for (const fn of runtimeListeners) {
 			fn({ action: "preferences_changed" }, {}, () => {});
@@ -809,6 +814,28 @@ async function testPopupJsIntegrationFlows() {
 			getUiPrefsCalls[getUiPrefsCalls.length - 1].tabId,
 			undefined,
 			"preferences_changed fetches global preferences without tabId"
+		);
+		assert.strictEqual(
+			document.getElementById("btn-mini-toggle-stub").classList.contains("active-toggle"),
+			false,
+			"Global preferences_changed does not clobber tab-specific mini stub toggle"
+		);
+
+		// 2b. Clicking #btn-mini-toggle-stub sends active tabId so it saves per-site, not globally
+		const stubBtn = document.getElementById("btn-mini-toggle-stub");
+		stubBtn.click();
+		await new Promise((r) => setTimeout(r, 30));
+		assert.strictEqual(setUiPrefsCalls.length, 1, "Clicking #btn-mini-toggle-stub calls set_ui_preferences");
+		assert.strictEqual(setUiPrefsCalls[0].tabId, 77, "#btn-mini-toggle-stub includes active tabId for per-site persistence");
+		assert.strictEqual(
+			setUiPrefsCalls[0].preferences?.showMinimizedStub,
+			true,
+			"#btn-mini-toggle-stub toggles from tab-specific false -> true (not global true -> false)"
+		);
+		assert.strictEqual(
+			stubBtn.classList.contains("active-toggle"),
+			true,
+			"#btn-mini-toggle-stub updates active-toggle class optimistically"
 		);
 
 		// 3. #btn-mini-manage-folders toggles display: "flex"

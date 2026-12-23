@@ -6,7 +6,7 @@
 
 import { logger } from "../utils/SystemLogger.module.js";
 
-const YT_TOOLS_MATCHES = ["https://www.youtube.com/*", "https://m.youtube.com/*"];
+const YT_TOOLS_MATCHES = ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtube.com/*"];
 const ALLOWED_YT_HOSTS = new Set(["www.youtube.com", "m.youtube.com", "youtube.com"]);
 const ALLOWED_THUMBNAIL_HOSTS = new Set(["i.ytimg.com", "i9.ytimg.com"]);
 const MAX_LIBRARY_ENTRIES = 1000;
@@ -34,9 +34,11 @@ const YT_ACTION_ICONS = {
 };
 
 let actionIconSyncInitialized = false;
+let iconSyncGeneration = 0;
 let registrationQueue = Promise.resolve();
 let libraryWriteQueue = Promise.resolve();
 const tabIconSyncQueues = new Map();
+const tabIconSeq = new Map();
 
 function isValidVideoId(id) {
 	return typeof id === "string" && VALID_VIDEO_ID_RE.test(id) && !FORBIDDEN_KEYS.has(id);
@@ -127,14 +129,21 @@ export function syncTabActionIcon(tabId, url, dominantOverride = null) {
 
 async function syncAllTabActionIcons() {
 	if (IS_STANDALONE_BUILD || !chrome?.tabs?.query || !chrome?.action?.setIcon) return;
+	const gen = ++iconSyncGeneration;
+	const seqSnapshot = new Map(tabIconSeq);
 	try {
 		const dominantState = await getDominantIconState();
+		if (gen !== iconSyncGeneration) return;
 		const tabs = await chrome.tabs.query({});
-		for (const tab of tabs) {
-			if (tab?.id) {
-				await syncTabActionIcon(tab.id, tab.url || tab.pendingUrl || "", dominantState);
-			}
-		}
+		if (gen !== iconSyncGeneration) return;
+		await Promise.allSettled(
+			tabs
+				.filter((tab) => {
+					if (!tab?.id) return false;
+					return (tabIconSeq.get(tab.id) || 0) === (seqSnapshot.get(tab.id) || 0);
+				})
+				.map((tab) => syncTabActionIcon(tab.id, tab.url || tab.pendingUrl || "", dominantState))
+		);
 	} catch (e) {
 		logger.debug(`[YT Tools] syncAllTabActionIcons skipped: ${e?.message}`);
 	}
@@ -158,6 +167,7 @@ export function initYtToolsActionIconSync() {
 	if (chrome?.tabs?.onUpdated) {
 		chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 			if (changeInfo.url || changeInfo.status === "loading" || changeInfo.status === "complete") {
+				tabIconSeq.set(tabId, (tabIconSeq.get(tabId) || 0) + 1);
 				syncTabActionIcon(tabId, changeInfo.url || tab?.url || tab?.pendingUrl || "");
 			}
 		});
@@ -165,8 +175,12 @@ export function initYtToolsActionIconSync() {
 
 	if (chrome?.tabs?.onActivated && chrome?.tabs?.get) {
 		chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+			if (!tabId) return;
+			const seq = (tabIconSeq.get(tabId) || 0) + 1;
+			tabIconSeq.set(tabId, seq);
 			try {
 				const tab = await chrome.tabs.get(tabId);
+				if (tabIconSeq.get(tabId) !== seq) return;
 				await syncTabActionIcon(tabId, tab?.url || tab?.pendingUrl || "");
 			} catch (e) {
 				logger.debug(`[YT Tools] onActivated icon sync skipped: ${e?.message}`);
@@ -176,12 +190,22 @@ export function initYtToolsActionIconSync() {
 
 	if (chrome?.tabs?.onReplaced && chrome?.tabs?.get) {
 		chrome.tabs.onReplaced.addListener(async (addedTabId) => {
+			if (!addedTabId) return;
+			const seq = (tabIconSeq.get(addedTabId) || 0) + 1;
+			tabIconSeq.set(addedTabId, seq);
 			try {
 				const tab = await chrome.tabs.get(addedTabId);
+				if (tabIconSeq.get(addedTabId) !== seq) return;
 				await syncTabActionIcon(addedTabId, tab?.url || tab?.pendingUrl || "");
 			} catch (e) {
 				logger.debug(`[YT Tools] onReplaced icon sync skipped: ${e?.message}`);
 			}
+		});
+	}
+
+	if (chrome?.tabs?.onRemoved) {
+		chrome.tabs.onRemoved.addListener((tabId) => {
+			tabIconSeq.delete(tabId);
 		});
 	}
 
@@ -323,12 +347,15 @@ async function injectIntoOpenMatchingTabs() {
  * @param {boolean} enabled
  * @returns {Promise<{success: boolean, enabled: boolean}>}
  */
-export async function setYtToolsEnabled(enabled) {
+export function setYtToolsEnabled(enabled) {
 	const flag = Boolean(enabled);
-	await chrome.storage.local.set({ shinkuYtToolsEnabled: flag });
-	await syncYtToolsRegistration();
-
-	return { success: true, enabled: flag };
+	const nextTask = registrationQueue.then(async () => {
+		await chrome.storage.local.set({ shinkuYtToolsEnabled: flag });
+		await _performSyncYtToolsRegistration();
+		return { success: true, enabled: flag };
+	});
+	registrationQueue = nextTask.catch(() => {});
+	return nextTask;
 }
 
 function normalizeLibraryDictionary(rawLibrary) {
@@ -467,13 +494,29 @@ export async function handleYtLibraryMutation(request, sender = null) {
 		return { success: false, error: "Forbidden: popup-only library operation" };
 	}
 
+	if (isFromTab) {
+		const senderUrl = sender.url || sender.tab.url || "";
+		if (!isYouTubeUrl(senderUrl)) {
+			return { success: false, error: "Unauthorized origin or YouTube Tools disabled" };
+		}
+		const { shinkuYtToolsEnabled } = await chrome.storage.local.get("shinkuYtToolsEnabled");
+		if (!shinkuYtToolsEnabled) {
+			return { success: false, error: "Unauthorized origin or YouTube Tools disabled" };
+		}
+	}
+
 	if (!["save", "update", "delete", "clear", "import"].includes(op)) {
 		return { success: false, error: `Unsupported library mutation op: ${String(op)}` };
 	}
 
 	return enqueueLibraryWrite(async () => {
-		const { shinkuLibrary } = await chrome.storage.local.get("shinkuLibrary");
-		const library = normalizeLibraryDictionary(shinkuLibrary);
+		const storageData = await chrome.storage.local.get(
+			isFromTab ? ["shinkuLibrary", "shinkuYtToolsEnabled"] : "shinkuLibrary"
+		);
+		if (isFromTab && storageData.shinkuYtToolsEnabled !== true) {
+			return { success: false, error: "YouTube Tools disabled" };
+		}
+		const library = normalizeLibraryDictionary(storageData.shinkuLibrary);
 
 		if (op === "save") {
 			const entryData =
@@ -637,15 +680,15 @@ export async function handleSaveYouTubeLinkToLibrary(targetUrl, tab) {
 		}
 	}
 
-	let title = `YouTube Video (${videoId})`;
-	let uploader = "YouTube";
+	let oembedTitle = null;
+	let oembedUploader = null;
 	try {
 		const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`)}&format=json`;
 		const resp = await fetch(oembedUrl, { signal: AbortSignal.timeout(5000) });
 		if (resp.ok) {
 			const meta = await resp.json();
-			if (meta?.title) title = meta.title;
-			if (meta?.author_name) uploader = meta.author_name;
+			if (meta?.title) oembedTitle = meta.title;
+			if (meta?.author_name) oembedUploader = meta.author_name;
 		}
 	} catch (e) {
 		logger.debug(`[YT Tools] oEmbed fetch failed for ${videoId}: ${e?.message}`);
@@ -660,13 +703,15 @@ export async function handleSaveYouTubeLinkToLibrary(targetUrl, tab) {
 			typeof library[videoId] === "object"
 				? pickSanitizedLibraryEntryFields(library[videoId])
 				: {};
+		const resolvedTitle = oembedTitle || existing.title || `YouTube Video (${videoId})`;
+		const resolvedUploader = oembedUploader || existing.channel || existing.uploader || "YouTube";
 		library[videoId] = {
 			...existing,
 			id: videoId,
 			videoId,
-			title: String(title).slice(0, 500),
-			channel: String(uploader).slice(0, 200),
-			uploader: String(uploader).slice(0, 200),
+			title: String(resolvedTitle).slice(0, 500),
+			channel: String(resolvedUploader).slice(0, 200),
+			uploader: String(resolvedUploader).slice(0, 200),
 			thumbnail: `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/mqdefault.jpg`,
 			url: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
 			currentTime: existing.currentTime || 0,

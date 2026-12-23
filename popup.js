@@ -48,8 +48,13 @@ document.addEventListener("DOMContentLoaded", async () => {
 	 * @param {string} text - The message to display.
 	 * @param {boolean} isError - If true, styles the message as an error (red).
 	 */
+	let isYtTabActive = () => false;
 	function showStatus(text, isError = false) {
 		domUtils.updateStatusBanner(statusMessageElement, text, { isError });
+	}
+	function showMpvStatus(text, isError = false) {
+		if (isYtTabActive()) return;
+		showStatus(text, isError);
 	}
 
 	try {
@@ -254,6 +259,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 		let currentDetectedUrl = null;
 		let cachedPrefs = null;
+		let currentTabStubEnabled = null;
 		let isCurrentTabHttp = false;
 
 		// Persistent state for UI consistency
@@ -295,7 +301,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 		const folderManager = createFolderManager({
 			uiManager,
-			showStatus,
+			showStatus: showMpvStatus,
 			showPopupConfirmation,
 			removeFolderSelect,
 			miniFolderSelect,
@@ -324,7 +330,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 		playbackManager = createPlaybackManager({
 			popupState,
-			showStatus,
+			showStatus: showMpvStatus,
 			showPopupConfirmation,
 			miniFolderSelect,
 			miniPlayBtn,
@@ -357,7 +363,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 				if (res?.success && res.preferences) {
 					cachedPrefs = res.preferences;
 					optionsManager.updateAllPreferencesUI(res.preferences);
-					if (btnMiniToggleStub) {
+					if (btnMiniToggleStub && currentTabStubEnabled === null) {
 						const isStubEnabled = res.preferences.showMinimizedStub ?? true;
 						btnMiniToggleStub.classList.toggle("active-toggle", isStubEnabled);
 					}
@@ -372,7 +378,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 		const backupManager = createBackupManager({
 			uiManager,
-			showStatus,
+			showStatus: showMpvStatus,
 			populateFolderDropdowns,
 			refreshPreferences,
 			exportFilenameModal,
@@ -411,10 +417,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 				if (response?.success) {
 					uiManager.setMode("full");
 				} else {
-					showStatus(response?.error || "Could not show controller.", true);
+					showMpvStatus(response?.error || "Could not show controller.", true);
 				}
 			} catch (err) {
-				showStatus("Could not show controller: " + err.message, true);
+				showMpvStatus("Could not show controller: " + err.message, true);
 			}
 		});
 
@@ -432,10 +438,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 					uiManager.setMode("mini");
 					refreshPlaylist(null, true);
 				} else {
-					showStatus(response?.error || "Could not hide controller.", true);
+					showMpvStatus(response?.error || "Could not hide controller.", true);
 				}
 			} catch (err) {
-				showStatus("Could not hide controller: " + err.message, true);
+				showMpvStatus("Could not hide controller: " + err.message, true);
 			}
 		});
 		// --- Folder Management Event Listeners (Refactored) ---
@@ -525,25 +531,31 @@ document.addEventListener("DOMContentLoaded", async () => {
 		}
 		if (btnMiniToggleStub) {
 			btnMiniToggleStub.addEventListener("click", async () => {
-				const currentVal = cachedPrefs?.showMinimizedStub ?? true;
+				const currentVal = currentTabStubEnabled ?? cachedPrefs?.showMinimizedStub ?? true;
 				const newVal = !currentVal;
-				
-				// Optimistic local update
-				if (cachedPrefs) cachedPrefs.showMinimizedStub = newVal;
+
+				// Optimistic local update (per-tab state, not global cachedPrefs)
+				currentTabStubEnabled = newVal;
 				btnMiniToggleStub.classList.toggle("active-toggle", newVal);
 
 				try {
+					const activeTab = await getActiveTab();
+					const tabId = activeTab?.url?.startsWith("http") ? activeTab.id : undefined;
 					const response = await sendMessageAsync({
 						action: "set_ui_preferences",
+						...(tabId !== undefined ? { tabId } : {}),
 						preferences: { showMinimizedStub: newVal },
 					});
 					if (!response?.success) {
 						throw new Error(response?.error || "Failed to update stub preference.");
 					}
+					if (tabId === undefined && cachedPrefs) {
+						cachedPrefs.showMinimizedStub = newVal;
+					}
 				} catch (err) {
-					if (cachedPrefs) cachedPrefs.showMinimizedStub = currentVal;
+					currentTabStubEnabled = currentVal;
 					btnMiniToggleStub.classList.toggle("active-toggle", currentVal);
-					showStatus("Failed to update minimized stub setting.", true);
+					showMpvStatus("Failed to update minimized stub setting.", true);
 				}
 			});
 		}
@@ -553,7 +565,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 		const optionsManager = new OptionsManager({
 			sendMessageAsync,
-			showStatus,
+			showStatus: showMpvStatus,
 			fetchAniListReleases: (...args) => aniListManager.fetchAniListReleases(...args),
 		});
 
@@ -561,22 +573,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 			callbacks: {
 				onRemove: (index, id) => {
 					MpvInterface.removeItem(miniFolderSelect.value, { index, id }).catch(err => {
-						showStatus("Failed to remove item: " + err.message, true);
+						showMpvStatus("Failed to remove item: " + err.message, true);
 						refreshPlaylist(); // Rollback
 					});
 				},
 				onCopy: (url) => {
 					navigator.clipboard.writeText(url)
-						.then(() => showStatus("Copied URL to clipboard."))
-						.catch(() => showStatus("Failed to copy URL.", true));
+						.then(() => showMpvStatus("Copied URL to clipboard."))
+						.catch(() => showMpvStatus("Failed to copy URL.", true));
 				},
 				onWatchedToggle: (itemId, isMarked) => {
 					MpvInterface.updateMarkedAsWatched(miniFolderSelect.value, itemId, isMarked).catch(err => {
-						showStatus("Failed to update watched status.", true);
+						showMpvStatus("Failed to update watched status.", true);
 						refreshPlaylist(); // Rollback
 					});
 				},
-				onLog: (log) => showStatus(log.text, log.type === "error")
+				onLog: (log) => showMpvStatus(log.text, log.type === "error")
 			},
 			prefs: cachedPrefs || {}
 		});
@@ -877,6 +889,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 							if (btnMiniToggleStub && uiState?.preferences) {
 								const isStubEnabled = uiState.preferences.showMinimizedStub ?? cachedPrefs?.showMinimizedStub ?? true;
+								currentTabStubEnabled = isStubEnabled;
 								btnMiniToggleStub.classList.toggle("active-toggle", isStubEnabled);
 							}
 
@@ -920,7 +933,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 				uiManager.setMode("full");
 				populateFolderDropdowns();
 				updateRemoveButtonState();
-				showStatus(`Error initializing popup: ${error.message}`, true);
+				showMpvStatus(`Error initializing popup: ${error.message}`, true);
 			}
 		}
 
@@ -938,8 +951,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 		// This will only receive messages while the popup is open.
 		chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 			// Handle log messages for the status bar (only when MPV tab is visible)
-			if (request.log && youTubeToolsManager?.getActiveExtTab?.() !== "yt") {
-				showStatus(request.log.text, request.log.type === "error");
+			if (request.log) {
+				showMpvStatus(request.log.text, request.log.type === "error");
 			}
 
 			if (request.action === "update_playlist_item") {
@@ -1057,6 +1070,28 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 			// If preferences changed in another context (e.g., dragging the anilist panel), update our UI with global preferences.
 			if (request.action === "preferences_changed") {
+				if (request.preferences && Object.hasOwn(request.preferences, "showMinimizedStub")) {
+					getActiveTab()
+						.then((activeTab) => {
+							let activeDomain = null;
+							try {
+								if (activeTab?.url?.startsWith("http")) {
+									activeDomain = new URL(activeTab.url).hostname;
+								}
+							} catch (e) {
+								logger?.debug?.("[Popup] Failed to parse active tab URL:", { data: e });
+							}
+							if ((request.domain && request.domain === activeDomain) || (!request.domain && !activeDomain)) {
+								currentTabStubEnabled = request.preferences.showMinimizedStub;
+								if (btnMiniToggleStub) {
+									btnMiniToggleStub.classList.toggle("active-toggle", !!currentTabStubEnabled);
+								}
+							}
+						})
+						.catch((e) => {
+							logger?.debug?.("[Popup] Failed to sync mini stub toggle:", { data: e });
+						});
+				}
 				refreshPreferences();
 			}
 
@@ -1133,7 +1168,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 				}
 			},
 		});
-		uiManager.isMpvViewHidden = () => youTubeToolsManager.getActiveExtTab() === "yt";
+		isYtTabActive = () => youTubeToolsManager.getActiveExtTab() === "yt";
+		uiManager.isMpvViewHidden = isYtTabActive;
 		optionsManager.initializeEventListeners();
 		ytInitPromise = youTubeToolsManager.initialize().catch(() => {});
 		initializePopup();

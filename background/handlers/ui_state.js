@@ -40,8 +40,15 @@ const FORBIDDEN_DOMAIN_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const CONTENT_SCRIPT_ALLOWED_GLOBAL_PREFS = new Set([
 	"logVisible",
 	"anilistPanelVisible",
-	"lockAnilistPanel",
+]);
+const GLOBAL_DEFAULTABLE_DOMAIN_KEYS = new Set([
+	"mode",
 	"showMinimizedStub",
+	"lockAnilistPanel",
+	"forcePanelAttached",
+	"anilistAttachOnOpen",
+	"oneClickAdd",
+	"enableAnilistIntegration",
 ]);
 
 function getSafeDomainPrefs(domains, domain) {
@@ -303,13 +310,8 @@ export const UI_ONLY_KEYS = [
 	"clearScope",
 	"enableDblclickCopy",
 	"anilistImageHeight",
-	"lockAnilistPanel",
-	"forcePanelAttached",
-	"anilistAttachOnOpen",
 	"popupWidth",
 	"showWatchedStatusGui",
-	"showMinimizedStub",
-	"oneClickAdd",
 	"restrictedDomains",
 	"kbAddPlaylist",
 	"kbPlayPlaylist",
@@ -320,7 +322,6 @@ export const UI_ONLY_KEYS = [
 	"streamScannerTimeout",
 	"autofocusNewFolder",
 	"showCopyTitleButton",
-	"enableAnilistIntegration",
 	"disableAnilistCache",
 	"ytdlpUpdateBehavior",
 	"popupWidthLocked",
@@ -481,8 +482,8 @@ export const handleSetUiPreferences = createHandler(async ({ request, data, send
 			if (domain) {
 				domainPrefs[key] = value;
 				acceptedPreferences[key] = value;
-			} else if (!isContentScript && key === "mode") {
-				// Global startup mode saved from popup (no domain context)
+			} else if (!isContentScript && GLOBAL_DEFAULTABLE_DOMAIN_KEYS.has(key)) {
+				// Global defaults saved from popup settings (no domain context)
 				globalPrefs[key] = value;
 				acceptedPreferences[key] = value;
 			}

@@ -262,6 +262,224 @@ class TestHeadlessMpvLuaScripts(BaseTestCase):
             flag_text = fh.read().strip()
         self.assertTrue(len(flag_text) > 0)
 
+    def test_adaptive_headers_handshake_and_primed_resume_time_consumption(self):
+        """adaptive_headers.lua applies handshake resume_time & primed-resume-time once and resets on next track."""
+        wav1 = os.path.join(self.test_dir, "resume_t1.wav")
+        wav2 = os.path.join(self.test_dir, "resume_t2.wav")
+        wav3 = os.path.join(self.test_dir, "resume_t3.wav")
+        _write_silent_wav(wav1, duration_secs=10.0)
+        _write_silent_wav(wav2, duration_secs=10.0)
+        _write_silent_wav(wav3, duration_secs=10.0)
+
+        handshake_path = os.path.join(self.test_dir, "handshake_resume.json")
+        with open(handshake_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "folder_id": "ResumeFolder",
+                    "project_root": REPO_ROOT,
+                    "playlist_start_index": 0,
+                    "lua_options": {
+                        "id": "hs_t1",
+                        "title": "Handshake Track 1",
+                        "resume_time": 4.0,
+                        "use_ytdl_mpv": False,
+                    },
+                },
+                fh,
+            )
+
+        sock_path = os.path.join(self.mpv_env["XDG_RUNTIME_DIR"], "mpv_resume_test.sock")
+        script_path = os.path.join(self.scripts_dir, "adaptive_headers.lua")
+        url1 = f"{pathlib.Path(wav1).as_uri()}#mpv_organizer_id=hs_t1"
+        url2 = f"{pathlib.Path(wav2).as_uri()}#mpv_organizer_id=hs_t2"
+        url3 = f"{pathlib.Path(wav3).as_uri()}#mpv_organizer_id=hs_t3"
+
+        cmd = [
+            MPV_BIN,
+            "--no-config",
+            "--vo=null",
+            "--ao=null",
+            "--idle=yes",
+            "--pause=yes",
+            f"--input-ipc-server={sock_path}",
+            f"--script={script_path}",
+            f"--script-opts-append=mpv_organizer-handshake={handshake_path}",
+            "--",
+            url1,
+        ]
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.mpv_env)
+        ipc = ipc_utils.IPCSocketManager()
+        try:
+            self.assertTrue(ipc.connect(sock_path, timeout=5.0), "Failed to connect to headless mpv IPC")
+
+            # 1. Track 1 gets handshake resume_time (4.0)
+            self.assertEqual(self._wait_for_property(ipc, "user-data/id", "hs_t1"), "hs_t1")
+            self.assertEqual(self._wait_for_property(ipc, "force-media-title", "Handshake Track 1"), "Handshake Track 1")
+            start_t1 = ipc.get_property("start")
+            self.assertIsNotNone(start_t1)
+            self.assertAlmostEqual(float(start_t1), 4.0, places=1)
+
+            # 2. Track 2 (no resume_time) must reset start to 0 (handshake resume_time was consumed)
+            opts_t2 = {"id": "hs_t2", "title": "Track 2 Plain", "use_ytdl_mpv": False}
+            opts_t3 = {"id": "hs_t3", "title": "Track 3 Primed", "use_ytdl_mpv": False}
+            ipc.send({"command": ["script-message", "set_url_options", url2, json.dumps(opts_t2), "0"]})
+            ipc.send({"command": ["script-message", "set_url_options", url3, json.dumps(opts_t3), "0"]})
+
+            ipc.send({"command": ["loadfile", url2, "replace"]})
+            self.assertEqual(self._wait_for_property(ipc, "user-data/id", "hs_t2"), "hs_t2")
+            self.assertEqual(self._wait_for_property(ipc, "force-media-title", "Track 2 Plain"), "Track 2 Plain")
+            start_t2 = ipc.get_property("start")
+            self.assertAlmostEqual(float(start_t2 or 0), 0.0, places=1)
+
+            # 3. Setting user-data/primed-resume-time before load applies start and clears it to ""
+            ipc.send({"command": ["set_property", "user-data/primed-resume-time", "3.5"]})
+            ipc.send({"command": ["loadfile", url3, "replace"]})
+            self.assertEqual(self._wait_for_property(ipc, "user-data/id", "hs_t3"), "hs_t3")
+            self.assertEqual(self._wait_for_property(ipc, "force-media-title", "Track 3 Primed"), "Track 3 Primed")
+            start_t3 = ipc.get_property("start")
+            self.assertIsNotNone(start_t3)
+            self.assertAlmostEqual(float(start_t3), 3.5, places=1)
+            self.assertEqual(ipc.get_property("user-data/primed-resume-time") or "", "")
+
+            # 4. Loading Track 2 again must NOT inherit Track 3's primed-resume-time
+            ipc.send({"command": ["loadfile", url2, "replace"]})
+            self.assertEqual(self._wait_for_property(ipc, "user-data/id", "hs_t2"), "hs_t2")
+            start_t2_again = ipc.get_property("start")
+            self.assertAlmostEqual(float(start_t2_again or 0), 0.0, places=1)
+
+            ipc.send({"command": ["quit"]}, expect_response=False)
+            proc.wait(timeout=5.0)
+        finally:
+            ipc.close(sweep_stale=False)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+            if proc.stdout:
+                proc.stdout.close()
+
+    def test_on_completion_short_file_guard_and_manual_quit_suppression(self):
+        """on_completion.lua skips flag/exit-99 for <5s files and when manual_quit_initiated is sent."""
+        # Part 1: Short WAV (<5s) reaching EOF must NOT write flag or exit 99
+        flag_dir_short = os.path.join(self.test_dir, "flags_short")
+        os.makedirs(flag_dir_short, exist_ok=True)
+        short_wav = os.path.join(self.test_dir, "short_1_5s.wav")
+        _write_silent_wav(short_wav, duration_secs=1.5)
+
+        handshake_short = os.path.join(self.test_dir, "handshake_short.json")
+        with open(handshake_short, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "folder_id": "ShortFolder",
+                    "project_root": REPO_ROOT,
+                    "flag_dir": flag_dir_short,
+                    "lua_options": {"id": "short_1", "title": "Short Clip"},
+                },
+                fh,
+            )
+
+        sock_short = os.path.join(self.mpv_env["XDG_RUNTIME_DIR"], "mpv_short_comp.sock")
+        cmd_short = [
+            MPV_BIN,
+            "--no-config",
+            "--vo=null",
+            "--ao=null",
+            "--ao-null-untimed=no",
+            "--audio-buffer=0.05",
+            "--idle=yes",
+            "--speed=5",
+            f"--input-ipc-server={sock_short}",
+            f"--script={os.path.join(self.scripts_dir, 'adaptive_headers.lua')}",
+            f"--script={os.path.join(self.scripts_dir, 'on_completion.lua')}",
+            f"--script-opts-append=mpv_organizer-handshake={handshake_short}",
+            f"--script-opts-append=on_completion-flag_dir={flag_dir_short}",
+            "--",
+            short_wav,
+        ]
+        proc_short = subprocess.Popen(cmd_short, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.mpv_env)
+        ipc_short = ipc_utils.IPCSocketManager()
+        try:
+            self.assertTrue(ipc_short.connect(sock_short, timeout=5.0))
+            self.assertEqual(self._wait_for_property(ipc_short, "idle-active", True, timeout=5.0), True)
+            time.sleep(0.7)
+            self.assertIsNone(proc_short.poll(), "Short <5s clip must not trigger exit 99")
+            short_flag = os.path.join(flag_dir_short, f"mpv_natural_completion_{proc_short.pid}.flag")
+            self.assertFalse(os.path.exists(short_flag), "Short <5s clip must not write completion flag")
+            ipc_short.send({"command": ["quit"]}, expect_response=False)
+            proc_short.wait(timeout=5.0)
+            self.assertNotEqual(proc_short.returncode, 99)
+        finally:
+            ipc_short.close(sweep_stale=False)
+            if proc_short.poll() is None:
+                proc_short.kill()
+                proc_short.wait(timeout=2.0)
+            if proc_short.stdout:
+                proc_short.stdout.close()
+
+        # Part 2: manual_quit_initiated before EOF on >=5s WAV suppresses flag and exit 99
+        flag_dir_manual = os.path.join(self.test_dir, "flags_manual")
+        os.makedirs(flag_dir_manual, exist_ok=True)
+        long_wav = os.path.join(self.test_dir, "manual_7s.wav")
+        _write_silent_wav(long_wav, duration_secs=7.0)
+
+        handshake_manual = os.path.join(self.test_dir, "handshake_manual.json")
+        with open(handshake_manual, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "folder_id": "ManualFolder",
+                    "project_root": REPO_ROOT,
+                    "flag_dir": flag_dir_manual,
+                    "lua_options": {"id": "manual_1", "title": "Manual Quit Clip", "resume_time": 5.5},
+                },
+                fh,
+            )
+
+        sock_manual = os.path.join(self.mpv_env["XDG_RUNTIME_DIR"], "mpv_manual_comp.sock")
+        cmd_manual = [
+            MPV_BIN,
+            "--no-config",
+            "--vo=null",
+            "--ao=null",
+            "--ao-null-untimed=no",
+            "--audio-buffer=0.05",
+            "--idle=yes",
+            "--pause=yes",
+            "--speed=5",
+            f"--input-ipc-server={sock_manual}",
+            f"--script={os.path.join(self.scripts_dir, 'adaptive_headers.lua')}",
+            f"--script={os.path.join(self.scripts_dir, 'on_completion.lua')}",
+            f"--script-opts-append=mpv_organizer-handshake={handshake_manual}",
+            f"--script-opts-append=on_completion-flag_dir={flag_dir_manual}",
+            "--",
+            long_wav,
+        ]
+        proc_manual = subprocess.Popen(cmd_manual, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.mpv_env)
+        ipc_manual = ipc_utils.IPCSocketManager()
+        try:
+            self.assertTrue(ipc_manual.connect(sock_manual, timeout=5.0))
+            self.assertEqual(self._wait_for_property(ipc_manual, "user-data/id", "manual_1"), "manual_1")
+            ipc_manual.send({"command": ["script-message", "manual_quit_initiated"]})
+            ipc_manual.send({"command": ["set_property", "pause", False]})
+            self.assertEqual(self._wait_for_property(ipc_manual, "idle-active", True, timeout=5.0), True)
+            time.sleep(0.7)
+            self.assertIsNone(proc_manual.poll(), "manual_quit_initiated must suppress exit 99")
+            manual_flag = os.path.join(flag_dir_manual, f"mpv_natural_completion_{proc_manual.pid}.flag")
+            self.assertFalse(os.path.exists(manual_flag), "manual_quit_initiated must suppress completion flag")
+            ipc_manual.send({"command": ["quit"]}, expect_response=False)
+            proc_manual.wait(timeout=5.0)
+            self.assertNotEqual(proc_manual.returncode, 99)
+        finally:
+            ipc_manual.close(sweep_stale=False)
+            if proc_manual.poll() is None:
+                proc_manual.kill()
+                proc_manual.wait(timeout=2.0)
+            if proc_manual.stdout:
+                proc_manual.stdout.close()
+
 
 if __name__ == "__main__":
     unittest.main()

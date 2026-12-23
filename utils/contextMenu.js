@@ -2,16 +2,17 @@
  * Manages the creation and updates of the browser's context menus.
  */
 
+import { YT_LIBRARY_MENU_ID } from "../background/yt_tools_service.js";
+
 const CONTEXTS = ["link", "video", "audio", "page"];
 const PARENT_MENU_ID = "add-to-mpv-parent";
 const YOUTUBE_PLAYLIST_MENU_ID = "add-youtube-playlist-parent";
-const SHINKU_YT_LIBRARY_MENU_ID = "shinku-yt-save-library";
 
 async function createShinkuYtContextMenu() {
 	const { shinkuYtToolsEnabled } = await chrome.storage.local.get("shinkuYtToolsEnabled");
 	if (shinkuYtToolsEnabled) {
 		chrome.contextMenus.create({
-			id: SHINKU_YT_LIBRARY_MENU_ID,
+			id: YT_LIBRARY_MENU_ID,
 			title: "Save to Shinku YT Library",
 			contexts: ["link", "page"],
 			documentUrlPatterns: ["*://*.youtube.com/*"],

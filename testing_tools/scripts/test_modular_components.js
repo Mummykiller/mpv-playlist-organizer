@@ -453,8 +453,24 @@ function testPlaybackStateManager() {
 	manager.update({ isPaused: true });
 	assert.strictEqual(lastStatus, "paused");
 
+	// Populate active sessionIds, needsAppend, and lastPlayedId, then stop MPV
+	manager.update({
+		isRunning: true,
+		isPaused: false,
+		folderId: "FolderB",
+		lastPlayedId: "ep2",
+		sessionIds: ["ep1", "ep2"],
+		needsAppend: true,
+	});
+	assert.deepStrictEqual(manager.state.sessionIds, ["ep1", "ep2"]);
+	assert.strictEqual(manager.state.needsAppend, true);
+	assert.strictEqual(manager.state.lastPlayedId, "ep2");
+
 	manager.update({ isRunning: false });
 	assert.strictEqual(lastStatus, "stopped");
+	assert.deepStrictEqual(manager.state.sessionIds, [], "Stopping playback must clear sessionIds");
+	assert.strictEqual(manager.state.needsAppend, false, "Stopping playback must clear needsAppend");
+	assert.strictEqual(manager.state.lastPlayedId, "ep2", "Stopping playback must retain lastPlayedId for stopped-state highlighting");
 	console.log("  [OK] PlaybackStateManager Logic");
 }
 

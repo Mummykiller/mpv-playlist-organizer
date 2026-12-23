@@ -61,9 +61,9 @@
       "volume-boost-level": 150,
       "scroll-volume": true,
       "shift-scroll-speed": false,
-      "seek-override": "2",
+      "seek-override": 2,
       "seek-override-enable": true,
-      "shift-seek-override": "20",
+      "shift-seek-override": 20,
       "shift-seek-override-enable": true
     },
     "thumbnail-title-settings": {

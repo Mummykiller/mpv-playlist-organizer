@@ -36,9 +36,11 @@ function createChromeMock(initialLocal = {}) {
 	const contextMenuClickedListeners = [];
 	const registeredScripts = [];
 	const contextMenus = [];
+	const extensionId = "test-standalone-ext-id";
 
 	return {
 		localData,
+		runtimeMessageListeners,
 		registeredScripts,
 		contextMenus,
 		chrome: {
@@ -79,6 +81,7 @@ function createChromeMock(initialLocal = {}) {
 				},
 			},
 			runtime: {
+				id: extensionId,
 				onInstalled: {
 					addListener(fn) {
 						installedListeners.push(fn);
@@ -94,17 +97,17 @@ function createChromeMock(initialLocal = {}) {
 						runtimeMessageListeners.push(fn);
 					},
 				},
-				async sendMessage(msg) {
+				async sendMessage(msg, sender = { id: extensionId }) {
 					return new Promise((resolve) => {
 						let handled = false;
 						for (const fn of runtimeMessageListeners) {
-							const res = fn(msg, {}, (resp) => {
+							const res = fn(msg, sender, (resp) => {
 								handled = true;
 								resolve(resp);
 							});
 							if (res === true) handled = true;
 						}
-						if (!handled) resolve({ success: true });
+						if (!handled) resolve({ success: false, rejected: true });
 					});
 				},
 			},
@@ -132,8 +135,9 @@ function createChromeMock(initialLocal = {}) {
 					contextMenus.length = 0;
 					if (typeof cb === "function") cb();
 				},
-				create(item) {
+				create(item, cb) {
 					contextMenus.push(item);
+					if (typeof cb === "function") cb();
 				},
 				onClicked: {
 					addListener(fn) {
@@ -237,6 +241,31 @@ async function testStandaloneBackground() {
 
 		const getRes = await mock.chrome.runtime.sendMessage({ action: "get_yt_tools_enabled" });
 		assert.strictEqual(getRes.enabled, true);
+
+		// Missing or foreign sender.id must be rejected (fail-closed)
+		const missingSenderRes = await mock.chrome.runtime.sendMessage(
+			{ action: "get_yt_tools_enabled" },
+			{}
+		);
+		assert.strictEqual(
+			missingSenderRes.rejected,
+			true,
+			"Standalone background must reject messages with missing sender.id"
+		);
+		const foreignSenderRes = await mock.chrome.runtime.sendMessage(
+			{ action: "set_yt_tools_enabled", enabled: false },
+			{ id: "foreign-extension-id" }
+		);
+		assert.strictEqual(
+			foreignSenderRes.rejected,
+			true,
+			"Standalone background must reject messages with foreign sender.id"
+		);
+		assert.strictEqual(
+			mock.localData.shinkuYtToolsEnabled,
+			true,
+			"Rejected foreign sender must not mutate shinkuYtToolsEnabled"
+		);
 
 		const disableRes = await mock.chrome.runtime.sendMessage({
 			action: "set_yt_tools_enabled",
@@ -434,7 +463,7 @@ async function testPortToMainScript(tempBase) {
 	);
 	assert.ok(dryOut.length > 0, "port_to_main.py --dry-run produces output");
 
-	// Verify export_standalone.py refuses unsafe output paths and non-empty dirs without manifest.json
+	// Verify export_standalone.py refuses unsafe output paths, repo subdirs (even with --force), and non-empty dirs without manifest.json
 	assert.throws(
 		() =>
 			execFileSync(
@@ -444,6 +473,37 @@ async function testPortToMainScript(tempBase) {
 			),
 		"export_standalone.py must refuse ROOT_DIR as --out"
 	);
+	assert.throws(
+		() =>
+			execFileSync(
+				"python3",
+				["-B", path.join(ROOT, "yt-tools/export_standalone.py"), "--out", path.join(ROOT, "yt-tools"), "--force"],
+				{ cwd: ROOT, env: PY_ENV, stdio: "pipe" }
+			),
+		"export_standalone.py --out yt-tools --force must refuse repo subdirectories"
+	);
+
+	// Verify port_to_main.py handles <!-- <div> --> comments inside #yt-tools-settings-panel without corrupting HTML
+	const commentSyncOut = execFileSync(
+		"python3",
+		[
+			"-B",
+			"-c",
+			[
+				"import sys",
+				"sys.path.insert(0, 'yt-tools')",
+				"from port_to_main import sync_settings_panel_html",
+				"src = '<div id=\"yt-tools-settings-panel\"><!-- <div> --><div id=\"cat-a\">ok</div></div>'",
+				"dst = '<div id=\"wrap\"><div id=\"yt-tools-settings-panel\"><!-- <div> --><div id=\"old\"></div></div><p id=\"after\">keep</p></div>'",
+				"print(sync_settings_panel_html(src, dst))",
+			].join("; "),
+		],
+		{ cwd: ROOT, env: PY_ENV, encoding: "utf8" }
+	);
+	assert.ok(commentSyncOut.includes('<div id="cat-a">ok</div>'), "Synced inner category container present");
+	assert.ok(commentSyncOut.includes('<p id="after">keep</p>'), "Trailing sibling after settings panel preserved");
+	assert.ok(!commentSyncOut.includes('<div id="old"></div>'), "Old inner container replaced cleanly");
+	assert.ok(commentSyncOut.includes("<!-- <div> -->"), "HTML comment containing <div> preserved without corrupting balance");
 
 	const nonEmptyDir = path.join(tempBase, "non-empty-no-manifest");
 	fs.mkdirSync(nonEmptyDir, { recursive: true });

@@ -375,7 +375,12 @@ def _merge_playlists(existing_playlist, new_playlist):
             old_ts = _coerce_ts(existing_item.get('last_modified'))
 
             if new_ts >= old_ts:
-                merged_playlist.append(new_item)
+                if "watched_time" not in new_item and "watched_time" in existing_item:
+                    merged_item = dict(new_item)
+                    merged_item["watched_time"] = existing_item["watched_time"]
+                    merged_playlist.append(merged_item)
+                else:
+                    merged_playlist.append(new_item)
             else:
                 logging.debug(f"[PY][IO] Preserving newer local state for item {item_id} ({old_ts} > {new_ts})")
                 merged_playlist.append(existing_item)
@@ -429,7 +434,13 @@ def save_library_batch(folders_to_save, is_incremental=False):
                 _atomic_json_dump({"playlist": merged_playlist}, shard_path)
 
             # 3. Update Index Metadata
+            raw_existing = index.get(canonical_id)
+            existing_meta = raw_existing if isinstance(raw_existing, dict) else {}
             meta = {k: v for k, v in content.items() if k != "playlist"}
+            existing_lp = existing_meta.get("last_played_id")
+            if not meta.get("last_played_id") and existing_lp:
+                if any(item.get("id") == existing_lp for item in merged_playlist):
+                    meta["last_played_id"] = existing_lp
             index[canonical_id] = {
                 **meta,
                 "item_count": len(merged_playlist)

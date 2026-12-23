@@ -44,7 +44,7 @@ MANIFEST = {
 	"version": "1.0.0",
 	"description": "Standalone YouTube playback enhancements, feed clutter removal, hover-preview guard, and Watch Later library.",
 	"permissions": ["storage", "unlimitedStorage", "scripting", "contextMenus"],
-	"host_permissions": ["https://www.youtube.com/*", "https://m.youtube.com/*"],
+	"host_permissions": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtube.com/*"],
 	"background": {
 		"service_worker": "background.js",
 		"type": "module",
@@ -80,14 +80,27 @@ let _menuSyncQueue = Promise.resolve();
 function syncContextMenu() {
 	const next = _menuSyncQueue.then(async () => {
 		if (!chrome?.contextMenus) return;
-		await new Promise((resolve) => chrome.contextMenus.removeAll(resolve));
+		await new Promise((resolve) =>
+			chrome.contextMenus.removeAll(() => {
+				void chrome.runtime.lastError;
+				resolve();
+			})
+		);
 		const { shinkuYtToolsEnabled } = await chrome.storage.local.get("shinkuYtToolsEnabled");
 		if (shinkuYtToolsEnabled) {
-			chrome.contextMenus.create({
-				id: YT_LIBRARY_MENU_ID,
-				title: "Save to Shinku YT Library",
-				contexts: ["link", "page"],
-				documentUrlPatterns: ["https://www.youtube.com/*", "https://m.youtube.com/*"],
+			await new Promise((resolve) => {
+				chrome.contextMenus.create(
+					{
+						id: YT_LIBRARY_MENU_ID,
+						title: "Save to Shinku YT Library",
+						contexts: ["link", "page"],
+						documentUrlPatterns: ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtube.com/*"],
+					},
+					() => {
+						void chrome.runtime.lastError;
+						resolve();
+					}
+				);
 			});
 		}
 	});
@@ -113,7 +126,7 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-	if (sender?.id && chrome?.runtime?.id && sender.id !== chrome.runtime.id) return false;
+	if (!chrome?.runtime?.id || sender?.id !== chrome.runtime.id) return false;
 	if (!request || typeof request !== "object") return false;
 
 	if (request.action === "get_yt_tools_enabled") {
@@ -198,7 +211,7 @@ STANDALONE_POPUP_HTML = """<!DOCTYPE html>
 
 		<div id="yt-tools-library-panel" class="yt-tools-panel">
 			<div id="yt-library-list" class="yt-library-list"></div>
-			<div id="yt-library-empty" class="yt-library-empty">
+			<div id="yt-library-empty" class="yt-library-empty" style="display: none;">
 				No saved YouTube videos yet.<br>
 				Click the <strong>+</strong> button on a YouTube video or right-click a video link and choose <strong>Save to Shinku YT Library</strong>.
 			</div>
@@ -245,7 +258,9 @@ function showStatus(text, isError = false) {
 
 document.addEventListener("DOMContentLoaded", () => {
 	const manager = createYouTubeToolsManager({ showStatus });
-	manager.initialize();
+	manager.initialize().catch((err) => {
+		console.error("[Shinku YT Tools] Popup initialization failed:", err);
+	});
 });
 """
 
@@ -324,10 +339,60 @@ YT_CSS_BEGIN = "/* BEGIN SHINKU YT TOOLS */"
 YT_CSS_END = "/* END SHINKU YT TOOLS */"
 
 
+def _extract_root_block(css_text: str) -> str:
+	"""Extract the first top-level `:root { ... }` block using a comment/string-aware brace scanner."""
+	n = len(css_text)
+	pos = 0
+	root_re = re.compile(r":root\s*\{")
+	while pos < n:
+		comment_idx = css_text.find("/*", pos)
+		root_match = root_re.search(css_text, pos)
+		if not root_match:
+			return ""
+		if comment_idx != -1 and comment_idx < root_match.start():
+			end_comment = css_text.find("*/", comment_idx + 2)
+			if end_comment == -1:
+				return ""
+			pos = end_comment + 2
+			continue
+
+		start = root_match.start()
+		cursor = root_match.end()
+		depth = 1
+		while cursor < n:
+			ch = css_text[cursor]
+			if ch == "/" and cursor + 1 < n and css_text[cursor + 1] == "*":
+				end_comment = css_text.find("*/", cursor + 2)
+				if end_comment == -1:
+					return ""
+				cursor = end_comment + 2
+				continue
+			if ch in ('"', "'"):
+				quote = ch
+				cursor += 1
+				while cursor < n:
+					if css_text[cursor] == "\\":
+						cursor += 2
+						continue
+					if css_text[cursor] == quote:
+						cursor += 1
+						break
+					cursor += 1
+				continue
+			if ch == "{":
+				depth += 1
+			elif ch == "}":
+				depth -= 1
+				if depth == 0:
+					return css_text[start : cursor + 1]
+			cursor += 1
+		return ""
+	return ""
+
+
 def build_standalone_css(popup_css_text: str) -> str:
 	"""Extract :root variables and YouTube Tools styles from popup.css."""
-	root_match = re.search(r":root\s*\{.*?\}", popup_css_text, re.DOTALL)
-	root_block = root_match.group(0) if root_match else ""
+	root_block = _extract_root_block(popup_css_text)
 
 	begin_idx = popup_css_text.find(YT_CSS_BEGIN)
 	end_idx = popup_css_text.find(YT_CSS_END, begin_idx) if begin_idx != -1 else -1
@@ -377,12 +442,15 @@ def _validate_out_dir(out_dir: Path, force: bool = False) -> None:
 	"""Refuse unsafe output directories or non-empty dirs lacking manifest.json unless forced."""
 	resolved = out_dir.resolve()
 	root_resolved = ROOT_DIR.resolve()
+	default_out_resolved = DEFAULT_OUT_DIR.resolve()
 	home_resolved = Path.home().resolve()
 	fs_root = Path(resolved.anchor)
+	is_inside_root = root_resolved in resolved.parents
 
 	if (
 		resolved == root_resolved
 		or resolved in root_resolved.parents
+		or (is_inside_root and resolved != default_out_resolved)
 		or resolved == home_resolved
 		or resolved == fs_root
 	):

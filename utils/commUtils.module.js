@@ -16,10 +16,16 @@ export const DOMAIN_SPECIFIC_KEYS = [
 	"mode",
 	"position",
 	"minimizedStubPosition",
+	"showMinimizedStub",
 	"pinned",
 	"anilistPanelVisible",
 	"anilistPanelPosition",
 	"anilistPanelSize",
+	"lockAnilistPanel",
+	"forcePanelAttached",
+	"anilistAttachOnOpen",
+	"oneClickAdd",
+	"enableAnilistIntegration",
 ];
 
 export function debounce(func, wait) {

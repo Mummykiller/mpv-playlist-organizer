@@ -160,15 +160,25 @@ async function testYtBridge() {
 	global.chrome = mock.chrome;
 	mock.chrome.runtime.sendMessage = async (msg) => {
 		if (msg?.action === "shinku_yt_library_mutate") {
-			return svc.handleYtLibraryMutation(msg, { tab: { id: 1 } });
+			return svc.handleYtLibraryMutation(msg, {
+				tab: { id: 1, url: "https://www.youtube.com/watch?v=abc12345678" },
+			});
 		}
 		return { success: true };
 	};
 
 	const postedMessages = [];
+	let bridgePort = null;
 	const origPostMessage = dom.window.postMessage.bind(dom.window);
-	dom.window.postMessage = (msg, targetOrigin) => {
+	dom.window.postMessage = (msg, targetOrigin, transfer) => {
 		postedMessages.push(msg);
+		if (msg?.type === "SHINKU__bridgeReady" && Array.isArray(transfer) && transfer[0]) {
+			bridgePort = transfer[0];
+			bridgePort.onmessage = (e) => {
+				if (e?.data) postedMessages.push(e.data);
+			};
+			bridgePort.start?.();
+		}
 		return origPostMessage(msg, targetOrigin);
 	};
 
@@ -190,7 +200,7 @@ async function testYtBridge() {
 
 	try {
 		runScriptInDom(dom, "yt-tools/yt_defaults.js");
-		runScriptInDom(dom, "yt-tools/yt_bridge.js", { chrome: mock.chrome });
+		runScriptInDom(dom, "yt-tools/yt_bridge.js", { chrome: mock.chrome, MessageChannel });
 
 		await new Promise((r) => origSetTimeout(r, 30));
 
@@ -209,43 +219,52 @@ async function testYtBridge() {
 			postedMessages.some((m) => m.type === "SHINKU__bridgeReady"),
 			"Bridge announces readiness"
 		);
+		assert.ok(bridgePort, "Bridge transfers MessagePort on SHINKU__bridgeReady");
+		bridgePort.postMessage({ type: "SHINKU__portAck" });
+		await new Promise((r) => origSetTimeout(r, 20));
 		assert.ok(
 			postedMessages.some((m) => m.type === "SHINKU__userSetting"),
 			"Bridge posts initial settings"
 		);
 
-		// Request library
-		dom.window.dispatchEvent(
-			new dom.window.MessageEvent("message", {
-				data: { type: "SHINKU__requestLibrary" },
-				source: dom.window,
-				origin: dom.window.location.origin,
-			})
-		);
-		await new Promise((r) => origSetTimeout(r, 20));
-		const libMsg = postedMessages.find((m) => m.type === "SHINKU__Library");
-		assert.ok(libMsg && libMsg.data.abc12345678, "Bridge returns shinkuLibrary");
-
-		// Save to library & remove
+		// Raw unauthenticated window.postMessage RPCs must be rejected
 		dom.window.dispatchEvent(
 			new dom.window.MessageEvent("message", {
 				data: {
 					type: "SHINKU__saveToLibrary",
-					data: {
-						videoId: "xyz98765432",
-						entry: {
-							title: "New Vid",
-							currentTime: 5,
-							url: "https://www.youtube.com/watch?v=xyz98765432",
-							thumbnail: "https://i.ytimg.com/vi/xyz98765432/mqdefault.jpg",
-							evilInjected: "drop-me",
-						},
-					},
+					data: { videoId: "spoofed1234", entry: { title: "Spoofed" } },
 				},
 				source: dom.window,
 				origin: dom.window.location.origin,
 			})
 		);
+		await new Promise((r) => origSetTimeout(r, 20));
+		assert.strictEqual(
+			mock.localData.shinkuLibrary.spoofed1234,
+			undefined,
+			"Raw unauthenticated window.postMessage SHINKU__saveToLibrary must be rejected"
+		);
+
+		// Request library over authenticated MessagePort
+		bridgePort.postMessage({ type: "SHINKU__requestLibrary" });
+		await new Promise((r) => origSetTimeout(r, 20));
+		const libMsg = postedMessages.find((m) => m.type === "SHINKU__Library");
+		assert.ok(libMsg && libMsg.data.abc12345678, "Bridge returns shinkuLibrary");
+
+		// Save to library & remove over authenticated MessagePort
+		bridgePort.postMessage({
+			type: "SHINKU__saveToLibrary",
+			data: {
+				videoId: "xyz98765432",
+				entry: {
+					title: "New Vid",
+					currentTime: 5,
+					url: "https://www.youtube.com/watch?v=xyz98765432",
+					thumbnail: "https://i.ytimg.com/vi/xyz98765432/mqdefault.jpg",
+					evilInjected: "drop-me",
+				},
+			},
+		});
 		await new Promise((r) => origSetTimeout(r, 20));
 		assert.strictEqual(mock.localData.shinkuLibrary.xyz98765432.title, "New Vid");
 		assert.strictEqual(
@@ -255,33 +274,21 @@ async function testYtBridge() {
 		);
 
 		// Reject invalid videoId and unsafe javascript: URLs
-		dom.window.dispatchEvent(
-			new dom.window.MessageEvent("message", {
-				data: {
-					type: "SHINKU__saveToLibrary",
-					data: { videoId: "../bad id!", entry: { title: "Bad" } },
+		bridgePort.postMessage({
+			type: "SHINKU__saveToLibrary",
+			data: { videoId: "../bad id!", entry: { title: "Bad" } },
+		});
+		bridgePort.postMessage({
+			type: "SHINKU__saveToLibrary",
+			data: {
+				videoId: "safeVid1234",
+				entry: {
+					title: "Unsafe URL Test",
+					url: "javascript:alert(1)",
+					thumbnail: "data:text/html,<script>alert(1)</script>",
 				},
-				source: dom.window,
-				origin: dom.window.location.origin,
-			})
-		);
-		dom.window.dispatchEvent(
-			new dom.window.MessageEvent("message", {
-				data: {
-					type: "SHINKU__saveToLibrary",
-					data: {
-						videoId: "safeVid1234",
-						entry: {
-							title: "Unsafe URL Test",
-							url: "javascript:alert(1)",
-							thumbnail: "data:text/html,<script>alert(1)</script>",
-						},
-					},
-				},
-				source: dom.window,
-				origin: dom.window.location.origin,
-			})
-		);
+			},
+		});
 		await new Promise((r) => origSetTimeout(r, 20));
 		assert.strictEqual(
 			mock.localData.shinkuLibrary["../bad id!"],
@@ -335,22 +342,17 @@ async function testYtBridge() {
 				});
 			}
 		});
+		await new Promise((r) => origSetTimeout(r, 15));
 		const saveReqMsg = [...postedMessages].reverse().find((m) => m.type === "SHINKU__saveCurrentVideo");
 		assert.ok(saveReqMsg && saveReqMsg.data?.saveRequestId, "Bridge posts correlated SHINKU__saveCurrentVideo");
-		dom.window.dispatchEvent(
-			new dom.window.MessageEvent("message", {
-				data: {
-					type: "SHINKU__saveToLibrary",
-					data: {
-						videoId: "abc12345678",
-						saveRequestId: saveReqMsg.data.saveRequestId,
-						entry: { title: "Live Captured Title", currentTime: 42 },
-					},
-				},
-				source: dom.window,
-				origin: dom.window.location.origin,
-			})
-		);
+		bridgePort.postMessage({
+			type: "SHINKU__saveToLibrary",
+			data: {
+				videoId: "abc12345678",
+				saveRequestId: saveReqMsg.data.saveRequestId,
+				entry: { title: "Live Captured Title", currentTime: 42 },
+			},
+		});
 		await saveDone;
 		assert.strictEqual(sentResp?.success, true);
 		assert.strictEqual(sentResp?.saved, true);
@@ -358,6 +360,7 @@ async function testYtBridge() {
 
 		// Storage change forwarding
 		await mock.chrome.storage.local.set({ shinkuYtToolsEnabled: false });
+		await new Promise((r) => origSetTimeout(r, 15));
 		assert.ok(postedMessages.some((m) => m.type === "SHINKU__toolsDisabled"));
 
 		// Re-enable before testing SPA navigation (navigation is gated on toolsEnabled)
@@ -366,11 +369,13 @@ async function testYtBridge() {
 		// SPA navigation to /live/<id>
 		dom.reconfigure({ url: "https://www.youtube.com/live/liveVid12345" });
 		dom.window.dispatchEvent(new dom.window.Event("yt-navigate-finish"));
+		await new Promise((r) => origSetTimeout(r, 15));
 		const navMsg = postedMessages.find((m) => m.type === "SHINKU__NEW_YOUTUBE_URL");
 		assert.ok(navMsg, "SPA navigation posts SHINKU__NEW_YOUTUBE_URL");
 		assert.strictEqual(navMsg.videoId, "liveVid12345");
 	} finally {
 		global.chrome = origGlobalChrome;
+		bridgePort?.close?.();
 		for (const id of intervals) origClearInterval(id);
 		for (const id of timeouts) origClearTimeout(id);
 		dom.window.close();
@@ -627,12 +632,16 @@ async function testYtToolsService() {
 		assert.strictEqual(svc.extractYouTubeVideoId("https://www.youtube.com/live/liveId12345"), "liveId12345");
 		assert.strictEqual(svc.extractYouTubeVideoId("https://example.com/watch?v=123"), null);
 
-		// syncYtToolsRegistration scopes matches strictly to www.youtube.com and m.youtube.com
+		// syncYtToolsRegistration scopes matches strictly to www.youtube.com, m.youtube.com, and youtube.com
 		const enabled = await svc.syncYtToolsRegistration();
 		assert.strictEqual(enabled, true);
 		assert.strictEqual(mock.registeredScripts.length, 2);
 		for (const script of mock.registeredScripts) {
-			assert.deepStrictEqual(script.matches, ["https://www.youtube.com/*", "https://m.youtube.com/*"]);
+			assert.deepStrictEqual(script.matches, [
+				"https://www.youtube.com/*",
+				"https://m.youtube.com/*",
+				"https://youtube.com/*",
+			]);
 		}
 
 		// handleSaveYouTubeLinkToLibrary writes canonical superset schema
@@ -887,8 +896,14 @@ async function testPopupYoutube() {
 		assert.ok(mock.localData.shinkuLibrary.done2, "Unselected done video preserved");
 		assert.ok(mock.localData.shinkuLibrary.active1, "Active video preserved");
 
-		// Clear entire Done folder
-		document.getElementById("yt-done-clear-all").click();
+		// Clear entire Done folder requires two-click inline confirmation
+		const clearAllBtn = document.getElementById("yt-done-clear-all");
+		clearAllBtn.click();
+		await new Promise((r) => setTimeout(r, 20));
+		assert.ok(mock.localData.shinkuLibrary.done2, "First Clear Folder click only asks for confirmation");
+		assert.ok(clearAllBtn.classList.contains("is-confirming"), "Clear Folder enters confirming state");
+
+		clearAllBtn.click();
 		await new Promise((r) => setTimeout(r, 20));
 
 		assert.strictEqual(mock.localData.shinkuLibrary.done2, undefined, "All done videos cleared");
@@ -1709,12 +1724,12 @@ async function testYtAuditBugFixes() {
 		const distractionStyle = doc.getElementById("shinku-distraction-style");
 		assert.ok(distractionStyle, "Distraction style injected");
 		assert.ok(
-			distractionStyle.textContent.includes('ytd-watch-metadata button[aria-label*="Ask" i]') &&
-				distractionStyle.textContent.includes('#actions button[aria-label*="Ask" i]'),
-			"Ask button selector is scoped to watch metadata/action bar"
+			distractionStyle.textContent.includes('ytd-watch-metadata button[aria-label="Ask" i]') &&
+				distractionStyle.textContent.includes('#actions button[aria-label="Ask" i]'),
+			"Ask button selector is scoped to watch metadata/action bar with exact/prefix match"
 		);
 		assert.ok(
-			!/,\s*button\[aria-label\*="Ask" i\]/.test(distractionStyle.textContent),
+			!/,\s*button\[aria-label[*^]?="Ask/i.test(distractionStyle.textContent),
 			"No unscoped global Ask button selector"
 		);
 
@@ -2421,7 +2436,7 @@ async function testYtBridgeAliveAndContentConnectedRegressions() {
 		global.chrome = bridgeMock.chrome;
 		bridgeMock.chrome.runtime.sendMessage = async (msg) => {
 			if (msg?.action === "shinku_yt_library_mutate") {
-				return svcEcho.handleYtLibraryMutation(msg, { tab: { id: 9 } });
+				return svcEcho.handleYtLibraryMutation(msg, { tab: { id: 9, url: "https://www.youtube.com/watch?v=echoTest123" } });
 			}
 			return { success: true };
 		};
@@ -2662,7 +2677,7 @@ async function testPhase6AuditRegressions() {
 						url: "https://evil.example.com/watch?v=allowTest01",
 					},
 				},
-				{ tab: { id: 1 } }
+				{ tab: { id: 1, url: "https://www.youtube.com/watch?v=allowTest01" } }
 			);
 			assert.strictEqual(saveRes.success, true);
 			assert.strictEqual(mock.localData.shinkuLibrary.allowTest01.thumbnail, undefined, "Non-ytimg thumbnail stripped");
@@ -2680,7 +2695,7 @@ async function testPhase6AuditRegressions() {
 						pinned: true,
 					},
 				},
-				{ tab: { id: 1 } }
+				{ tab: { id: 1, url: "https://www.youtube.com/watch?v=allowTest02" } }
 			);
 			assert.strictEqual(
 				mock.localData.shinkuLibrary.allowTest02.thumbnail,
@@ -2715,8 +2730,14 @@ async function testPhase6AuditRegressions() {
 
 			// Popup sender allowed for update, delete, clear, import & serialized under concurrent mutations
 			const [r1, r2, r3] = await Promise.all([
-				svc.handleYtLibraryMutation({ op: "save", videoId: "raceVidA", entry: { title: "A" } }, { tab: { id: 1 } }),
-				svc.handleYtLibraryMutation({ op: "save", videoId: "raceVidB", entry: { title: "B" } }, { tab: { id: 1 } }),
+				svc.handleYtLibraryMutation(
+					{ op: "save", videoId: "raceVidA", entry: { title: "A" } },
+					{ tab: { id: 1, url: "https://www.youtube.com/watch?v=raceVidA" } }
+				),
+				svc.handleYtLibraryMutation(
+					{ op: "save", videoId: "raceVidB", entry: { title: "B" } },
+					{ tab: { id: 1, url: "https://www.youtube.com/watch?v=raceVidB" } }
+				),
 				svc.handleYtLibraryMutation({ op: "delete", videoIds: ["allowTest01"] }, {}),
 			]);
 			assert.ok(r1.success && r2.success && r3.success);
@@ -2963,6 +2984,1059 @@ async function testPhase6AuditRegressions() {
 	}
 }
 
+async function testYtLiveChatFullContainerRemoval() {
+	console.log("Running testYtLiveChatFullContainerRemoval...");
+	const dom = new JSDOM(
+		`<!DOCTYPE html><html><head></head><body>
+			<ytd-watch-flexy live-chat-present-and-expanded="">
+				<div id="secondary-inner">
+					<div id="chat-container">
+						<ytd-live-chat-frame id="chat">
+							<div id="show-hide-button"><button id="chat-collapse-btn" type="button">Hide chat</button></div>
+						</ytd-live-chat-frame>
+					</div>
+				</div>
+				<ytd-engagement-panel-section-list-renderer target-id="engagement-panel-live-chat-replay" visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED">
+					<div id="visibility-button"><button id="panel-close-btn" type="button">Close</button></div>
+				</ytd-engagement-panel-section-list-renderer>
+			</ytd-watch-flexy>
+		</body></html>`,
+		{ url: "https://www.youtube.com/watch?v=streamVod01", runScripts: "outside-only" }
+	);
+
+	let frameCloseClicks = 0;
+	let panelCloseClicks = 0;
+	const frame = dom.window.document.getElementById("chat");
+	const frameBtn = dom.window.document.getElementById("chat-collapse-btn");
+	const panel = dom.window.document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-live-chat-replay"]');
+	const panelBtn = dom.window.document.getElementById("panel-close-btn");
+	frameBtn.addEventListener("click", () => {
+		frameCloseClicks++;
+		frame.setAttribute("collapsed", "");
+	});
+	panelBtn.addEventListener("click", () => {
+		panelCloseClicks++;
+		panel.setAttribute("visibility", "ENGAGEMENT_PANEL_VISIBILITY_HIDDEN");
+	});
+
+	const origSetTimeout = dom.window.setTimeout.bind(dom.window);
+	const origClearTimeout = dom.window.clearTimeout.bind(dom.window);
+	const timers = [];
+	dom.window.setTimeout = (fn, ms, ...args) => {
+		const id = origSetTimeout(fn, ms, ...args);
+		timers.push(id);
+		return id;
+	};
+	dom.window.requestAnimationFrame = () => 1;
+	dom.window.cancelAnimationFrame = () => {};
+
+	const windowProxy = new Proxy(dom.window, {
+		get(target, prop) {
+			if (prop === "window" || prop === "globalThis" || prop === "self") return windowProxy;
+			if (prop === "addEventListener") {
+				return (type, fn, opts) => {
+					if (type !== "message") return target.addEventListener(type, fn, opts);
+					return target.addEventListener(
+						type,
+						(ev) => {
+							const wrapped = new Proxy(ev, {
+								get(t, p) {
+									if (p === "source") return windowProxy;
+									const v = Reflect.get(t, p, t);
+									return typeof v === "function" ? v.bind(t) : v;
+								},
+							});
+							return fn.call(windowProxy, wrapped);
+						},
+						opts
+					);
+				};
+			}
+			const val = Reflect.get(target, prop, target);
+			return typeof val === "function" ? val.bind(target) : val;
+		},
+		set(target, prop, value) {
+			return Reflect.set(target, prop, value, target);
+		},
+	});
+
+	const context = vm.createContext({
+		window: windowProxy,
+		globalThis: windowProxy,
+		self: windowProxy,
+		document: dom.window.document,
+		location: dom.window.location,
+		navigator: dom.window.navigator,
+		MutationObserver: dom.window.MutationObserver,
+		HTMLElement: dom.window.HTMLElement,
+		Element: dom.window.Element,
+		Node: dom.window.Node,
+		Event: dom.window.Event,
+		MouseEvent: dom.window.MouseEvent,
+		MessageEvent: dom.window.MessageEvent,
+		CustomEvent: dom.window.CustomEvent,
+		URL: dom.window.URL,
+		setTimeout: dom.window.setTimeout,
+		clearTimeout: dom.window.clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		requestAnimationFrame: dom.window.requestAnimationFrame,
+		cancelAnimationFrame: dom.window.cancelAnimationFrame,
+		console,
+	});
+
+	try {
+		vm.runInContext(fs.readFileSync(path.join(ROOT, "yt-tools/yt_content.js"), "utf8"), context);
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: {
+					type: "SHINKU__updateUserSetting",
+					data: {
+						"distraction-settings": {
+							"distraction-master": true,
+							"hide-live-chat": true,
+						},
+					},
+				},
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+
+		const styleEl = dom.window.document.getElementById("shinku-distraction-style");
+		assert.ok(styleEl, "Distraction style tag should be injected");
+		assert.ok(styleEl.textContent.includes("#chat-container"), "CSS must hide outer #chat-container box");
+		assert.ok(styleEl.textContent.includes("engagement-panel-live-chat-replay"), "CSS must hide live chat replay engagement panel");
+		assert.ok(styleEl.textContent.includes("#panels-full-bleed-container"), "CSS must hide theater full-bleed chat container");
+		assert.strictEqual(frameCloseClicks, 1, "Expanded live chat frame close button must be clicked once");
+		assert.strictEqual(panelCloseClicks, 1, "Expanded live chat replay panel close button must be clicked once");
+		assert.strictEqual(
+			dom.window.document.querySelector("ytd-watch-flexy").hasAttribute("live-chat-present-and-expanded"),
+			false,
+			"ytd-watch-flexy must have live-chat-present-and-expanded cleared"
+		);
+
+		// Re-sending settings on the same video must NOT click collapse a second time
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: {
+					type: "SHINKU__updateUserSetting",
+					data: {
+						"distraction-settings": {
+							"distraction-master": true,
+							"hide-live-chat": true,
+						},
+					},
+				},
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+		assert.strictEqual(frameCloseClicks, 1, "Already-collapsed chat frame must not be toggled back open");
+	} finally {
+		for (const id of timers) origClearTimeout(id);
+		dom.window.close();
+	}
+}
+
+async function testYtSettingsComprehensiveAuditRegressions() {
+	// 1. Bridge re-enable from initially-disabled state must load saved user settings, not raw defaults
+	{
+		const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {
+			url: "https://www.youtube.com/watch?v=reenable1234",
+			runScripts: "outside-only",
+		});
+		const mock = createChromeMock({
+			shinkuYtToolsEnabled: false,
+			shinkuExtensionSettings: {
+				"video-player-settings": { "quality-selection": "hd720", pause: false },
+			},
+		});
+		const posted = [];
+		const origPost = dom.window.postMessage.bind(dom.window);
+		dom.window.postMessage = (msg, origin) => {
+			posted.push(msg);
+			return origPost(msg, origin);
+		};
+		const intervals = [];
+		const timeouts = [];
+		const origSetInterval = dom.window.setInterval.bind(dom.window);
+		const origClearInterval = dom.window.clearInterval.bind(dom.window);
+		const origSetTimeout = dom.window.setTimeout.bind(dom.window);
+		const origClearTimeout = dom.window.clearTimeout.bind(dom.window);
+		dom.window.setInterval = (fn, ms, ...args) => {
+			const id = origSetInterval(fn, ms, ...args);
+			intervals.push(id);
+			return id;
+		};
+		dom.window.setTimeout = (fn, ms, ...args) => {
+			const id = origSetTimeout(fn, ms, ...args);
+			timeouts.push(id);
+			return id;
+		};
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_bridge.js", { chrome: mock.chrome });
+			await new Promise((r) => origSetTimeout(r, 20));
+
+			posted.length = 0;
+			await mock.chrome.storage.local.set({ shinkuYtToolsEnabled: true });
+			await new Promise((r) => origSetTimeout(r, 30));
+
+			const settingsMsg = posted.find(
+				(m) => m.type === "SHINKU__userSetting" || m.type === "SHINKU__toolsEnabled"
+			);
+			assert.ok(settingsMsg, "Re-enabling bridge must post settings to MAIN world");
+			assert.strictEqual(
+				settingsMsg.data["video-player-settings"]["quality-selection"],
+				"hd720",
+				"Re-enabling bridge must preserve saved user quality-selection"
+			);
+			assert.strictEqual(
+				settingsMsg.data["video-player-settings"].pause,
+				false,
+				"Re-enabling bridge must preserve saved user pause preference"
+			);
+		} finally {
+			for (const id of intervals) origClearInterval(id);
+			for (const id of timeouts) origClearTimeout(id);
+			dom.window.close();
+		}
+	}
+
+	// 2. Content script: Shift+Scroll deltaX, sticky fullscreen guard, cinema fullscreen hide,
+	//    unrelated hot-reload preserves manual speed/quality, and toolsEnabled re-requests library
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<ytd-watch-flexy>
+					<div id="player">
+						<div id="movie_player">
+							<video class="html5-main-video"></video>
+							<div class="ytp-right-controls"></div>
+						</div>
+					</div>
+				</ytd-watch-flexy>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=auditVid1234", runScripts: "outside-only" }
+		);
+		const win = dom.window;
+		const doc = win.document;
+		const player = doc.getElementById("movie_player");
+		const video = doc.querySelector("video.html5-main-video");
+		let playerRate = 1;
+		let playerQuality = "auto";
+		let qualityCalls = 0;
+		player.setPlaybackRate = (r) => {
+			playerRate = r;
+		};
+		player.setPlaybackQuality = (q) => {
+			playerQuality = q;
+			qualityCalls++;
+		};
+		player.setPlaybackQualityRange = () => {};
+		Object.defineProperty(video, "readyState", { value: 2, configurable: true });
+		Object.defineProperty(video, "duration", { value: 120, configurable: true });
+		video.playbackRate = 1;
+		Object.defineProperty(win, "scrollY", { value: 600, writable: true, configurable: true });
+
+		const posted = [];
+		const origPost = win.postMessage.bind(win);
+		win.postMessage = (msg, origin) => {
+			posted.push(msg);
+			return origPost(msg, origin);
+		};
+		const timeouts = [];
+		const origSetTimeout = win.setTimeout.bind(win);
+		const origClearTimeout = win.clearTimeout.bind(win);
+		win.setTimeout = (fn, ms, ...args) => {
+			const id = origSetTimeout(fn, ms, ...args);
+			timeouts.push(id);
+			return id;
+		};
+		win.requestAnimationFrame = () => 1;
+		win.cancelAnimationFrame = () => {};
+
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			const settings = JSON.parse(JSON.stringify(win.SHINKU_YT_DEFAULTS));
+			settings["video-player-settings"]["playback-speed"] = "1.5";
+			settings["video-player-settings"]["quality-selection"] = "hd1080";
+			settings["video-player-settings"]["shift-scroll-speed"] = true;
+			settings["video-player-settings"]["sticky-mini-player"] = true;
+			settings["video-player-settings"]["cinema-mode"] = true;
+
+			win.dispatchEvent(
+				new win.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: win,
+					origin: win.location.origin,
+				})
+			);
+
+			assert.strictEqual(video.playbackRate, 1.5, "Initial playback speed applied");
+			assert.strictEqual(playerQuality, "hd1080", "Initial quality applied");
+			const initialQualityCalls = qualityCalls;
+
+			// Shift + wheel with deltaY=0, deltaX=-100 (Chrome/Linux horizontal swap)
+			const wheelEvt = new win.WheelEvent("wheel", {
+				shiftKey: true,
+				deltaY: 0,
+				deltaX: -100,
+				bubbles: true,
+				cancelable: true,
+			});
+			player.dispatchEvent(wheelEvt);
+			assert.strictEqual(video.playbackRate, 1.75, "Shift+Scroll with deltaX must adjust playback speed");
+			assert.strictEqual(playerRate, 1.75);
+
+			// Unrelated setting change (hide-comments) must NOT clobber manual speed/quality
+			const updatedUnrelated = JSON.parse(JSON.stringify(settings));
+			updatedUnrelated["distraction-settings"]["hide-comments"] = true;
+			win.dispatchEvent(
+				new win.MessageEvent("message", {
+					data: { type: "SHINKU__updateUserSetting", data: updatedUnrelated },
+					source: win,
+					origin: win.location.origin,
+				})
+			);
+			assert.strictEqual(video.playbackRate, 1.75, "Unrelated setting update must not reset manual speed");
+			assert.strictEqual(qualityCalls, initialQualityCalls, "Unrelated setting update must not re-force quality");
+
+			// Changing playback-speed itself MUST apply immediately
+			const updatedSpeed = JSON.parse(JSON.stringify(updatedUnrelated));
+			updatedSpeed["video-player-settings"]["playback-speed"] = "2";
+			win.dispatchEvent(
+				new win.MessageEvent("message", {
+					data: { type: "SHINKU__updateUserSetting", data: updatedSpeed },
+					source: win,
+					origin: win.location.origin,
+				})
+			);
+			assert.strictEqual(video.playbackRate, 2, "Changing playback-speed setting must apply immediately");
+
+			// Sticky mini-player CSS must guard against fullscreen
+			const stickyStyle = doc.getElementById("shinku-sticky-player-style");
+			assert.ok(stickyStyle, "Sticky mini-player style tag must exist");
+			assert.ok(
+				stickyStyle.textContent.includes("#movie_player:not(.ytp-fullscreen)"),
+				"Sticky mini-player CSS must exclude fullscreen player"
+			);
+
+			// Cinema backdrop must hide in fullscreen and restore on exit
+			const backdrop = doc.getElementById("shinku-cinema-backdrop");
+			assert.ok(backdrop, "Cinema backdrop should exist");
+			assert.strictEqual(backdrop.style.display, "");
+			const watchFlexy = doc.querySelector("ytd-watch-flexy");
+			watchFlexy.setAttribute("fullscreen", "");
+			win.dispatchEvent(new win.Event("resize"));
+			assert.strictEqual(backdrop.style.display, "none", "Cinema backdrop must hide during fullscreen");
+			watchFlexy.removeAttribute("fullscreen");
+			win.dispatchEvent(new win.Event("resize"));
+			assert.strictEqual(backdrop.style.display, "", "Cinema backdrop must restore after exiting fullscreen");
+
+			// SHINKU__toolsEnabled must re-request library
+			posted.length = 0;
+			win.dispatchEvent(
+				new win.MessageEvent("message", {
+					data: { type: "SHINKU__toolsEnabled", data: updatedSpeed },
+					source: win,
+					origin: win.location.origin,
+				})
+			);
+			assert.ok(
+				posted.some((m) => m.type === "SHINKU__requestLibrary"),
+				"SHINKU__toolsEnabled must re-request library to sync changes made while disabled"
+			);
+		} finally {
+			if (typeof win.__shinkuYtContentTeardown === "function") {
+				win.__shinkuYtContentTeardown();
+			}
+			for (const id of timeouts) origClearTimeout(id);
+			win.close();
+		}
+	}
+
+	// 3. Popup YT settings: inner FORBIDDEN_KEYS/undefined filtering, invalid select fallback,
+	//    and delayed self-echo storage.onChanged protection
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="popup-extension-tabs">
+					<button class="ext-tab-btn active" data-ext-tab="mpv"></button>
+					<button class="ext-tab-btn" data-ext-tab="yt"></button>
+				</div>
+				<div id="youtube-tools-view" style="display:none;">
+					<input type="checkbox" id="yt-tools-master-enable">
+					<div id="yt-tools-disabled-notice"></div>
+					<div id="yt-tools-library-panel"><div id="yt-library-list"></div><div id="yt-library-empty"></div></div>
+					<div id="yt-tools-settings-panel">
+						<div id="yt-frame-removal-settings" class="yt-settings-group"></div>
+						<div id="yt-distraction-settings" class="yt-settings-group"></div>
+						<div id="yt-video-player-settings" class="yt-settings-group"></div>
+						<div id="yt-thumbnail-title-settings" class="yt-settings-group"></div>
+						<div id="yt-playlist-manager-settings" class="yt-settings-group"></div>
+					</div>
+				</div>
+			</body></html>`,
+			{ url: "https://extension.local/popup.html", runScripts: "outside-only" }
+		);
+		const origDoc = global.document;
+		const origWin = global.window;
+		const origChrome = global.chrome;
+		const origDefaults = global.SHINKU_YT_DEFAULTS;
+		const origQualities = global.SHINKU_YT_QUALITIES;
+		const origSpeeds = global.SHINKU_YT_SPEEDS;
+		const origCodecs = global.SHINKU_YT_CODECS;
+		const origSchema = global.SHINKU_YT_UI_SCHEMA;
+
+		runScriptInDom(dom, "yt-tools/yt_defaults.js");
+		const poisonedStored = JSON.parse(
+			'{"video-player-settings":{"quality-selection":"invalid_quality_value","constructor":"evil","prototype":"evil"}}'
+		);
+		poisonedStored["video-player-settings"]["pause"] = undefined;
+
+		const storageListeners = [];
+		const localData = {
+			shinkuYtToolsEnabled: true,
+			shinkuExtensionSettings: poisonedStored,
+			shinkuLibrary: {},
+		};
+		const delayedOnChangedEvents = [];
+		const customChrome = {
+			storage: {
+				local: {
+					async get(keys) {
+						const out = {};
+						for (const k of Array.isArray(keys) ? keys : [keys]) {
+							if (Object.prototype.hasOwnProperty.call(localData, k)) out[k] = localData[k];
+						}
+						return out;
+					},
+					async set(obj) {
+						const changes = {};
+						for (const [k, v] of Object.entries(obj)) {
+							changes[k] = { oldValue: localData[k], newValue: v };
+							localData[k] = v;
+						}
+						// Queue onChanged instead of firing synchronously to simulate real Chrome async delivery
+						delayedOnChangedEvents.push(changes);
+					},
+				},
+				onChanged: {
+					addListener(fn) {
+						storageListeners.push(fn);
+					},
+				},
+			},
+			runtime: { sendMessage: async () => ({ success: true }) },
+			tabs: { query: async () => [] },
+		};
+
+		global.document = dom.window.document;
+		global.window = dom.window;
+		global.chrome = customChrome;
+		global.SHINKU_YT_DEFAULTS = dom.window.SHINKU_YT_DEFAULTS;
+		global.SHINKU_YT_QUALITIES = dom.window.SHINKU_YT_QUALITIES;
+		global.SHINKU_YT_SPEEDS = dom.window.SHINKU_YT_SPEEDS;
+		global.SHINKU_YT_CODECS = dom.window.SHINKU_YT_CODECS;
+		global.SHINKU_YT_UI_SCHEMA = dom.window.SHINKU_YT_UI_SCHEMA;
+
+		try {
+			const { createYouTubeToolsManager } = await import(
+				pathToFileURL(path.join(ROOT, "popup/popup_youtube.js")).href
+			);
+			const manager = createYouTubeToolsManager();
+			await manager.initialize();
+
+			const qualitySelect = dom.window.document.getElementById("yt-setting-quality-selection");
+			assert.strictEqual(
+				qualitySelect.value,
+				"hd1080",
+				"Invalid stored select value must fall back to default option instead of blank"
+			);
+
+			const pauseCb = dom.window.document.getElementById("yt-setting-pause");
+			assert.strictEqual(
+				pauseCb.checked,
+				true,
+				"undefined stored value must not overwrite default true"
+			);
+
+			// Trigger Write A (shorts-removal = false), let it resolve, then trigger Write B (live-removal = false)
+			const shortsCb = dom.window.document.getElementById("yt-setting-shorts-removal");
+			const liveCb = dom.window.document.getElementById("yt-setting-live-removal");
+			shortsCb.checked = false;
+			shortsCb.dispatchEvent(new dom.window.Event("change"));
+			await new Promise((r) => setTimeout(r, 10));
+
+			liveCb.checked = false;
+			liveCb.dispatchEvent(new dom.window.Event("change"));
+			await new Promise((r) => setTimeout(r, 10));
+
+			assert.strictEqual(delayedOnChangedEvents.length, 2, "Two writes queued");
+			// Deliver stale Write A's onChanged AFTER Write B already completed
+			for (const fn of storageListeners) {
+				fn(delayedOnChangedEvents[0], "local");
+			}
+			assert.strictEqual(
+				liveCb.checked,
+				false,
+				"Delayed self-echo of Write A must not revert Write B in UI"
+			);
+			assert.strictEqual(
+				Object.prototype.hasOwnProperty.call(
+					localData.shinkuExtensionSettings["video-player-settings"],
+					"constructor"
+				),
+				false,
+				"Inner FORBIDDEN_KEYS must be stripped before saving"
+			);
+		} finally {
+			global.document = origDoc;
+			global.window = origWin;
+			global.chrome = origChrome;
+			global.SHINKU_YT_DEFAULTS = origDefaults;
+			global.SHINKU_YT_QUALITIES = origQualities;
+			global.SHINKU_YT_SPEEDS = origSpeeds;
+			global.SHINKU_YT_CODECS = origCodecs;
+			global.SHINKU_YT_UI_SCHEMA = origSchema;
+			dom.window.close();
+		}
+	}
+}
+
+async function testYtAuditRegressionGuards() {
+	// 1. yt_tools_service: handleSaveYouTubeLinkToLibrary preserves existing title/channel when oEmbed fails
+	{
+		const mock = createChromeMock({
+			shinkuYtToolsEnabled: true,
+			shinkuLibrary: {
+				keepVid1234: {
+					id: "keepVid1234",
+					videoId: "keepVid1234",
+					title: "Existing Saved Title",
+					channel: "Existing Channel",
+					uploader: "Existing Channel",
+					currentTime: 77,
+					duration: 300,
+					updatedAt: 1000,
+				},
+			},
+		});
+		const origChrome = global.chrome;
+		const origFetch = global.fetch;
+		global.chrome = mock.chrome;
+		global.fetch = async () => {
+			throw new Error("oEmbed network failure");
+		};
+		try {
+			const svc = await import(pathToFileURL(path.join(ROOT, "background/yt_tools_service.js")).href);
+			const res = await svc.handleSaveYouTubeLinkToLibrary(
+				"https://www.youtube.com/watch?v=keepVid1234",
+				null
+			);
+			assert.deepStrictEqual(res, { success: true, videoId: "keepVid1234" });
+			const saved = mock.localData.shinkuLibrary.keepVid1234;
+			assert.strictEqual(saved.title, "Existing Saved Title", "oEmbed failure must preserve existing title");
+			assert.strictEqual(saved.channel, "Existing Channel", "oEmbed failure must preserve existing channel");
+			assert.strictEqual(saved.uploader, "Existing Channel", "oEmbed failure must preserve existing uploader");
+
+			// 2. yt_tools_service: handleYtLibraryMutation rejects op: "save" from non-YouTube tab sender.tab
+			const badSenderRes = await svc.handleYtLibraryMutation(
+				{
+					action: "shinku_yt_library_mutate",
+					op: "save",
+					videoId: "evilTab1234",
+					entry: { title: "Evil Tab Save" },
+				},
+				{ tab: { id: 99, url: "https://evil.example.com/page" } }
+			);
+			assert.strictEqual(badSenderRes.success, false, "Non-YouTube sender.tab must be rejected");
+			assert.strictEqual(
+				mock.localData.shinkuLibrary.evilTab1234,
+				undefined,
+				"Non-YouTube sender.tab must not write to shinkuLibrary"
+			);
+		} finally {
+			global.chrome = origChrome;
+			global.fetch = origFetch;
+		}
+	}
+
+	// 3. yt_content.js: isAdPlaying() blocks handleVideoEnded, flushVideoProgress, applyAutoPause, applyFastResume
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player" class="ad-showing">
+					<video class="html5-main-video"></video>
+					<div class="ytp-right-controls"></div>
+				</div>
+				<h1 class="ytd-watch-metadata"><yt-formatted-string>Main Video</yt-formatted-string></h1>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=adGuard1234", runScripts: "outside-only" }
+		);
+		const timeouts = [];
+		const origSetTimeout = dom.window.setTimeout.bind(dom.window);
+		const origClearTimeout = dom.window.clearTimeout.bind(dom.window);
+		dom.window.setTimeout = (fn, ms, ...args) => {
+			const id = origSetTimeout(fn, ms, ...args);
+			timeouts.push(id);
+			return id;
+		};
+		dom.window.requestAnimationFrame = () => 1;
+		dom.window.cancelAnimationFrame = () => {};
+
+		const postedMessages = [];
+		const origPostMessage = dom.window.postMessage.bind(dom.window);
+		dom.window.postMessage = (msg, targetOrigin) => {
+			postedMessages.push(msg);
+			return origPostMessage(msg, targetOrigin);
+		};
+
+		const player = dom.window.document.getElementById("movie_player");
+		const video = dom.window.document.querySelector("video.html5-main-video");
+		const seekCalls = [];
+		let pauseCalled = false;
+		let assignedUrl = null;
+		player.getVideoData = () => ({ video_id: "adGuard1234" });
+		player.seekTo = (t) => seekCalls.push(t);
+		player.pauseVideo = () => {
+			pauseCalled = true;
+		};
+		player.getPlayerState = () => 1;
+		player.setPlaybackQualityRange = () => {};
+		player.setPlaybackQuality = () => {};
+		Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+		Object.defineProperty(video, "duration", { configurable: true, get: () => 180 });
+		Object.defineProperty(video, "currentTime", { configurable: true, get: () => 30, set: () => {} });
+		Object.defineProperty(video, "paused", { configurable: true, get: () => false });
+
+		const locationProxy = new Proxy(
+			{},
+			{
+				get(_target, prop) {
+					if (prop === "assign") {
+						return (u) => {
+							assignedUrl = u;
+						};
+					}
+					const val = Reflect.get(dom.window.location, prop, dom.window.location);
+					return typeof val === "function" ? val.bind(dom.window.location) : val;
+				},
+			}
+		);
+		const windowProxy = new Proxy(dom.window, {
+			get(target, prop) {
+				if (prop === "location") return locationProxy;
+				if (prop === "window" || prop === "globalThis" || prop === "self") return windowProxy;
+				if (prop === "addEventListener") {
+					return (type, fn, opts) => {
+						if (type !== "message") return target.addEventListener(type, fn, opts);
+						return target.addEventListener(
+							type,
+							(ev) =>
+								fn.call(
+									windowProxy,
+									new Proxy(ev, {
+										get(t, p) {
+											if (p === "source") return windowProxy;
+											const v = Reflect.get(t, p, t);
+											return typeof v === "function" ? v.bind(t) : v;
+										},
+									})
+								),
+							opts
+						);
+					};
+				}
+				const val = Reflect.get(target, prop, target);
+				return typeof val === "function" ? val.bind(target) : val;
+			},
+			set(target, prop, value) {
+				return Reflect.set(target, prop, value, target);
+			},
+		});
+
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			const contentCode = fs.readFileSync(path.join(ROOT, "yt-tools/yt_content.js"), "utf8");
+			const contentCtx = vm.createContext({
+				window: windowProxy,
+				globalThis: windowProxy,
+				self: windowProxy,
+				document: dom.window.document,
+				URL: dom.window.URL,
+				MutationObserver: dom.window.MutationObserver,
+				setTimeout: dom.window.setTimeout,
+				clearTimeout: dom.window.clearTimeout,
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+				console,
+			});
+			vm.runInContext(contentCode, contentCtx, { filename: "yt-tools/yt_content.js" });
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["video-player-settings"].pause = true;
+			settings["playlist-manager"]["auto-update-library"] = true;
+			settings["playlist-manager"]["auto-next"] = true;
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__Library",
+						data: {
+							adGuard1234: { id: "adGuard1234", videoId: "adGuard1234", currentTime: 65, updatedAt: 2000 },
+							nextVid9999: { id: "nextVid9999", videoId: "nextVid9999", currentTime: 0, updatedAt: 1000 },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			video.dispatchEvent(new dom.window.Event("loadedmetadata"));
+			video.dispatchEvent(new dom.window.Event("pause"));
+			video.dispatchEvent(new dom.window.Event("ended"));
+			dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+
+			assert.strictEqual(seekCalls.length, 0, "isAdPlaying must block applyFastResume");
+			assert.strictEqual(pauseCalled, false, "isAdPlaying must block applyAutoPause");
+			assert.strictEqual(assignedUrl, null, "isAdPlaying must block handleVideoEnded auto-next");
+			assert.strictEqual(
+				postedMessages.filter((m) => m.type === "SHINKU__saveToLibrary").length,
+				0,
+				"isAdPlaying must block flushVideoProgress / handleVideoEnded library saves"
+			);
+		} finally {
+			for (const id of timeouts) origClearTimeout(id);
+			dom.window.close();
+		}
+	}
+
+	// 4. yt_content.js: classifyFeedItem shelf safety, hover shield bookmark ignore,
+	//    isWatchedProgressHigh px vs %, strip-tracking-params external links, clean-clickbait-titles DOM & acronyms
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<ytd-rich-section-renderer id="mixed-section">
+					<span id="title">Recommended</span>
+					<a href="/shorts/oneShort123">Short</a>
+				</ytd-rich-section-renderer>
+				<ytd-rich-item-renderer id="px-progress-card">
+					<div class="ytThumbnailOverlayProgressBarHostWatchedProgressBarSegment" style="width: 120px;"></div>
+				</ytd-rich-item-renderer>
+				<ytd-rich-item-renderer id="pct-progress-card">
+					<div class="ytThumbnailOverlayProgressBarHostWatchedProgressBarSegment" style="width: 95%;"></div>
+				</ytd-rich-item-renderer>
+				<ytd-rich-item-renderer id="hover-card">
+					<ytd-thumbnail id="hover-thumb"><a href="/watch?v=hoverVid123"></a></ytd-thumbnail>
+				</ytd-rich-item-renderer>
+				<a id="ext-link" href="https://example.com/page?si=keepme&pp=keepme">External</a>
+				<a id="yt-link" href="https://www.youtube.com/watch?v=track123456&si=stripme&pp=stripme">YT</a>
+				<div id="video-title" class="title-with-child"><span>NASA AND CPU AMAZING!!</span><em id="child-badge">4K</em></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/", runScripts: "outside-only" }
+		);
+		dom.window.requestAnimationFrame = () => 1;
+		dom.window.cancelAnimationFrame = () => {};
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["frame-removal-settings"]["frame-removal"] = true;
+			settings["frame-removal-settings"]["shorts-removal"] = true;
+			settings["frame-removal-settings"]["watched-removal"] = true;
+			settings["thumbnail-title-settings"]["thumbnail-master"] = true;
+			settings["thumbnail-title-settings"]["hover-preview-guard"] = true;
+			settings["thumbnail-title-settings"]["strip-tracking-params"] = true;
+			settings["thumbnail-title-settings"]["clean-clickbait-titles"] = true;
+			settings["playlist-manager"]["playlist-manager"] = true;
+			settings["playlist-manager"]["thumbnail-bookmark-btn"] = true;
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			// Shelf safety: mixed ytd-rich-section-renderer with a single /shorts/ link must NOT be hidden
+			const mixedSection = dom.window.document.getElementById("mixed-section");
+			assert.strictEqual(
+				mixedSection.hasAttribute("data-shinku-hidden"),
+				false,
+				"classifyFeedItem must not hide a whole ytd-rich-section-renderer just for containing one Shorts link"
+			);
+
+			// isWatchedProgressHigh: ignores px widths, hides percentage >= 90%
+			assert.strictEqual(
+				dom.window.document.getElementById("px-progress-card").hasAttribute("data-shinku-hidden"),
+				false,
+				"isWatchedProgressHigh must ignore pixel widths like 120px"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("pct-progress-card").hasAttribute("data-shinku-hidden"),
+				true,
+				"isWatchedProgressHigh must match percentages like 95%"
+			);
+
+			// Hover shield ignores pointer events targeting .shinku-thumb-bookmark-btn
+			const bmBtn = dom.window.document.querySelector("#hover-thumb .shinku-thumb-bookmark-btn");
+			assert.ok(bmBtn, "Thumbnail bookmark button should be attached");
+			const hoverEv = new dom.window.MouseEvent("mouseover", { bubbles: true, cancelable: true });
+			bmBtn.dispatchEvent(hoverEv);
+			assert.strictEqual(
+				hoverEv.defaultPrevented,
+				false,
+				"Hover shield must ignore pointer events targeting .shinku-thumb-bookmark-btn"
+			);
+
+			// strip-tracking-params must NOT strip si=/pp= from non-YouTube external links
+			assert.strictEqual(
+				dom.window.document.getElementById("ext-link").getAttribute("href"),
+				"https://example.com/page?si=keepme&pp=keepme",
+				"strip-tracking-params must preserve si=/pp= on non-YouTube links"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("yt-link").getAttribute("href"),
+				"https://www.youtube.com/watch?v=track123456",
+				"strip-tracking-params must strip si=/pp= on YouTube links"
+			);
+
+			// clean-clickbait-titles preserves child elements and acronyms (NASA, CPU)
+			const childBadge = dom.window.document.getElementById("child-badge");
+			assert.ok(childBadge, "clean-clickbait-titles must preserve child elements");
+			assert.strictEqual(childBadge.textContent, "4K");
+			const cleanedText = dom.window.document.querySelector("#video-title span").textContent;
+			assert.ok(cleanedText.includes("NASA"), `NASA acronym must be preserved, got: ${cleanedText}`);
+			assert.ok(cleanedText.includes("CPU"), `CPU acronym must be preserved, got: ${cleanedText}`);
+			assert.ok(cleanedText.includes("Amazing!"), `Clickbait caps/bangs cleaned, got: ${cleanedText}`);
+		} finally {
+			dom.window.close();
+		}
+	}
+}
+
+async function testYtRound3AuditRegressions() {
+	// 1. H1 + M9: MessageChannel re-bind after __shinkuYtContentTeardown & raw postMessage rejection
+	{
+		const dom = new JSDOM(
+			`<!doctype html><html><body>
+				<ytd-rich-item-renderer id="proto-card">
+					<a id="proto-link" href="//youtu.be/abc12345678?si=stripme">Proto</a>
+				</ytd-rich-item-renderer>
+			</body></html>`,
+			{ url: "https://www.youtube.com/", runScripts: "outside-only" }
+		);
+		dom.window.requestAnimationFrame = () => 1;
+		dom.window.cancelAnimationFrame = () => {};
+
+		// Minimal synchronous-ish MessageChannel shim on dom.window
+		class FakePort {
+			constructor() {
+				this.onmessage = null;
+				this._peer = null;
+				this._closed = false;
+			}
+			postMessage(data) {
+				if (this._closed || !this._peer || this._peer._closed) return;
+				const peer = this._peer;
+				setTimeout(() => {
+					if (!peer._closed && typeof peer.onmessage === "function") {
+						peer.onmessage({ data });
+					}
+				}, 0);
+			}
+			close() {
+				this._closed = true;
+			}
+		}
+		class FakeMessageChannel {
+			constructor() {
+				this.port1 = new FakePort();
+				this.port2 = new FakePort();
+				this.port1._peer = this.port2;
+				this.port2._peer = this.port1;
+			}
+		}
+		dom.window.MessageChannel = FakeMessageChannel;
+
+		// Deliver window.postMessage with origin + ports attached (JSDOM sets origin="" on native postMessage
+		// and rejects custom MessagePort objects in MessageEventInit)
+		let domClosed = false;
+		dom.window.postMessage = (data, _origin, transfer) => {
+			setTimeout(() => {
+				if (domClosed) return;
+				const ev = new dom.window.MessageEvent("message", {
+					data,
+					source: dom.window,
+					origin: dom.window.location.origin,
+				});
+				if (transfer && transfer.length) {
+					Object.defineProperty(ev, "ports", { value: transfer });
+				}
+				dom.window.dispatchEvent(ev);
+			}, 0);
+		};
+
+		runScriptInDom(dom, "yt-tools/yt_defaults.js");
+		const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+		settings["thumbnail-title-settings"]["thumbnail-master"] = true;
+		settings["thumbnail-title-settings"]["strip-tracking-params"] = true;
+
+		dom.window.chrome = {
+			runtime: {
+				id: "test-ext-id",
+				onMessage: { addListener: () => {} },
+				sendMessage: (_msg, cb) => {
+					if (typeof cb === "function") cb({ success: true });
+					return Promise.resolve({ success: true });
+				},
+			},
+			storage: {
+				local: {
+					get: async () => ({
+						shinkuExtensionSettings: settings,
+						shinkuYtToolsEnabled: true,
+					}),
+					set: async () => {},
+				},
+				onChanged: { addListener: () => {} },
+			},
+		};
+
+		try {
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			// M9: Raw window.postMessage RPC before bridgePort binds must be ignored when MessageChannel exists
+			const fakeSettings = JSON.parse(JSON.stringify(settings));
+			fakeSettings["thumbnail-title-settings"]["strip-tracking-params"] = true;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: fakeSettings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("proto-link").getAttribute("href"),
+				"//youtu.be/abc12345678?si=stripme",
+				"M9: Raw postMessage SHINKU__userSetting must be ignored when MessageChannel is available"
+			);
+
+			// Load yt_bridge.js — should establish MessageChannel and deliver settings
+			runScriptInDom(dom, "yt-tools/yt_bridge.js");
+			await new Promise((r) => setTimeout(r, 40));
+
+			// Low #3: Protocol-relative //youtu.be/ URL must strip si= without losing host
+			const cleanedHref = dom.window.document.getElementById("proto-link").getAttribute("href");
+			assert.strictEqual(
+				cleanedHref,
+				"https://youtu.be/abc12345678",
+				`Low #3: Protocol-relative URL must not be rewritten as relative path, got: ${cleanedHref}`
+			);
+
+			// H1: Tear down yt_content.js, wait past 600ms init retry window, reset link href, and re-inject yt_content.js
+			dom.window.document.getElementById("proto-link").setAttribute("href", "//youtu.be/xyz98765432?si=again");
+			dom.window.__shinkuYtContentTeardown();
+			await new Promise((r) => setTimeout(r, 650));
+
+			// Re-inject yt_content.js after retry window expired — SHINKU__requestSettings must trigger a fresh port handshake
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+			await new Promise((r) => setTimeout(r, 80));
+
+			const reInjectedHref = dom.window.document.getElementById("proto-link").getAttribute("href");
+			assert.strictEqual(
+				reInjectedHref,
+				"https://youtu.be/xyz98765432",
+				`H1: Delayed re-injected yt_content.js must re-bind to yt_bridge.js and receive settings, got: ${reInjectedHref}`
+			);
+		} finally {
+			domClosed = true;
+			if (typeof dom.window.__shinkuYtContentTeardown === "function") {
+				dom.window.__shinkuYtContentTeardown();
+			}
+			dom.window.close();
+		}
+	}
+
+	// 2. M4: onPageHide(persisted: true) preserves AudioContext; persisted: false closes it
+	{
+		const dom = new JSDOM(
+			`<!doctype html><html><body><div id="movie_player"><video class="html5-main-video"></video></div></body></html>`,
+			{ url: "https://www.youtube.com/watch?v=bfcache1234", runScripts: "outside-only" }
+		);
+		dom.window.requestAnimationFrame = () => 1;
+		dom.window.cancelAnimationFrame = () => {};
+
+		let closeCalls = 0;
+		class FakeAudioContext {
+			constructor() {
+				this.state = "running";
+				this.destination = {};
+			}
+			createMediaElementSource() {
+				return { connect: () => {}, disconnect: () => {} };
+			}
+			createGain() {
+				return { gain: { value: 1 }, connect: () => {}, disconnect: () => {} };
+			}
+			resume() {
+				return Promise.resolve();
+			}
+			close() {
+				closeCalls++;
+				this.state = "closed";
+				return Promise.resolve();
+			}
+		}
+		dom.window.AudioContext = FakeAudioContext;
+		const video = dom.window.document.querySelector("video");
+		Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["video-player-settings"]["video-settings"] = true;
+			settings["video-player-settings"]["volume-boost-enable"] = true;
+			settings["video-player-settings"]["volume-boost-level"] = 200;
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			const persistedEv = new dom.window.Event("pagehide");
+			Object.defineProperty(persistedEv, "persisted", { value: true });
+			dom.window.dispatchEvent(persistedEv);
+			assert.strictEqual(closeCalls, 0, "M4: pagehide with persisted=true must NOT close AudioContext");
+
+			const unloadEv = new dom.window.Event("pagehide");
+			Object.defineProperty(unloadEv, "persisted", { value: false });
+			dom.window.dispatchEvent(unloadEv);
+			assert.strictEqual(closeCalls, 1, "M4: pagehide with persisted=false must close AudioContext");
+		} finally {
+			dom.window.close();
+		}
+	}
+}
+
 async function main() {
 	await testYtDefaults();
 	await testYtBridge();
@@ -2976,6 +4050,10 @@ async function main() {
 	await testYtDisableBeforeDomContentLoaded();
 	await testYtBridgeAliveAndContentConnectedRegressions();
 	await testPhase6AuditRegressions();
+	await testYtLiveChatFullContainerRemoval();
+	await testYtSettingsComprehensiveAuditRegressions();
+	await testYtAuditRegressionGuards();
+	await testYtRound3AuditRegressions();
 	console.log("All YouTube Tools unit tests passed!");
 }
 

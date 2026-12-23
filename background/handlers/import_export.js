@@ -6,84 +6,44 @@ import { nativeLink } from "../../utils/nativeLink.js";
 import { createHandler } from "../handler_factory.js";
 import { processPlaylist } from "../../utils/item_processor.js";
 import { UI_ONLY_KEYS } from "./ui_state.js";
-import { setYtToolsEnabled } from "../yt_tools_service.js";
+import { setYtToolsEnabled, handleYtLibraryMutation } from "../yt_tools_service.js";
+import { updateContextMenus } from "../../utils/contextMenu.js";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_FOLDER_ID_LENGTH = SECURITY_LIMITS.MAX_FOLDER_NAME_LENGTH;
-const MAX_YT_LIBRARY_ENTRIES = 1000;
-const VALID_YT_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const MAX_YT_SETTINGS_CATEGORIES = 64;
+const MAX_YT_SETTINGS_KEYS_PER_CAT = 128;
+const MAX_YT_SETTINGS_KEY_LEN = 128;
+const MAX_YT_SETTING_STRING_LEN = 2000;
+const MAX_YT_SETTING_ARRAY_LEN = 100;
+const MAX_YT_SETTING_ARRAY_ITEM_LEN = 200;
 
-function isValidYtLibraryThumbnail(val) {
-	if (typeof val !== "string" || !val || val.length > 256) return false;
-	try {
-		const parsed = new URL(val);
-		if (parsed.protocol !== "https:") return false;
-		const host = parsed.hostname.toLowerCase();
-		return host === "i.ytimg.com" || host === "i9.ytimg.com";
-	} catch {
-		return false;
-	}
+function isPlainObject(value) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
 }
 
-function isValidYtLibraryUrl(val) {
-	if (typeof val !== "string" || !val || val.length > 512) return false;
-	try {
-		const parsed = new URL(val);
-		if (parsed.protocol !== "https:") return false;
-		const host = parsed.hostname.toLowerCase();
-		return (
-			host === "youtube.com" ||
-			host === "www.youtube.com" ||
-			host === "m.youtube.com" ||
-			host === "youtu.be"
-		);
-	} catch {
-		return false;
+function sanitizeYtSettingValue(value) {
+	if (typeof value === "boolean") return { ok: true, value };
+	if (typeof value === "number") {
+		return Number.isFinite(value) ? { ok: true, value } : { ok: false };
 	}
-}
-
-function sanitizeYtLibraryEntry(vid, rawEntry) {
-	if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return null;
-	const clean = {};
-	for (const key in rawEntry) {
-		if (!Object.hasOwn(rawEntry, key) || isForbiddenKey(key)) continue;
-		if (key === "thumbnail") {
-			if (isValidYtLibraryThumbnail(rawEntry.thumbnail)) {
-				clean.thumbnail = rawEntry.thumbnail;
+	if (typeof value === "string") {
+		return value.length <= MAX_YT_SETTING_STRING_LEN ? { ok: true, value } : { ok: false };
+	}
+	if (Array.isArray(value)) {
+		if (value.length > MAX_YT_SETTING_ARRAY_LEN) return { ok: false };
+		const cleaned = [];
+		for (const item of value) {
+			if (typeof item !== "string" || item.length > MAX_YT_SETTING_ARRAY_ITEM_LEN) {
+				return { ok: false };
 			}
-			continue;
+			cleaned.push(item);
 		}
-		if (key === "url") {
-			if (isValidYtLibraryUrl(rawEntry.url)) {
-				clean.url = rawEntry.url;
-			}
-			continue;
-		}
-		clean[key] = rawEntry[key];
+		return { ok: true, value: cleaned };
 	}
-	clean.id = vid;
-	clean.videoId = vid;
-	return clean;
-}
-
-function capYtLibraryEntries(libraryObj) {
-	const entries = Object.entries(libraryObj);
-	if (entries.length <= MAX_YT_LIBRARY_ENTRIES) return libraryObj;
-	// Evict oldest done entries first, then oldest updatedAt
-	entries.sort(([, a], [, b]) => {
-		const aDone = a?.done ? 0 : 1;
-		const bDone = b?.done ? 0 : 1;
-		if (aDone !== bDone) return aDone - bDone;
-		const aTs = typeof a?.updatedAt === "number" ? a.updatedAt : 0;
-		const bTs = typeof b?.updatedAt === "number" ? b.updatedAt : 0;
-		return aTs - bTs;
-	});
-	const kept = entries.slice(entries.length - MAX_YT_LIBRARY_ENTRIES);
-	const capped = {};
-	for (const [k, v] of kept) {
-		capped[k] = v;
-	}
-	return capped;
+	return { ok: false };
 }
 
 function isForbiddenKey(key) {
@@ -302,55 +262,71 @@ async function _importSettingsLogic(importedData, storageInstance) {
 	const ytBackup = importedData.youtubeTools || importedData.youtube_tools;
 	if (ytBackup && typeof ytBackup === "object" && typeof chrome !== "undefined" && chrome?.storage?.local) {
 		try {
-			const existingYt = await chrome.storage.local.get(["shinkuExtensionSettings", "shinkuLibrary"]);
-			const toWrite = {};
-			if (ytBackup.settings && typeof ytBackup.settings === "object" && !Array.isArray(ytBackup.settings)) {
-				const prevSettings =
-					existingYt.shinkuExtensionSettings && typeof existingYt.shinkuExtensionSettings === "object"
-						? existingYt.shinkuExtensionSettings
-						: {};
+			let ytRestored = false;
+			if (isPlainObject(ytBackup.settings)) {
+				const existingYt = await chrome.storage.local.get(["shinkuExtensionSettings"]);
+				const prevSettings = isPlainObject(existingYt.shinkuExtensionSettings)
+					? existingYt.shinkuExtensionSettings
+					: {};
 				const mergedSettings = { ...prevSettings };
+				let catCount = 0;
+				let restoredYtPropCount = 0;
 				for (const cat in ytBackup.settings) {
-					if (!Object.hasOwn(ytBackup.settings, cat) || isForbiddenKey(cat)) continue;
+					if (catCount >= MAX_YT_SETTINGS_CATEGORIES) break;
+					if (!Object.hasOwn(ytBackup.settings, cat) || isForbiddenKey(cat) || cat.length > MAX_YT_SETTINGS_KEY_LEN) {
+						continue;
+					}
 					const vals = ytBackup.settings[cat];
-					if (vals && typeof vals === "object" && !Array.isArray(vals)) {
-						const safeVals = { ...(prevSettings[cat] || {}) };
+					if (isPlainObject(vals)) {
+						catCount++;
+						const prevCat = isPlainObject(prevSettings[cat]) ? prevSettings[cat] : {};
+						const safeVals = { ...prevCat };
+						let propCount = 0;
 						for (const propKey in vals) {
-							if (Object.hasOwn(vals, propKey) && !isForbiddenKey(propKey)) {
-								safeVals[propKey] = vals[propKey];
+							if (propCount >= MAX_YT_SETTINGS_KEYS_PER_CAT) break;
+							if (!Object.hasOwn(vals, propKey) || isForbiddenKey(propKey) || propKey.length > MAX_YT_SETTINGS_KEY_LEN) {
+								continue;
+							}
+							const sanitized = sanitizeYtSettingValue(vals[propKey]);
+							if (sanitized.ok) {
+								safeVals[propKey] = sanitized.value;
+								propCount++;
 							}
 						}
-						mergedSettings[cat] = safeVals;
+						if (propCount > 0) {
+							if (cat === "video-player-settings" && Object.hasOwn(safeVals, "Video-settings")) {
+								if (vals["video-settings"] === undefined) {
+									safeVals["video-settings"] = safeVals["Video-settings"];
+								}
+								delete safeVals["Video-settings"];
+							}
+							mergedSettings[cat] = safeVals;
+							restoredYtPropCount += propCount;
+						}
 					}
 				}
-				toWrite.shinkuExtensionSettings = mergedSettings;
-			}
-			if (ytBackup.library && typeof ytBackup.library === "object" && !Array.isArray(ytBackup.library)) {
-				const prevLib =
-					existingYt.shinkuLibrary && typeof existingYt.shinkuLibrary === "object" && !Array.isArray(existingYt.shinkuLibrary)
-						? existingYt.shinkuLibrary
-						: {};
-				const mergedLib = {};
-				for (const vid in prevLib) {
-					if (!Object.hasOwn(prevLib, vid) || isForbiddenKey(vid) || !VALID_YT_VIDEO_ID_RE.test(vid)) continue;
-					const sanitizedPrev = sanitizeYtLibraryEntry(vid, prevLib[vid]);
-					if (sanitizedPrev) mergedLib[vid] = sanitizedPrev;
+				if (restoredYtPropCount > 0) {
+					await chrome.storage.local.set({ shinkuExtensionSettings: mergedSettings });
+					ytRestored = true;
 				}
-				for (const vid in ytBackup.library) {
-					if (!Object.hasOwn(ytBackup.library, vid) || isForbiddenKey(vid) || !VALID_YT_VIDEO_ID_RE.test(vid)) continue;
-					const sanitized = sanitizeYtLibraryEntry(vid, ytBackup.library[vid]);
-					if (sanitized) {
-						mergedLib[vid] = sanitized;
-					}
-				}
-				toWrite.shinkuLibrary = capYtLibraryEntries(mergedLib);
 			}
-			if (Object.keys(toWrite).length > 0) {
-				await chrome.storage.local.set(toWrite);
+			if (ytBackup.library && (Array.isArray(ytBackup.library) || isPlainObject(ytBackup.library))) {
+				const libRes = await handleYtLibraryMutation({
+					op: "import",
+					library: ytBackup.library,
+				});
+				if (libRes?.success) {
+					ytRestored = true;
+				}
+			}
+			if (ytRestored) {
 				restoredCount++;
 			}
 			if (typeof ytBackup.enabled === "boolean") {
 				await setYtToolsEnabled(ytBackup.enabled);
+				await updateContextMenus(storageInstance).catch((e) =>
+					console.debug("[ImportExport] updateContextMenus skipped:", e?.message || e)
+				);
 			}
 		} catch (ytErr) {
 			console.debug("[ImportExport] Failed to restore YouTube Tools data:", ytErr?.message || ytErr);

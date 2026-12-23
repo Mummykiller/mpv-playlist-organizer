@@ -748,6 +748,7 @@ async function testUiSync() {
             minimized: true,
             position: { top: "20px" },
             minimizedStubPosition: { top: "50px" },
+            showMinimizedStub: false,
             launchGeometry: "fullscreen"
         }
     }, { origin: "https://www.youtube.com" });
@@ -757,11 +758,14 @@ async function testUiSync() {
     assert.strictEqual(resDomain.domainPrefs?.minimized, true, "Domain should receive minimized preference");
     assert.deepStrictEqual(resDomain.domainPrefs?.position, { top: "20px" }, "Domain should receive position preference");
     assert.deepStrictEqual(resDomain.domainPrefs?.minimizedStubPosition, { top: "50px" }, "Domain should receive minimizedStubPosition");
+    assert.strictEqual(resDomain.domainPrefs?.showMinimizedStub, false, "Domain should receive showMinimizedStub preference");
     assert.strictEqual(resDomain.globalPrefs.minimized, undefined, "Global preferences must NEVER contain minimized");
     assert.strictEqual(resDomain.globalPrefs.position, undefined, "Global preferences must not contain position from domain");
+    assert.strictEqual(resDomain.globalPrefs.showMinimizedStub, undefined, "Global preferences must not contain showMinimizedStub from domain");
     assert.strictEqual(resDomain.globalPrefs.launchGeometry, "fullscreen", "Global preferences should receive non-domain keys");
 
     // 7.2 Call handleSetUiPreferences without resolvable domain: DOMAIN_SPECIFIC_KEYS must NOT pollute global
+    // (showMinimizedStub from popup settings with no tabId may set the global default, never from content scripts)
     const resNoDomain = await handleSetUiPreferences({
         preferences: {
             minimized: true,
@@ -774,6 +778,47 @@ async function testUiSync() {
     assert.strictEqual(resNoDomain.globalPrefs.minimized, undefined, "Global must NOT be polluted with minimized when domain is null");
     assert.strictEqual(resNoDomain.globalPrefs.position, undefined, "Global must NOT be polluted with position when domain is null");
     assert.strictEqual(resNoDomain.globalPrefs.mpvDecoder, "nvdec", "Global should receive valid global preference mpvDecoder");
+
+    const resGlobalDefaultStub = await handleSetUiPreferences({
+        preferences: { showMinimizedStub: false }
+    }, { origin: null });
+    assert.strictEqual(resGlobalDefaultStub.globalPrefs.showMinimizedStub, false, "Popup settings without domain can set global default showMinimizedStub");
+
+    const resContentNoDomainStub = await handleSetUiPreferences({
+        preferences: { showMinimizedStub: false }
+    }, { tab: { id: 99, url: "about:blank" }, origin: null });
+    assert.strictEqual(resContentNoDomainStub.globalPrefs.showMinimizedStub, undefined, "Content script without domain must NEVER mutate global showMinimizedStub");
+
+    // 7.2b Additional per-site keys (lockAnilistPanel, forcePanelAttached, anilistAttachOnOpen, oneClickAdd, enableAnilistIntegration)
+    const perSiteExtras = {
+        lockAnilistPanel: true,
+        forcePanelAttached: true,
+        anilistAttachOnOpen: false,
+        oneClickAdd: true,
+        enableAnilistIntegration: false,
+    };
+    const resExtrasDomain = await handleSetUiPreferences(
+        { preferences: perSiteExtras },
+        { origin: "https://anime.example.com" }
+    );
+    for (const [k, v] of Object.entries(perSiteExtras)) {
+        assert.strictEqual(resExtrasDomain.domainPrefs?.[k], v, `Domain should receive ${k}`);
+        assert.strictEqual(resExtrasDomain.globalPrefs?.[k], undefined, `Global must NOT receive ${k} from domain`);
+    }
+    const resExtrasGlobal = await handleSetUiPreferences(
+        { preferences: perSiteExtras },
+        { origin: null }
+    );
+    for (const [k, v] of Object.entries(perSiteExtras)) {
+        assert.strictEqual(resExtrasGlobal.globalPrefs?.[k], v, `Popup settings without domain can set global default ${k}`);
+    }
+    const resExtrasContentNoDomain = await handleSetUiPreferences(
+        { preferences: perSiteExtras },
+        { tab: { id: 100, url: "about:blank" }, origin: null }
+    );
+    for (const k of Object.keys(perSiteExtras)) {
+        assert.strictEqual(resExtrasContentNoDomain.globalPrefs?.[k], undefined, `Content script without domain must NOT mutate global ${k}`);
+    }
 
     // 7.3 StorageManager self-healing of global.minimized
     const mockStorageKeys = {
@@ -1585,20 +1630,27 @@ async function testUiSync() {
             MPV.AniListRenderer = origAniRenderer;
         }
 
-        // 14.5 Heartbeat context-invalidation teardown & MessageBridge.send try/catch
+        // 14.5 Heartbeat context-invalidation teardown, orphan reload handoff & MessageBridge.send try/catch
         let teardownCalled = false;
         let hbCallback = null;
         const origSetIntHb = global.setInterval;
         const origClrIntHb = global.clearInterval;
+        const origConsoleWarnHb = console.warn;
+        const hbDom = new JSDOM("<!DOCTYPE html><html><body></body></html>", { url: "https://example.com" });
+        const origDocHb = global.document;
+        const hbWarnCalls = [];
+        console.warn = (...args) => hbWarnCalls.push(args.join(" "));
+        global.document = hbDom.window.document;
         global.setInterval = (fn) => { hbCallback = fn; return 999; };
         global.clearInterval = () => {};
         try {
+            let ctxValid = false;
             const hbCtrl = {
                 isTearingDown: false,
                 bridge: {
                     send: async () => ({ success: false, error: "Extension context invalidated" }),
                 },
-                checkContext: () => false,
+                checkContext: () => ctxValid,
                 isReloadError: (err) => String(err || "").includes("Extension context invalidated"),
                 _safeWrap: (fn) => fn,
                 teardown() { teardownCalled = true; },
@@ -1608,8 +1660,27 @@ async function testUiSync() {
             assert.ok(hbCallback, "Heartbeat interval callback should be registered");
             await hbCallback();
             assert.strictEqual(teardownCalled, true, "Heartbeat must teardown controller on resolved context-invalidation response");
+            assert.strictEqual(hbWarnCalls.length, 0, "Heartbeat context invalidation must log at debug level, not console.warn");
+
+            // Orphan handoff event must NOT teardown a healthy controller (anti-spoofing)
+            teardownCalled = false;
+            ctxValid = true;
+            hbDom.window.document.dispatchEvent(new hbDom.window.CustomEvent("mpv-organizer-teardown-orphan"));
+            assert.strictEqual(teardownCalled, false, "Live controller with valid context must ignore mpv-organizer-teardown-orphan");
+
+            // Orphan handoff event MUST immediately teardown an invalidated controller
+            ctxValid = false;
+            hbDom.window.document.dispatchEvent(new hbDom.window.CustomEvent("mpv-organizer-teardown-orphan"));
+            assert.strictEqual(teardownCalled, true, "Orphaned controller must tear down immediately on mpv-organizer-teardown-orphan");
+
+            // destroy() must remove the orphan teardown listener
+            teardownCalled = false;
             hbTimers.destroy();
+            hbDom.window.document.dispatchEvent(new hbDom.window.CustomEvent("mpv-organizer-teardown-orphan"));
+            assert.strictEqual(teardownCalled, false, "ControllerTimers.destroy() must unregister orphan teardown listener");
         } finally {
+            console.warn = origConsoleWarnHb;
+            global.document = origDocHb;
             global.setInterval = origSetIntHb;
             global.clearInterval = origClrIntHb;
         }
@@ -1632,6 +1703,133 @@ async function testUiSync() {
         }
     }
     console.log("  ✅ Phase 5 regressions verified.");
+
+    // --- Step 15: domUtils.updateItemDelta & createPlaylistItemElement watched-state parity ---
+    console.log("Step 15: Testing domUtils.updateItemDelta & PlaylistUI highlight transitions...");
+    {
+        const uiDom = new JSDOM(
+            '<!DOCTYPE html><html><body><div id="playlist-container"></div><select id="folder-select"></select><select id="compact-folder-select"></select><div id="quick-actions-bar"></div></body></html>',
+            { url: "https://example.com" },
+        );
+        uiDom.window.Element.prototype.scrollIntoView = () => {};
+        const prevDoc = global.document;
+        const prevWin = global.window;
+        const prevMpvDomUtils = MPV.domUtils;
+        global.document = uiDom.window.document;
+        global.window = uiDom.window;
+        global.window.MPV_INTERNAL = MPV;
+
+        try {
+            const realDomUtils = MPV.domUtils;
+
+            // 15.1 Non-YouTube item: watched toggle adds/removes .item-watched + .index-checkmark
+            const nonYtItem = { id: "non-yt-1", title: "Episode 1", url: "https://cdn.example.com/ep1.m3u8" };
+            const nonYtEl = realDomUtils.createPlaylistItemElement(nonYtItem, 0, { showWatchedGui: true });
+            assert.strictEqual(nonYtEl.classList.contains("item-watched"), false);
+            assert.strictEqual(nonYtEl.querySelector(".index-checkmark"), null);
+
+            realDomUtils.updateItemDelta(nonYtEl, { watched: true });
+            assert.strictEqual(nonYtEl.classList.contains("item-watched"), true, "Non-YT watched:true must add .item-watched");
+            const indexCheck = nonYtEl.querySelector(".index-checkmark");
+            assert.ok(indexCheck, "Non-YT watched:true must insert .index-checkmark");
+            assert.strictEqual(
+                nonYtEl.querySelector(".url-index").nextElementSibling,
+                indexCheck,
+                ".index-checkmark must appear immediately after .url-index",
+            );
+
+            // Parity check against createPlaylistItemElement with watched: true
+            const freshNonYtWatched = realDomUtils.createPlaylistItemElement(
+                { ...nonYtItem, watched: true },
+                0,
+                { showWatchedGui: true },
+            );
+            assert.strictEqual(freshNonYtWatched.classList.contains("item-watched"), true);
+            assert.ok(freshNonYtWatched.querySelector(".index-checkmark"));
+
+            realDomUtils.updateItemDelta(nonYtEl, { watched: false });
+            assert.strictEqual(nonYtEl.classList.contains("item-watched"), false, "Non-YT watched:false must remove .item-watched");
+            assert.strictEqual(nonYtEl.querySelector(".index-checkmark"), null, "Non-YT watched:false must remove .index-checkmark");
+
+            // 15.2 YouTube item: watched toggle adds/removes .checkbox-checkmark without setting checkbox.checked
+            const ytItem = { id: "yt-1", title: "Channel - Cool Video", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" };
+            const ytEl = realDomUtils.createPlaylistItemElement(ytItem, 1, { showWatchedGui: true });
+            const ytCheckbox = ytEl.querySelector(".item-watched-checkbox");
+            assert.ok(ytCheckbox, "YouTube item must render .item-watched-checkbox");
+            assert.strictEqual(ytCheckbox.checked, false);
+            assert.strictEqual(ytEl.querySelector(".checkbox-checkmark"), null);
+
+            realDomUtils.updateItemDelta(ytEl, { watched: true });
+            const cbCheck = ytEl.querySelector(".checkbox-checkmark");
+            assert.ok(cbCheck, "YouTube watched:true must insert .checkbox-checkmark");
+            assert.strictEqual(ytCheckbox.nextElementSibling, cbCheck, ".checkbox-checkmark must appear right after .item-watched-checkbox");
+            assert.strictEqual(ytCheckbox.checked, false, "YouTube watched:true must NOT set checkbox.checked");
+            assert.strictEqual(ytEl.querySelector(".index-checkmark"), null, "YouTube item must not add .index-checkmark");
+
+            realDomUtils.updateItemDelta(ytEl, { watched: false });
+            assert.strictEqual(ytEl.querySelector(".checkbox-checkmark"), null, "YouTube watched:false must remove .checkbox-checkmark");
+            assert.strictEqual(ytCheckbox.checked, false);
+
+            // 15.3 3-arg form updateItemDelta(container, itemId, { title, watched })
+            const deltaContainer = uiDom.window.document.createElement("div");
+            deltaContainer.appendChild(nonYtEl);
+            realDomUtils.updateItemDelta(deltaContainer, "non-yt-1", {
+                title: "S01E02 - Updated Title",
+                watched: true,
+            });
+            assert.strictEqual(nonYtEl.dataset.title, "S01E02 - Updated Title");
+            assert.strictEqual(nonYtEl.querySelector(".url-text").textContent, "S01E02 - Updated Title");
+            assert.strictEqual(nonYtEl.classList.contains("item-watched"), true);
+            assert.ok(nonYtEl.querySelector(".index-checkmark"));
+
+            // 15.4 PlaylistUI.render highlight transitions with real domUtils.createPlaylistItemElement
+            const highlightController = {
+                state: {
+                    state: { settings: { enableActiveItemHighlight: true, showWatchedStatusGui: true } },
+                    update: () => {},
+                },
+                checkContext: () => true,
+                sendCommandToBackground: () => Promise.resolve({ success: true }),
+                updateAddButtonState: () => {},
+                addLogEntry: () => {},
+                handleWatchedToggle: () => {},
+            };
+            const highlightUI = new MPV.PlaylistUI(highlightController, { shadowRoot: uiDom.window.document });
+            highlightUI.fullContainer = uiDom.window.document.getElementById("playlist-container");
+
+            const folderAPlaylist = [
+                { id: "ep1", title: "Episode 1", url: "https://cdn.example.com/ep1.m3u8" },
+                { id: "ep2", title: "Episode 2", url: "https://cdn.example.com/ep2.m3u8" },
+            ];
+            highlightUI.render(folderAPlaylist, "ep1", true);
+            const activeEp1 = highlightUI.fullContainer.querySelector('.list-item[data-id="ep1"]');
+            const activeEp2 = highlightUI.fullContainer.querySelector('.list-item[data-id="ep2"]');
+            assert.ok(activeEp1.classList.contains("active-item"), "Active folder ep1 must have .active-item");
+            assert.strictEqual(activeEp1.classList.contains("last-played-item"), false, "Active folder ep1 must not have .last-played-item");
+            assert.strictEqual(activeEp2.classList.contains("active-item"), false);
+
+            // MPV exit -> re-render with isFolderActive = false switches ep1 to .last-played-item
+            highlightUI.render(folderAPlaylist, "ep1", false);
+            const stoppedEp1 = highlightUI.fullContainer.querySelector('.list-item[data-id="ep1"]');
+            assert.strictEqual(stoppedEp1.classList.contains("active-item"), false, "Stopped folder ep1 must clear .active-item");
+            assert.ok(stoppedEp1.classList.contains("last-played-item"), "Stopped folder ep1 must have .last-played-item");
+
+            // Different folder with lastPlayedId = null, isFolderActive = false -> no highlight classes
+            const folderBPlaylist = [
+                { id: "other1", title: "Other 1", url: "https://cdn.example.com/other1.m3u8" },
+            ];
+            highlightUI.render(folderBPlaylist, null, false);
+            const otherEl = highlightUI.fullContainer.querySelector('.list-item[data-id="other1"]');
+            assert.strictEqual(otherEl.classList.contains("active-item"), false);
+            assert.strictEqual(otherEl.classList.contains("last-played-item"), false);
+            highlightUI.destroy();
+        } finally {
+            global.document = prevDoc;
+            global.window = prevWin;
+            MPV.domUtils = prevMpvDomUtils;
+        }
+    }
+    console.log("  ✅ domUtils.updateItemDelta & PlaylistUI highlight transitions verified.");
 
     console.log("\n✨ UI SYNC TEST PASSED! ✨");
 }

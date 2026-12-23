@@ -548,6 +548,38 @@ class TestRobustness(BaseTestCase):
             self.assertEqual(len(launch_payload), 2)
             self.assertEqual(launch_payload[0]["title"], "Updated Title 1")
             self.assertEqual(launch_payload[0]["resume_time"], 45)
+            # Promoted single-item play must pass playlist_start_id=target_id
+            self.assertEqual(handler.mpv_session.start.call_args.kwargs.get("playlist_start_id"), "item1")
+
+            # Non-promoted single play (play_new_instance=True) with enable_precise_resume=False clears resume_time
+            handler.mpv_session.start.reset_mock()
+            req_no_resume = native_link.PlaybackRequest(
+                action="play",
+                folder_id=folder_id,
+                url_item={"id": "item2", "title": "Item 2", "url": "https://example.com/2", "resume_time": 120},
+                play_new_instance=True,
+                settings={"enable_precise_resume": False},
+            )
+            res_no_resume = handler._orchestrate_playback(req_no_resume, 'single')
+            self.assertTrue(res_no_resume.get("success"))
+            no_resume_payload = handler.mpv_session.start.call_args[0][0]
+            self.assertIsInstance(no_resume_payload, dict)
+            self.assertIsNone(no_resume_payload.get("resume_time"))
+
+            # Non-promoted single play with enable_precise_resume=True preserves resume_time
+            handler.mpv_session.start.reset_mock()
+            req_keep_resume = native_link.PlaybackRequest(
+                action="play",
+                folder_id=folder_id,
+                url_item={"id": "item2", "title": "Item 2", "url": "https://example.com/2", "resume_time": 120},
+                play_new_instance=True,
+                settings={"enable_precise_resume": True},
+            )
+            res_keep_resume = handler._orchestrate_playback(req_keep_resume, 'single')
+            self.assertTrue(res_keep_resume.get("success"))
+            keep_resume_payload = handler.mpv_session.start.call_args[0][0]
+            self.assertIsInstance(keep_resume_payload, dict)
+            self.assertEqual(keep_resume_payload.get("resume_time"), 120)
         finally:
             file_io.DATA_DIR = original_data_dir
             file_io.initialize_paths()

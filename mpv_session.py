@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 import platform
-from utils import ipc_utils, session_health, session_ipc_ops
+from utils import ipc_utils, session_health, session_ipc_ops, smart_resume
 from utils.session_services import EnrichmentService, LauncherService
 import services
 import file_io
@@ -310,22 +310,18 @@ class MpvSessionManager:
             return {"success": False, "error": "No URL items provided or parsed."}
 
         logging.info(f"[PY][Session] Resolved {len(_url_items_list)} items.")
-        playlist_start_index = 0
+        playlist_start_index, target_id, resume_reason = smart_resume.resolve_smart_resume_index(
+            _url_items_list,
+            folder_id,
+            file_io_mod,
+            playlist_start_id=kwargs.get('playlist_start_id'),
+            enable_smart_resume=settings.get("enable_smart_resume", True),
+        )
         if settings.get("enable_smart_resume", True):
-            target_id = kwargs.get('playlist_start_id')
-            if not target_id:
-                candidate_items = [item for item in _url_items_list if item.get('currently_playing')]
-                if candidate_items:
-                    candidate_items.sort(key=lambda x: x.get('last_modified', 0), reverse=True)
-                    target_id = candidate_items[0].get('id')
-            if not target_id:
-                target_id = file_io_mod.get_index().get(folder_id, {}).get("last_played_id")
-            if target_id:
-                for idx, item in enumerate(_url_items_list):
-                    if item.get('id') == target_id:
-                        playlist_start_index = idx
-                        break
-            logging.info(f"[PY][Session] Smart Resume: folder='{folder_id}', target_id='{target_id}', found_at_index={playlist_start_index}")
+            logging.info(
+                f"[PY][Session] Smart Resume: folder='{folder_id}', target_id='{target_id}', "
+                f"found_at_index={playlist_start_index}, reason='{resume_reason}'"
+            )
 
         if input_was_raw:
             logging.info("[PY][Session] Input was raw. Checking for M3U flow or start-item enrichment.")

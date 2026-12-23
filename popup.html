@@ -129,8 +129,8 @@
     <h1>MPV Playlist Organizer</h1>
 
     <div id="popup-extension-tabs" class="popup-extension-tabs" role="tablist" aria-label="Extension Views">
-        <button type="button" class="ext-tab-btn active" data-ext-tab="mpv" role="tab" aria-selected="true">MPV Organizer</button>
-        <button type="button" class="ext-tab-btn" data-ext-tab="yt" role="tab" aria-selected="false">
+        <button type="button" id="ext-tab-mpv" class="ext-tab-btn active" data-ext-tab="mpv" role="tab" aria-selected="true" aria-controls="mini-controller-view folder-management-view">MPV Organizer</button>
+        <button type="button" id="ext-tab-yt" class="ext-tab-btn" data-ext-tab="yt" role="tab" aria-selected="false" aria-controls="youtube-tools-view">
             <img src="yt-tools/icons/icon16.png" alt="" class="yt-tab-icon" width="14" height="14">
             <span>YouTube Tools</span>
             <span id="yt-tools-status-dot" class="yt-status-dot" title="YouTube Tools Disabled"></span>
@@ -1065,7 +1065,7 @@
     </div>
 
     <!-- View 3: YouTube Tools (isolated extension-within-extension) -->
-    <div id="youtube-tools-view" style="display: none;">
+    <div id="youtube-tools-view" role="tabpanel" aria-labelledby="ext-tab-yt" style="display: none;">
         <div class="yt-tools-header">
             <label class="yt-master-toggle-label" for="yt-tools-master-enable">
                 <span class="yt-master-toggle-text">Enable YouTube Tools</span>
@@ -1075,8 +1075,8 @@
                 </span>
             </label>
             <div class="yt-subview-tabs" role="tablist" aria-label="YouTube Tools Sections">
-                <button type="button" class="yt-subview-btn active" data-yt-subview="library" aria-selected="true">Library</button>
-                <button type="button" class="yt-subview-btn" data-yt-subview="settings" aria-selected="false">Settings</button>
+                <button type="button" id="yt-subview-tab-library" class="yt-subview-btn active" data-yt-subview="library" role="tab" aria-selected="true" aria-controls="yt-tools-library-panel">Library</button>
+                <button type="button" id="yt-subview-tab-settings" class="yt-subview-btn" data-yt-subview="settings" role="tab" aria-selected="false" aria-controls="yt-tools-settings-panel">Settings</button>
             </div>
         </div>
 
@@ -1084,7 +1084,7 @@
             YouTube Tools is currently <strong>off</strong> and injects nothing on YouTube until enabled.
         </div>
 
-        <div id="yt-tools-library-panel" class="yt-tools-panel">
+        <div id="yt-tools-library-panel" class="yt-tools-panel" role="tabpanel" aria-labelledby="yt-subview-tab-library">
             <div id="yt-library-list" class="yt-library-list"></div>
             <div id="yt-library-empty" class="yt-library-empty" style="display: none;">
                 No saved YouTube videos yet. Enable YouTube Tools and watch videos on YouTube to track progress here.
@@ -1092,7 +1092,7 @@
             <div id="yt-library-done-folder" class="yt-done-folder" style="display: none;"></div>
         </div>
 
-        <div id="yt-tools-settings-panel" class="yt-tools-panel" style="display: none;">
+        <div id="yt-tools-settings-panel" class="yt-tools-panel" role="tabpanel" aria-labelledby="yt-subview-tab-settings" style="display: none;">
             <div id="yt-frame-removal-settings" class="yt-settings-group"></div>
             <div id="yt-distraction-settings" class="yt-settings-group"></div>
             <div id="yt-video-player-settings" class="yt-settings-group"></div>
