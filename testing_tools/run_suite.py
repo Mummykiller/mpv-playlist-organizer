@@ -564,6 +564,23 @@ def run_js_batch(verbose=False, sync_contract=True):
         print(f"  {RED}{BOLD}❌ Required linter 'pyright' is not installed.{RESET}")
         all_success = False
 
+    # 9. File-size budget guardrail (3-tier scale + ratchet allowlist)
+    import file_size_budget
+    budget_res = file_size_budget.evaluate_file_size_budget(PROJECT_ROOT)
+    if not budget_res["ok"]:
+        print(f"\n  {RED}{BOLD}❌ File-size budget violations detected:{RESET}")
+        print(f"{RED}{file_size_budget.format_report(budget_res)}{RESET}")
+        all_success = False
+    else:
+        if budget_res["hints"]:
+            print(f"  {YELLOW}💡 File-size allowlist hints:{RESET}")
+            for hint in budget_res["hints"]:
+                print(f"    {YELLOW}- {hint['message']}{RESET}")
+        if verbose:
+            w_cnt = len(budget_res["warned"])
+            a_cnt = len(budget_res["allowlisted"])
+            print(f"  {GREEN}✅ File-size budget: Clean ({budget_res['checked']} files, {w_cnt} warn, {a_cnt} allowlisted){RESET}")
+
     return all_success, total_passed, total_checks, syntax_ok, len(js_files), py_ok, len(py_files)
 
 

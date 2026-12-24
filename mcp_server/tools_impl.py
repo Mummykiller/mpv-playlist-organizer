@@ -597,6 +597,13 @@ def _lint_shellcheck() -> dict[str, Any]:
     return {"ok": False, "errors": max(1, len(diags)), "diagnostics": capped, "truncated": trunc}
 
 
+def _lint_file_size_budget() -> dict[str, Any]:
+    _ensure_repo_on_path()
+    from testing_tools import file_size_budget
+
+    return file_size_budget.evaluate_file_size_budget(REPO_ROOT)
+
+
 def _parse_suite_summary(output: str) -> dict[str, Any]:
     m_pass = re.search(r"\((\d+)/(\d+)\s+tests,\s*(\d+)\s+JS syntax OK,\s*(\d+)\s+Python static OK\)", output)
     if m_pass:
@@ -677,6 +684,7 @@ def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bo
             "js_syntax": _lint_js_syntax_and_catches(),
             **_lint_lua(),
             "shellcheck": _lint_shellcheck(),
+            "file_size_budget": _lint_file_size_budget(),
         }
         all_ok = all(v.get("ok", False) for v in linters.values())
         return {"ok": all_ok, "mode": "lint", "linters": linters}
@@ -736,6 +744,8 @@ def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bo
     combined = _combine_output(out, err)
     summary = _parse_suite_summary(combined)
     result: dict[str, Any] = {"ok": rc == 0, "mode": mode, "summary": summary}
+    if mode == "full":
+        result["file_size_budget"] = _lint_file_size_budget()
     if rc != 0:
         fail_lines, trunc, _ = _trim_lines(combined, 40)
         result["failure_lines"] = fail_lines
@@ -774,8 +784,13 @@ def _check_yt_tools_standalone_drift() -> dict[str, Any]:
             with open(src_path, "r", encoding="utf-8") as fh:
                 expected_text[f"yt-tools/{fname}"] = fh.read()
 
-        with open(os.path.join(REPO_ROOT, "popup", "popup_youtube.js"), "r", encoding="utf-8") as fh:
-            expected_text["popup/popup_youtube.js"] = fh.read()
+        for fname in getattr(mod, "POPUP_YT_FILES", ("popup_youtube.js",)):
+            with open(os.path.join(REPO_ROOT, "popup", fname), "r", encoding="utf-8") as fh:
+                expected_text[f"popup/{fname}"] = fh.read()
+
+        for fname in getattr(mod, "YT_SERVICE_SUBMODULES", ()):
+            with open(os.path.join(REPO_ROOT, "background", "yt_tools", fname), "r", encoding="utf-8") as fh:
+                expected_text[f"background/yt_tools/{fname}"] = fh.read()
 
         with open(os.path.join(REPO_ROOT, "background", "yt_tools_service.js"), "r", encoding="utf-8") as fh:
             expected_text["background/yt_tools_service.js"] = mod.adapt_service_for_standalone(fh.read())
