@@ -10,8 +10,16 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { pathToFileURL } = require("node:url");
 const { JSDOM } = require("jsdom");
+const {
+	ROOT,
+	YT_DEFAULTS_SCRIPTS,
+	YT_BRIDGE_SCRIPTS,
+	YT_CONTENT_SCRIPTS,
+	POPUP_YT_FILES,
+	YT_SERVICE_SUBMODULES,
+	loadYtContentInContext,
+} = require("./yt_tools_test_harness.js");
 
-const ROOT = path.join(__dirname, "../..");
 const PY_ENV = { ...process.env, PYTHONDONTWRITEBYTECODE: "1" };
 let STANDALONE_DIR = "";
 
@@ -178,13 +186,14 @@ async function testManifestAndFiles() {
 	for (const rel of [
 		"background.js",
 		"background/yt_tools_service.js",
+		...YT_SERVICE_SUBMODULES,
 		"popup.html",
 		"popup.js",
 		"popup.css",
-		"popup/popup_youtube.js",
-		"yt-tools/yt_defaults.js",
-		"yt-tools/yt_bridge.js",
-		"yt-tools/yt_content.js",
+		...POPUP_YT_FILES,
+		...YT_DEFAULTS_SCRIPTS,
+		...YT_BRIDGE_SCRIPTS,
+		...YT_CONTENT_SCRIPTS,
 		...Object.values(manifest.icons || {}),
 	]) {
 		assert.ok(fs.existsSync(path.join(STANDALONE_DIR, rel)), `Standalone file exists: ${rel}`);
@@ -202,14 +211,13 @@ async function testManifestAndFiles() {
 		);
 	}
 
-	const serviceText = fs.readFileSync(
-		path.join(STANDALONE_DIR, "background/yt_tools_service.js"),
-		"utf8"
-	);
-	assert.ok(
-		!serviceText.includes("SystemLogger.module.js"),
-		"Standalone service has no SystemLogger import"
-	);
+	for (const rel of ["background/yt_tools_service.js", ...YT_SERVICE_SUBMODULES]) {
+		const serviceText = fs.readFileSync(path.join(STANDALONE_DIR, rel), "utf8");
+		assert.ok(
+			!serviceText.includes("SystemLogger.module.js"),
+			`Standalone ${rel} has no SystemLogger import`
+		);
+	}
 }
 
 async function testStandaloneBackground() {
@@ -421,7 +429,6 @@ async function testStandaloneContentScripts() {
 
 	try {
 		const defaultsCode = fs.readFileSync(path.join(STANDALONE_DIR, "yt-tools/yt_defaults.js"), "utf8");
-		const contentCode = fs.readFileSync(path.join(STANDALONE_DIR, "yt-tools/yt_content.js"), "utf8");
 		const ctx = vm.createContext({
 			window: windowProxy,
 			globalThis: windowProxy,
@@ -436,7 +443,7 @@ async function testStandaloneContentScripts() {
 			console,
 		});
 		vm.runInContext(defaultsCode, ctx, { filename: "yt-tools/yt_defaults.js" });
-		vm.runInContext(contentCode, ctx, { filename: "yt-tools/yt_content.js" });
+		loadYtContentInContext(ctx, STANDALONE_DIR);
 
 		dom.window.dispatchEvent(
 			new dom.window.MessageEvent("message", {

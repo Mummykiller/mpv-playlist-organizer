@@ -1,0 +1,1536 @@
+/**
+ * YouTube Tools unit tests: content script guards, feed filter, hover guard, and audit regressions.
+ */
+const assert = require("node:assert").strict;
+const path = require("node:path");
+const vm = require("node:vm");
+const { pathToFileURL } = require("node:url");
+const { JSDOM } = require("jsdom");
+const { ROOT, createChromeMock, runScriptInDom, loadYtContentInContext } = require("./yt_tools_test_harness.js");
+
+async function testYtContentGuardsAndSchema() {
+	const dom = new JSDOM(
+		`<!DOCTYPE html><html><body>
+			<div id="movie_player">
+				<video class="html5-main-video"></video>
+				<div class="ytp-right-controls"></div>
+			</div>
+			<h1 class="ytd-watch-metadata"><yt-formatted-string>Test Video Title</yt-formatted-string></h1>
+			<ytd-watch-metadata><div id="channel-name"><a>Test Channel</a></div></ytd-watch-metadata>
+		</body></html>`,
+		{
+			url: "https://www.youtube.com/live/live1234567",
+			runScripts: "outside-only",
+		}
+	);
+
+	const timeouts = [];
+	const origSetTimeout = dom.window.setTimeout.bind(dom.window);
+	const origClearTimeout = dom.window.clearTimeout.bind(dom.window);
+	dom.window.setTimeout = (fn, ms, ...args) => {
+		const id = origSetTimeout(fn, ms, ...args);
+		timeouts.push(id);
+		return id;
+	};
+	dom.window.requestAnimationFrame = () => 1;
+	dom.window.cancelAnimationFrame = () => {};
+
+	const postedMessages = [];
+	const origPostMessage = dom.window.postMessage.bind(dom.window);
+	dom.window.postMessage = (msg, targetOrigin) => {
+		postedMessages.push(msg);
+		return origPostMessage(msg, targetOrigin);
+	};
+
+	const player = dom.window.document.getElementById("movie_player");
+	const video = dom.window.document.querySelector("video.html5-main-video");
+
+	let currentPlayerVideoId = "staleOldId1";
+	const qualityCalls = [];
+	const seekCalls = [];
+	let pauseCalled = false;
+
+	player.getVideoData = () => ({ video_id: currentPlayerVideoId });
+	player.setPlaybackQualityRange = (q) => qualityCalls.push(q);
+	player.setPlaybackQuality = () => {};
+	player.seekTo = (t) => seekCalls.push(t);
+	player.pauseVideo = () => {
+		pauseCalled = true;
+	};
+	player.getPlayerState = () => 1;
+
+	Object.defineProperty(video, "readyState", { configurable: true, get: () => currentReadyState });
+	Object.defineProperty(video, "duration", { configurable: true, get: () => 200 });
+	Object.defineProperty(video, "currentTime", { configurable: true, get: () => 45, set: () => {} });
+	Object.defineProperty(video, "paused", { configurable: true, get: () => false });
+	let currentReadyState = 0;
+
+	let assignedUrl = null;
+	const locationProxy = new Proxy(
+		{},
+		{
+			get(_target, prop) {
+				if (prop === "assign") {
+					return (u) => {
+						assignedUrl = u;
+					};
+				}
+				const val = Reflect.get(dom.window.location, prop, dom.window.location);
+				return typeof val === "function" ? val.bind(dom.window.location) : val;
+			},
+		}
+	);
+	const windowProxy = new Proxy(dom.window, {
+		get(target, prop) {
+			if (prop === "location") return locationProxy;
+			if (prop === "window" || prop === "globalThis" || prop === "self") return windowProxy;
+			if (prop === "addEventListener") {
+				return (type, fn, opts) => {
+					if (type !== "message") return target.addEventListener(type, fn, opts);
+					return target.addEventListener(
+						type,
+						(ev) => {
+							const wrapped = new Proxy(ev, {
+								get(t, p) {
+									if (p === "source") return windowProxy;
+									const v = Reflect.get(t, p, t);
+									return typeof v === "function" ? v.bind(t) : v;
+								},
+							});
+							return fn.call(windowProxy, wrapped);
+						},
+						opts
+					);
+				};
+			}
+			const val = Reflect.get(target, prop, target);
+			return typeof val === "function" ? val.bind(target) : val;
+		},
+		set(target, prop, value) {
+			return Reflect.set(target, prop, value, target);
+		},
+	});
+
+	try {
+		runScriptInDom(dom, "yt-tools/yt_defaults.js");
+		const contentCtx = vm.createContext({
+			window: windowProxy,
+			globalThis: windowProxy,
+			self: windowProxy,
+			document: dom.window.document,
+			URL: dom.window.URL,
+			MutationObserver: dom.window.MutationObserver,
+			setTimeout: dom.window.setTimeout,
+			clearTimeout: dom.window.clearTimeout,
+			requestAnimationFrame: dom.window.requestAnimationFrame,
+			cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			console,
+		});
+		loadYtContentInContext(contentCtx);
+
+		const defaults = dom.window.SHINKU_YT_DEFAULTS;
+		// Send library with saved timestamp and multiple entries for sorting test
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: {
+					type: "SHINKU__Library",
+					data: {
+						live1234567: { id: "live1234567", videoId: "live1234567", currentTime: 50, updatedAt: 2000 },
+						olderVid001: { id: "olderVid001", videoId: "olderVid001", currentTime: 10, updatedAt: 1000 },
+						newestVid02: { id: "newestVid02", videoId: "newestVid02", currentTime: 20, updatedAt: 3000 },
+					},
+				},
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+
+		// First userSetting triggers initWatchPage(0) while player.getVideoData().video_id is stale
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__userSetting", data: defaults },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+
+		assert.strictEqual(qualityCalls.length, 0, "Stale player video_id must block applyQualityLock");
+		assert.strictEqual(seekCalls.length, 0, "Stale player video_id must block applyFastResume");
+		assert.strictEqual(pauseCalled, false, "Stale player video_id must block applyAutoPause");
+
+		// Now player updates video_id, but readyState is still 0
+		currentPlayerVideoId = "live1234567";
+		await new Promise((r) => origSetTimeout(r, 270));
+		assert.strictEqual(qualityCalls.length, 0, "readyState < 1 must defer applyQualityLock");
+		assert.strictEqual(seekCalls.length, 0, "readyState < 1 must defer applyFastResume");
+		assert.strictEqual(pauseCalled, false, "readyState < 1 must defer applyAutoPause");
+		// /live/<id> isWatchPage() should have created the plus button
+		assert.ok(
+			dom.window.document.getElementById("Shinku-plus-button"),
+			"isWatchPage() includes /live/<id> and renders bookmark button"
+		);
+
+		// Trigger loadedmetadata with readyState >= 1
+		currentReadyState = 1;
+		video.dispatchEvent(new dom.window.Event("loadedmetadata"));
+		assert.deepStrictEqual(qualityCalls, ["hd1080"], "Quality lock applied once metadata ready");
+		assert.deepStrictEqual(seekCalls, [50], "Fast resume applied once metadata ready");
+
+		// Test bookmarkVideo() canonical schema
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__saveCurrentVideo" },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+		const saveMsg = postedMessages.find((m) => m.type === "SHINKU__saveToLibrary");
+		assert.ok(saveMsg && saveMsg.data && saveMsg.data.entry, "bookmarkVideo posts SHINKU__saveToLibrary");
+		const entry = saveMsg.data.entry;
+		assert.strictEqual(entry.id, "live1234567");
+		assert.strictEqual(entry.videoId, "live1234567");
+		assert.strictEqual(entry.title, "Test Video Title");
+		assert.strictEqual(entry.channel, "Test Channel");
+		assert.strictEqual(entry.uploader, "Test Channel");
+		assert.strictEqual(entry.thumbnail, "https://i.ytimg.com/vi/live1234567/mqdefault.jpg");
+		assert.strictEqual(entry.url, "https://www.youtube.com/live/live1234567");
+		assert.strictEqual(entry.currentTime, 45);
+		assert.strictEqual(entry.duration, 200);
+		assert.strictEqual(typeof entry.updatedAt, "number");
+
+		// Test decoupled auto-next (auto-update-library: false, auto-next: true) + updatedAt descending sort
+		const customSettings = JSON.parse(JSON.stringify(defaults));
+		customSettings["playlist-manager"]["auto-update-library"] = false;
+		customSettings["playlist-manager"]["auto-next"] = true;
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__updateUserSetting", data: customSettings },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+
+		video.dispatchEvent(new dom.window.Event("ended"));
+		const endSaveMsg = postedMessages.filter((m) => m.type === "SHINKU__saveToLibrary").pop();
+		if (endSaveMsg?.data?.saveId) {
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__saveToLibraryAck", data: { saveId: endSaveMsg.data.saveId } },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+		}
+		// Sorted descending by updatedAt: [live1234567 (just bookmarked -> newest), newestVid02 (3000), olderVid001 (1000)]
+		// Next after live1234567 is newestVid02
+		assert.strictEqual(
+			assignedUrl,
+			"https://www.youtube.com/watch?v=newestVid02",
+			"handleVideoEnded picks next video sorted by updatedAt descending"
+		);
+	} finally {
+		for (const id of timeouts) origClearTimeout(id);
+		dom.window.close();
+	}
+}
+
+async function testYtFeedFilterAndHoverGuard() {
+	const dom = new JSDOM(
+		`<!DOCTYPE html><html><body>
+			<div id="movie_player">
+				<video id="main-player-vid"></video>
+				<ytd-thumbnail id="player-non-endscreen-thumb"><a id="thumbnail" href="/watch?v=main0001"></a></ytd-thumbnail>
+				<div class="ytp-fullscreen-grid">
+					<div class="ytp-fullscreen-grid-stills-container">
+						<a id="modern-endscreen-still" class="ytp-modern-videowall-still" href="/watch?v=end00001">
+							<div class="ytp-modern-videowall-still-image"></div>
+						</a>
+						<div id="nested-endscreen-still" class="ytp-modern-videowall-still">
+							<a href="/watch?v=end00003">
+								<yt-thumbnail-view-model id="endscreen-modern-thumb"></yt-thumbnail-view-model>
+							</a>
+						</div>
+					</div>
+				</div>
+				<div class="html5-endscreen">
+					<div class="ytp-endscreen-content">
+						<a id="classic-endscreen-still" class="ytp-videowall-still" href="/watch?v=end00002">
+							<div class="ytp-videowall-still-image"></div>
+						</a>
+					</div>
+				</div>
+			</div>
+			<ytd-video-preview><video id="inline-preview-vid"></video></ytd-video-preview>
+			<ytd-rich-section-renderer id="playables-section">
+				<ytd-rich-shelf-renderer><h2 id="title">YouTube Playables</h2></ytd-rich-shelf-renderer>
+			</ytd-rich-section-renderer>
+			<ytd-rich-item-renderer id="playable-card">
+				<ytd-mini-game-card-view-model><a href="/playables/123">Game</a></ytd-mini-game-card-view-model>
+			</ytd-rich-item-renderer>
+			<grid-shelf-view-model id="shorts-grid-shelf">
+				<yt-shelf-header-layout><h2>Shorts</h2></yt-shelf-header-layout>
+			</grid-shelf-view-model>
+			<yt-lockup-view-model id="lockup-live">
+				<yt-thumbnail-view-model><yt-thumbnail-badge-view-model>LIVE</yt-thumbnail-badge-view-model></yt-thumbnail-view-model>
+			</yt-lockup-view-model>
+			<yt-lockup-view-model id="lockup-streamed">
+				<yt-content-metadata-view-model>Streamed 2 days ago</yt-content-metadata-view-model>
+			</yt-lockup-view-model>
+			<yt-lockup-view-model id="lockup-normal">
+				<a class="yt-lockup-view-model__content-image" href="/watch?v=normal01">
+					<yt-thumbnail-view-model id="modern-thumb"><img alt="" /></yt-thumbnail-view-model>
+				</a>
+				<yt-content-metadata-view-model>10K views • 1 day ago</yt-content-metadata-view-model>
+			</yt-lockup-view-model>
+			<ytd-rich-item-renderer id="classic-normal">
+				<ytd-thumbnail id="classic-thumb">
+					<a id="thumbnail" href="/watch?v=classic1"></a>
+				</ytd-thumbnail>
+			</ytd-rich-item-renderer>
+		</body></html>`,
+		{
+			url: "https://www.youtube.com/",
+			runScripts: "outside-only",
+		}
+	);
+
+	const timeouts = [];
+	const origSetTimeout = dom.window.setTimeout.bind(dom.window);
+	const origClearTimeout = dom.window.clearTimeout.bind(dom.window);
+	dom.window.setTimeout = (fn, ms, ...args) => {
+		const id = origSetTimeout(fn, ms, ...args);
+		timeouts.push(id);
+		return id;
+	};
+	dom.window.requestAnimationFrame = () => 1;
+	dom.window.cancelAnimationFrame = () => {};
+
+	const windowProxy = new Proxy(dom.window, {
+		get(target, prop) {
+			if (prop === "window" || prop === "globalThis" || prop === "self") return windowProxy;
+			if (prop === "addEventListener") {
+				return (type, fn, opts) => {
+					if (type !== "message") return target.addEventListener(type, fn, opts);
+					return target.addEventListener(
+						type,
+						(ev) => {
+							const wrapped = new Proxy(ev, {
+								get(t, p) {
+									if (p === "source") return windowProxy;
+									const v = Reflect.get(t, p, t);
+									return typeof v === "function" ? v.bind(t) : v;
+								},
+							});
+							return fn.call(windowProxy, wrapped);
+						},
+						opts
+					);
+				};
+			}
+			const val = Reflect.get(target, prop, target);
+			return typeof val === "function" ? val.bind(target) : val;
+		},
+		set(target, prop, value) {
+			return Reflect.set(target, prop, value, target);
+		},
+	});
+
+	try {
+		runScriptInDom(dom, "yt-tools/yt_defaults.js");
+		const contentCtx = vm.createContext({
+			window: windowProxy,
+			globalThis: windowProxy,
+			self: windowProxy,
+			document: dom.window.document,
+			URL: dom.window.URL,
+			MutationObserver: dom.window.MutationObserver,
+			setTimeout: dom.window.setTimeout,
+			clearTimeout: dom.window.clearTimeout,
+			requestAnimationFrame: dom.window.requestAnimationFrame,
+			cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			console,
+		});
+		loadYtContentInContext(contentCtx);
+
+		const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+		settings["thumbnail-title-settings"]["hover-preview-delay"] = 0.05; // 50ms for fast test
+
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__userSetting", data: settings },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+
+		const doc = dom.window.document;
+		assert.strictEqual(doc.getElementById("playables-section").style.display, "none", "Playables shelf hidden");
+		assert.strictEqual(doc.getElementById("playable-card").style.display, "none", "Playable card hidden");
+		assert.strictEqual(doc.getElementById("shorts-grid-shelf").style.display, "none", "Grid Shorts shelf hidden");
+		assert.strictEqual(doc.getElementById("lockup-live").style.display, "none", "Modern lockup live hidden");
+		assert.strictEqual(doc.getElementById("lockup-streamed").style.display, "none", "Modern lockup streamed hidden");
+		assert.strictEqual(doc.getElementById("lockup-normal").style.display, "", "Normal lockup remains visible");
+
+		// Hover guard: must NOT attach to non-endscreen thumbnails inside #movie_player, MUST attach on normal thumbnails
+		assert.strictEqual(
+			doc.querySelectorAll("#player-non-endscreen-thumb .shinku-hover-shield").length,
+			0,
+			"Hover shield must not attach to non-endscreen thumbnails inside #movie_player"
+		);
+		const classicThumb = doc.getElementById("classic-thumb");
+		const classicShield = classicThumb.querySelector(".shinku-hover-shield");
+		assert.ok(classicShield, "Hover shield attached to classic ytd-thumbnail");
+		assert.ok(doc.querySelector("#modern-thumb .shinku-hover-shield"), "Hover shield attached to yt-thumbnail-view-model");
+		assert.strictEqual(
+			doc.documentElement.classList.contains("shinku-hover-guard-locked"),
+			true,
+			"Hover guard lock class is set on documentElement while locked"
+		);
+		assert.ok(doc.getElementById("shinku-hover-guard-style"), "Hover guard lock style tag injected");
+
+		// Verify hover & pointer/mousemove events are blocked while locked (except active drag with buttons !== 0)
+		let thumbMouseoverCount = 0;
+		let thumbMoveCount = 0;
+		classicThumb.addEventListener("mouseover", () => {
+			thumbMouseoverCount++;
+		});
+		classicThumb.addEventListener("mousemove", () => {
+			thumbMoveCount++;
+		});
+		classicThumb.addEventListener("pointermove", () => {
+			thumbMoveCount++;
+		});
+		classicShield.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true }));
+		assert.strictEqual(thumbMouseoverCount, 0, "mouseover blocked from reaching thumbnail while shield is active");
+		classicShield.dispatchEvent(new dom.window.MouseEvent("mousemove", { bubbles: true, buttons: 0 }));
+		classicShield.dispatchEvent(new dom.window.MouseEvent("pointermove", { bubbles: true, buttons: 0 }));
+		assert.strictEqual(thumbMoveCount, 0, "mousemove/pointermove blocked when buttons === 0");
+		classicShield.dispatchEvent(new dom.window.MouseEvent("mousemove", { bubbles: true, buttons: 1 }));
+		assert.strictEqual(thumbMoveCount, 1, "mousemove allowed through when dragging (buttons === 1)");
+
+		// Inline preview video play is paused while locked, main #movie_player video is never paused
+		const inlineVid = doc.getElementById("inline-preview-vid");
+		const mainVid = doc.getElementById("main-player-vid");
+		let inlinePaused = false;
+		let inlinePauseCount = 0;
+		let mainPaused = false;
+		let mainPauseCount = 0;
+		Object.defineProperty(inlineVid, "paused", { get: () => inlinePaused, configurable: true });
+		inlineVid.pause = () => {
+			inlinePaused = true;
+			inlinePauseCount++;
+		};
+		Object.defineProperty(mainVid, "paused", { get: () => mainPaused, configurable: true });
+		mainVid.pause = () => {
+			mainPaused = true;
+			mainPauseCount++;
+		};
+		inlineVid.dispatchEvent(new dom.window.Event("play"));
+		assert.ok(inlinePauseCount >= 1 && inlinePaused, "Inline preview video paused while guard is locked");
+		mainVid.dispatchEvent(new dom.window.Event("play"));
+		assert.strictEqual(mainPauseCount, 0, "Main #movie_player video is never paused by hover guard");
+
+		// Leaving before delay cancels timer and keeps shield active
+		classicShield.dispatchEvent(new dom.window.MouseEvent("mouseenter", { bubbles: false }));
+		await new Promise((r) => origSetTimeout(r, 15));
+		classicShield.dispatchEvent(new dom.window.MouseEvent("mouseleave", { bubbles: false }));
+		await new Promise((r) => origSetTimeout(r, 60));
+		assert.notStrictEqual(classicShield.style.display, "none", "Shield stays active if mouse leaves before delay");
+
+		// Hovering for full delay unlocks shield and dispatches synthetic mouseover to underlying thumbnail
+		classicShield.dispatchEvent(new dom.window.MouseEvent("mouseenter", { bubbles: false, clientX: 10, clientY: 20 }));
+		await new Promise((r) => origSetTimeout(r, 80));
+		assert.strictEqual(classicShield.style.display, "none", "Shield hidden after hover delay");
+		assert.strictEqual(classicShield.style.pointerEvents, "none", "Shield pointerEvents disabled after hover delay");
+		assert.ok(thumbMouseoverCount > 0, "Synthetic mouseover dispatched to thumbnail after delay");
+		assert.strictEqual(
+			doc.documentElement.classList.contains("shinku-hover-guard-locked"),
+			false,
+			"Hover guard lock class removed after delay unlocks shield"
+		);
+		inlinePaused = false;
+		inlinePauseCount = 0;
+		inlineVid.dispatchEvent(new dom.window.Event("play"));
+		assert.strictEqual(inlinePauseCount, 0, "Inline preview video allowed to play after delay unlocks");
+
+		// Moving mouse elsewhere on the page restores the shield and lock state for future hovers
+		doc.body.dispatchEvent(new dom.window.MouseEvent("mousemove", { bubbles: true }));
+		assert.strictEqual(classicShield.style.display, "block", "Shield restored when pointer moves away");
+		assert.strictEqual(classicShield.style.pointerEvents, "auto", "Shield pointerEvents restored when pointer moves away");
+		assert.strictEqual(
+			doc.documentElement.classList.contains("shinku-hover-guard-locked"),
+			true,
+			"Hover guard lock class restored when pointer moves away"
+		);
+		inlinePaused = false;
+		inlinePauseCount = 0;
+		inlineVid.dispatchEvent(new dom.window.Event("play"));
+		assert.ok(inlinePauseCount >= 1 && inlinePaused, "Inline preview video paused again once re-locked");
+
+		// Empty string or null hover-preview-delay must fall back to 3000ms (never 0ms)
+		for (const badDelay of ["", null]) {
+			settings["thumbnail-title-settings"]["hover-preview-delay"] = badDelay;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__updateUserSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			classicShield.dispatchEvent(new dom.window.MouseEvent("mouseenter", { bubbles: false, clientX: 10, clientY: 20 }));
+			await new Promise((r) => origSetTimeout(r, 40));
+			assert.notStrictEqual(
+				classicShield.style.display,
+				"none",
+				`hover-preview-delay=${JSON.stringify(badDelay)} must not unlock immediately (3000ms fallback)`
+			);
+			classicShield.dispatchEvent(new dom.window.MouseEvent("mouseleave", { bubbles: false }));
+		}
+
+		// Updating hover-preview-delay to a longer duration (0.12s = 120ms) is respected dynamically
+		settings["thumbnail-title-settings"]["hover-preview-delay"] = 0.12;
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__updateUserSetting", data: settings },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+		classicShield.dispatchEvent(new dom.window.MouseEvent("mouseenter", { bubbles: false, clientX: 10, clientY: 20 }));
+		await new Promise((r) => origSetTimeout(r, 60));
+		assert.notStrictEqual(classicShield.style.display, "none", "Shield stays locked at 60ms when delay is 120ms");
+		await new Promise((r) => origSetTimeout(r, 100));
+		assert.strictEqual(classicShield.style.display, "none", "Shield unlocks after full 120ms delay");
+		doc.body.dispatchEvent(new dom.window.MouseEvent("mousemove", { bubbles: true }));
+
+		// Restore 50ms test delay for subsequent endscreen assertions
+		settings["thumbnail-title-settings"]["hover-preview-delay"] = 0.05;
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__updateUserSetting", data: settings },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+
+		// End-of-video recommendation tiles overlaid inside #movie_player MUST be shielded
+		const modernEndscreenStill = doc.getElementById("modern-endscreen-still");
+		const modernEndscreenShield = modernEndscreenStill.querySelector(".shinku-hover-shield");
+		assert.ok(modernEndscreenShield, "Hover shield attached to .ytp-modern-videowall-still");
+		assert.ok(modernEndscreenShield.closest("a[href]"), "Endscreen shield stays inside anchor link");
+		assert.strictEqual(modernEndscreenShield.style.zIndex, "100", "Endscreen shield sits above inner tile layers");
+
+		let modernEndscreenMouseovers = 0;
+		modernEndscreenStill.addEventListener("mouseover", () => {
+			modernEndscreenMouseovers++;
+		});
+		modernEndscreenShield.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true }));
+		assert.strictEqual(modernEndscreenMouseovers, 0, "mouseover blocked on modern endscreen still before delay");
+
+		modernEndscreenShield.dispatchEvent(
+			new dom.window.MouseEvent("mouseenter", { bubbles: false, clientX: 25, clientY: 35 })
+		);
+		await new Promise((r) => origSetTimeout(r, 80));
+		assert.strictEqual(modernEndscreenShield.style.display, "none", "Endscreen shield unlocks after hover delay");
+		assert.strictEqual(modernEndscreenMouseovers, 1, "Synthetic mouseover dispatched once to endscreen still");
+
+		doc.body.dispatchEvent(new dom.window.MouseEvent("mousemove", { bubbles: true }));
+		assert.strictEqual(modernEndscreenShield.style.display, "block", "Endscreen shield restored when pointer moves away");
+		assert.strictEqual(modernEndscreenShield.style.pointerEvents, "auto", "Endscreen shield pointerEvents restored");
+
+		// Classic .ytp-videowall-still must also be shielded and block mouseover
+		const classicEndscreenStill = doc.getElementById("classic-endscreen-still");
+		const classicEndscreenShield = classicEndscreenStill.querySelector(".shinku-hover-shield");
+		assert.ok(classicEndscreenShield, "Hover shield attached to .ytp-videowall-still");
+		let classicEndscreenMouseovers = 0;
+		classicEndscreenStill.addEventListener("mouseover", () => {
+			classicEndscreenMouseovers++;
+		});
+		classicEndscreenShield.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true }));
+		assert.strictEqual(classicEndscreenMouseovers, 0, "mouseover blocked on classic videowall still");
+
+		// Nested endscreen container wraps yt-thumbnail-view-model without double-shielding
+		const nestedEndscreenStill = doc.getElementById("nested-endscreen-still");
+		assert.strictEqual(
+			nestedEndscreenStill.querySelectorAll(".shinku-hover-shield").length,
+			1,
+			"Nested endscreen still gets exactly 1 shield"
+		);
+		assert.ok(
+			doc.querySelector("#endscreen-modern-thumb .shinku-hover-shield"),
+			"Shield attaches to inner yt-thumbnail-view-model inside nested endscreen still"
+		);
+
+		// Lazy on-demand shielding blocks hover immediately before MutationObserver debounce fires
+		const stillsContainer = doc.querySelector(".ytp-fullscreen-grid-stills-container");
+		const lazyStill = doc.createElement("a");
+		lazyStill.id = "lazy-endscreen-still";
+		lazyStill.className = "ytp-modern-videowall-still";
+		lazyStill.setAttribute("href", "/watch?v=end00004");
+		const lazyImg = doc.createElement("div");
+		lazyImg.className = "ytp-modern-videowall-still-image";
+		lazyStill.appendChild(lazyImg);
+		stillsContainer.appendChild(lazyStill);
+
+		let lazyMouseovers = 0;
+		lazyStill.addEventListener("mouseover", () => {
+			lazyMouseovers++;
+		});
+		lazyImg.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true }));
+		assert.ok(
+			lazyStill.querySelector(".shinku-hover-shield"),
+			"Lazy endscreen still shielded synchronously on first hover event"
+		);
+		assert.strictEqual(lazyMouseovers, 0, "First mouseover blocked synchronously on newly injected endscreen still");
+
+		// Turning off hover-preview-guard removes all shields
+		settings["thumbnail-title-settings"]["hover-preview-guard"] = false;
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__updateUserSetting", data: settings },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+		assert.strictEqual(doc.querySelectorAll(".shinku-hover-shield").length, 0, "All shields removed when disabled");
+		assert.strictEqual(
+			doc.documentElement.classList.contains("shinku-hover-guard-locked"),
+			false,
+			"Hover guard lock class removed when disabled"
+		);
+		assert.strictEqual(
+			doc.getElementById("shinku-hover-guard-style"),
+			null,
+			"Hover guard lock style removed when disabled"
+		);
+	} finally {
+		for (const id of timeouts) origClearTimeout(id);
+		dom.window.close();
+	}
+}
+
+async function testYtExtendedSettingsFeatures() {
+	const dom = new JSDOM(
+		`<!DOCTYPE html><html><head></head><body>
+			<a id="logo" href="/">YouTube</a>
+			<ytd-watch-flexy></ytd-watch-flexy>
+			<div id="movie_player">
+				<video class="html5-main-video"></video>
+				<button class="ytp-size-button"></button>
+				<button class="ytp-autonav-toggle-button" aria-checked="true"></button>
+				<div class="ytp-right-controls"></div>
+			</div>
+			<ytd-rich-item-renderer id="mix-card">
+				<a href="/watch?v=mix1&start_radio=1">Mix</a>
+			</ytd-rich-item-renderer>
+			<ytd-rich-item-renderer id="members-card">
+				<div class="badge-style-type-members-only">Members only</div>
+			</ytd-rich-item-renderer>
+			<ytd-backstage-post-thread-renderer id="post-card">Poll</ytd-backstage-post-thread-renderer>
+			<ytd-shelf-renderer id="search-filler-shelf"><h2 id="title">People also watched</h2></ytd-shelf-renderer>
+			<ytd-statement-banner-renderer id="news-banner">Breaking News</ytd-statement-banner-renderer>
+			<ytd-rich-item-renderer id="watched-card">
+				<ytd-thumbnail-overlay-resume-playback-renderer><div id="progress" style="width: 95%"></div></ytd-thumbnail-overlay-resume-playback-renderer>
+			</ytd-rich-item-renderer>
+			<ytd-rich-item-renderer id="keyword-card">
+				<ytd-thumbnail id="kw-thumb">
+					<a id="thumbnail" href="/watch?v=kw123456789&si=track123&pp=abc">
+						<img id="kw-img" src="https://i.ytimg.com/vi/kw123456789/hqdefault.jpg" />
+					</a>
+				</ytd-thumbnail>
+				<h3 id="video-title">INSANE Spoiler REVIEW!!!</h3>
+			</ytd-rich-item-renderer>
+		</body></html>`,
+		{
+			url: "https://www.youtube.com/watch?v=watch123456",
+			runScripts: "outside-only",
+		}
+	);
+
+	dom.window.requestAnimationFrame = () => 1;
+	dom.window.cancelAnimationFrame = () => {};
+
+	const postedMessages = [];
+	const origPostMessage = dom.window.postMessage.bind(dom.window);
+	dom.window.postMessage = (msg, targetOrigin) => {
+		postedMessages.push(msg);
+		return origPostMessage(msg, targetOrigin);
+	};
+
+	const player = dom.window.document.getElementById("movie_player");
+	const video = dom.window.document.querySelector("video.html5-main-video");
+	const sizeBtn = dom.window.document.querySelector(".ytp-size-button");
+	const autonavBtn = dom.window.document.querySelector(".ytp-autonav-toggle-button");
+
+	let rateSet = null;
+	let theaterClicked = false;
+	let autonavClicked = false;
+
+	player.getVideoData = () => ({ video_id: "watch123456" });
+	player.setPlaybackRate = (r) => {
+		rateSet = r;
+	};
+	sizeBtn.addEventListener("click", () => {
+		theaterClicked = true;
+	});
+	autonavBtn.addEventListener("click", () => {
+		autonavClicked = true;
+		autonavBtn.setAttribute("aria-checked", "false");
+	});
+	Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+	Object.defineProperty(video, "duration", { configurable: true, get: () => 120 });
+
+	const windowProxy = new Proxy(dom.window, {
+		get(target, prop) {
+			if (prop === "window" || prop === "globalThis" || prop === "self") return windowProxy;
+			if (prop === "addEventListener") {
+				return (type, fn, opts) => {
+					if (type !== "message") return target.addEventListener(type, fn, opts);
+					return target.addEventListener(
+						type,
+						(ev) =>
+							fn.call(
+								windowProxy,
+								new Proxy(ev, {
+									get(t, p) {
+										if (p === "source") return windowProxy;
+										const v = Reflect.get(t, p, t);
+										return typeof v === "function" ? v.bind(t) : v;
+									},
+								})
+							),
+						opts
+					);
+				};
+			}
+			const val = Reflect.get(target, prop, target);
+			return typeof val === "function" ? val.bind(target) : val;
+		},
+		set(target, prop, value) {
+			return Reflect.set(target, prop, value, target);
+		},
+	});
+
+	try {
+		runScriptInDom(dom, "yt-tools/yt_defaults.js");
+		const ctx = vm.createContext({
+			window: windowProxy,
+			globalThis: windowProxy,
+			self: windowProxy,
+			document: dom.window.document,
+			URL: dom.window.URL,
+			MutationObserver: dom.window.MutationObserver,
+			setTimeout: dom.window.setTimeout,
+			clearTimeout: dom.window.clearTimeout,
+			requestAnimationFrame: dom.window.requestAnimationFrame,
+			cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			console,
+		});
+		loadYtContentInContext(ctx);
+
+		const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+		settings["frame-removal-settings"]["mixes-removal"] = true;
+		settings["frame-removal-settings"]["members-removal"] = true;
+		settings["frame-removal-settings"]["posts-removal"] = true;
+		settings["frame-removal-settings"]["watched-removal"] = true;
+		settings["frame-removal-settings"]["search-filler-removal"] = true;
+		settings["frame-removal-settings"]["news-movies-removal"] = true;
+		settings["frame-removal-settings"]["blocked-keywords"] = "spoiler";
+		settings["distraction-settings"]["hide-comments"] = true;
+		settings["distraction-settings"]["hide-related-sidebar"] = true;
+		settings["distraction-settings"]["redirect-home-to-subs"] = true;
+		settings["video-player-settings"]["playback-speed"] = "1.5";
+		settings["video-player-settings"]["auto-theater"] = true;
+		settings["video-player-settings"]["disable-native-autoplay"] = true;
+		settings["video-player-settings"]["disable-ambient-mode"] = true;
+		settings["video-player-settings"]["cinema-mode"] = true;
+		settings["video-player-settings"]["screenshot-btn"] = true;
+		settings["video-player-settings"]["loop-btn"] = true;
+		settings["video-player-settings"]["shift-scroll-speed"] = true;
+		settings["video-player-settings"]["hide-endscreens"] = true;
+		settings["thumbnail-title-settings"]["clean-clickbait-titles"] = true;
+		settings["thumbnail-title-settings"]["still-frame-thumbnails"] = true;
+		settings["thumbnail-title-settings"]["hide-social-counts"] = true;
+		settings["thumbnail-title-settings"]["strip-tracking-params"] = true;
+		settings["playlist-manager"]["thumbnail-bookmark-btn"] = true;
+
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__userSetting", data: settings },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+
+		const doc = dom.window.document;
+		assert.strictEqual(doc.getElementById("mix-card").style.display, "none", "Mix card hidden");
+		assert.strictEqual(doc.getElementById("members-card").style.display, "none", "Members-only card hidden");
+		assert.strictEqual(doc.getElementById("post-card").style.display, "none", "Community post hidden");
+		assert.strictEqual(doc.getElementById("search-filler-shelf").style.display, "none", "Search filler shelf hidden");
+		assert.strictEqual(doc.getElementById("news-banner").style.display, "none", "News banner hidden");
+		assert.strictEqual(doc.getElementById("watched-card").style.display, "none", "90%+ watched card hidden");
+		assert.strictEqual(doc.getElementById("keyword-card").style.display, "none", "Blocked keyword card hidden");
+
+		assert.ok(doc.getElementById("shinku-distraction-style"), "Distraction stylesheet injected");
+		assert.strictEqual(doc.getElementById("logo").getAttribute("href"), "/feed/subscriptions", "Logo redirected to subscriptions");
+
+		assert.strictEqual(rateSet, 1.5, "Playback speed applied");
+		assert.strictEqual(video.playbackRate, 1.5, "Video playbackRate set");
+		assert.strictEqual(theaterClicked, true, "Auto-theater clicked size button");
+		assert.strictEqual(autonavClicked, true, "Disable native autoplay clicked autonav button");
+		assert.ok(doc.getElementById("shinku-hide-endscreens-style"), "Hide-endscreens style injected");
+		assert.ok(doc.getElementById("shinku-player-comfort-style"), "Player comfort style injected");
+		assert.ok(doc.getElementById("shinku-cinema-backdrop"), "Cinema backdrop injected");
+		assert.ok(doc.getElementById("shinku-screenshot-button"), "Screenshot button injected");
+		const loopBtn = doc.getElementById("shinku-loop-button");
+		assert.ok(loopBtn, "Loop button injected");
+		loopBtn.click();
+		assert.strictEqual(video.loop, true, "Loop button toggles video.loop");
+
+		// Shift + Wheel adjusts playback speed
+		player.dispatchEvent(new dom.window.WheelEvent("wheel", { deltaY: -100, shiftKey: true, bubbles: true, cancelable: true }));
+		assert.strictEqual(video.playbackRate, 1.75, "Shift+scroll increases playbackRate");
+
+		// Thumbnail, Title & Link transforms
+		assert.strictEqual(doc.getElementById("video-title").textContent, "Insane Spoiler Review!", "Clickbait title cleaned");
+		assert.strictEqual(
+			doc.getElementById("kw-img").getAttribute("src"),
+			"https://i.ytimg.com/vi/kw123456789/hq2.jpg",
+			"Thumbnail replaced with video still"
+		);
+		assert.ok(!doc.getElementById("thumbnail").getAttribute("href").includes("si="), "Tracking params stripped");
+		assert.ok(doc.getElementById("shinku-thumbnail-style"), "Thumbnail social-counts style injected");
+
+		// Clearing blocked-keywords restores keyword-hidden item
+		settings["frame-removal-settings"]["blocked-keywords"] = "";
+		// Turning off overarching category masters cleanly disables everything inside each submenu
+		settings["distraction-settings"]["distraction-master"] = false;
+		settings["video-player-settings"]["video-settings"] = false;
+		settings["thumbnail-title-settings"]["thumbnail-master"] = false;
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: { type: "SHINKU__updateUserSetting", data: settings },
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+		assert.strictEqual(doc.getElementById("keyword-card").style.display, "", "Keyword card restored when cleared");
+		assert.strictEqual(doc.getElementById("shinku-distraction-style"), null, "Distraction style removed when master off");
+		assert.strictEqual(doc.getElementById("logo").getAttribute("href"), "/", "Logo href restored when distraction master off");
+		assert.strictEqual(doc.getElementById("shinku-cinema-backdrop"), null, "Cinema backdrop removed when player master off");
+		assert.strictEqual(doc.getElementById("shinku-screenshot-button"), null, "Screenshot button removed when player master off");
+		assert.strictEqual(doc.getElementById("shinku-loop-button"), null, "Loop button removed when player master off");
+		assert.strictEqual(video.loop, false, "video.loop reset when player master off");
+		assert.strictEqual(doc.getElementById("shinku-thumbnail-style"), null, "Thumbnail style removed when thumbnail master off");
+		assert.strictEqual(doc.getElementById("video-title").textContent, "INSANE Spoiler REVIEW!!!", "Original title restored when thumbnail master off");
+		assert.strictEqual(
+			doc.getElementById("kw-img").getAttribute("src"),
+			"https://i.ytimg.com/vi/kw123456789/hqdefault.jpg",
+			"Original thumbnail src restored when thumbnail master off"
+		);
+		assert.ok(doc.getElementById("thumbnail").getAttribute("href").includes("si=track123"), "Original link restored when thumbnail master off");
+		assert.strictEqual(doc.querySelectorAll(".shinku-hover-shield").length, 0, "Hover shields removed when thumbnail master off");
+
+		// Thumbnail bookmark (+) button saves and removes video
+		const thumbBtn = doc.querySelector("#kw-thumb .shinku-thumb-bookmark-btn");
+		assert.ok(thumbBtn, "Thumbnail bookmark (+) button attached");
+		assert.strictEqual(thumbBtn.textContent, "+");
+		thumbBtn.click();
+		assert.strictEqual(thumbBtn.textContent, "✓", "Clicking + marks video saved");
+		assert.ok(
+			postedMessages.some((m) => m.type === "SHINKU__saveToLibrary" && m.data?.videoId === "kw123456789"),
+			"Posts SHINKU__saveToLibrary for thumbnail bookmark"
+		);
+		thumbBtn.click();
+		assert.strictEqual(thumbBtn.textContent, "+", "Clicking ✓ removes video");
+	} finally {
+		dom.window.close();
+	}
+}
+
+async function testYtAuditBugFixes() {
+	const dom = new JSDOM(
+		`<!DOCTYPE html><html><body>
+			<ytd-watch-flexy id="watch-flexy">
+				<div id="full-bleed-container"></div>
+				<div id="player">
+					<div id="movie_player"><video class="html5-main-video"></video></div>
+				</div>
+			</ytd-watch-flexy>
+			<ytd-shelf-renderer id="mix-shelf">
+				<h2 id="title">Recommended</h2>
+				<ytd-video-renderer id="shelf-bad-video">
+					<span id="video-title">Blocked Keyword Video</span>
+				</ytd-video-renderer>
+				<ytd-video-renderer id="shelf-good-video">
+					<span id="video-title">Safe Video</span>
+				</ytd-video-renderer>
+			</ytd-shelf-renderer>
+			<ytd-thumbnail>
+				<img id="webp-thumb" src="https://i.ytimg.com/vi_webp/vid99999999/hq720.webp?sqp=123" />
+			</ytd-thumbnail>
+		</body></html>`,
+		{
+			url: "https://www.youtube.com/watch?v=audit12345",
+			runScripts: "outside-only",
+		}
+	);
+	try {
+		const win = dom.window;
+		const doc = win.document;
+		win.innerWidth = 1280;
+		win.innerHeight = 720;
+
+		const playerEl = doc.getElementById("player");
+		const fullBleedEl = doc.getElementById("full-bleed-container");
+		const watchFlexy = doc.getElementById("watch-flexy");
+
+		playerEl.getBoundingClientRect = () => ({
+			left: 24,
+			top: 56,
+			right: 874,
+			bottom: 536,
+			width: 850,
+			height: 480,
+		});
+		fullBleedEl.getBoundingClientRect = () => ({
+			left: 0,
+			top: 56,
+			right: 1280,
+			bottom: 656,
+			width: 1280,
+			height: 600,
+		});
+
+		runScriptInDom(dom, "yt-tools/yt_defaults.js");
+		const windowProxy = new Proxy(win, {
+			get(target, prop) {
+				if (prop === "window" || prop === "globalThis" || prop === "self") return windowProxy;
+				if (prop === "addEventListener") {
+					return (type, fn, opts) => {
+						if (type !== "message") return target.addEventListener(type, fn, opts);
+						return target.addEventListener(
+							type,
+							(ev) =>
+								fn.call(
+									windowProxy,
+									new Proxy(ev, {
+										get(t, p) {
+											if (p === "source") return windowProxy;
+											const v = Reflect.get(t, p, t);
+											return typeof v === "function" ? v.bind(t) : v;
+										},
+									})
+								),
+							opts
+						);
+					};
+				}
+				const val = Reflect.get(target, prop, target);
+				return typeof val === "function" ? val.bind(target) : val;
+			},
+			set(target, prop, value) {
+				return Reflect.set(target, prop, value, target);
+			},
+		});
+		const ctx = vm.createContext({
+			window: windowProxy,
+			document: doc,
+			location: win.location,
+			Element: win.Element,
+			HTMLElement: win.HTMLElement,
+			Node: win.Node,
+			Event: win.Event,
+			MouseEvent: win.MouseEvent,
+			KeyboardEvent: win.KeyboardEvent,
+			WheelEvent: win.WheelEvent,
+			MutationObserver: win.MutationObserver,
+			URL: win.URL,
+			setTimeout: win.setTimeout,
+			clearTimeout: win.clearTimeout,
+			requestAnimationFrame: win.requestAnimationFrame || (() => 0),
+			cancelAnimationFrame: win.cancelAnimationFrame || (() => {}),
+			console,
+		});
+		loadYtContentInContext(ctx);
+
+		const settings = JSON.parse(JSON.stringify(win.SHINKU_YT_DEFAULTS));
+		settings["frame-removal-settings"]["blocked-keywords"] = "blocked keyword";
+		settings["distraction-settings"]["hide-ai-summaries"] = true;
+		settings["video-player-settings"]["cinema-mode"] = true;
+		settings["thumbnail-title-settings"]["still-frame-thumbnails"] = true;
+
+		win.dispatchEvent(
+			new win.MessageEvent("message", {
+				data: { type: "SHINKU__userSetting", data: settings },
+				source: win,
+				origin: win.location.origin,
+			})
+		);
+
+		// 1. Cinema mode uses high-z fixed backdrop with clip-path cutout and no player zIndex mutation
+		const backdrop = doc.getElementById("shinku-cinema-backdrop");
+		assert.ok(backdrop, "Cinema backdrop created");
+		assert.strictEqual(backdrop.style.zIndex, "2147483645");
+		assert.ok(
+			backdrop.style.clipPath.includes("24px 56px, 874px 56px, 874px 536px, 24px 536px"),
+			"Cinema backdrop cuts out normal player rect"
+		);
+		assert.strictEqual(playerEl.style.zIndex, "", "Does not mutate player container z-index");
+
+		// Toggling theater attribute moves #movie_player into #full-bleed-container and updates cutout
+		fullBleedEl.appendChild(doc.getElementById("movie_player"));
+		watchFlexy.setAttribute("theater", "");
+		await new Promise((r) => win.setTimeout(r, 20));
+		assert.ok(
+			backdrop.style.clipPath.includes("0px 56px, 1280px 56px, 1280px 656px, 0px 656px"),
+			"Cinema backdrop updates cutout for #full-bleed-container in theater mode"
+		);
+
+		// 2. hide-ai-summaries scopes Ask button selector
+		const distractionStyle = doc.getElementById("shinku-distraction-style");
+		assert.ok(distractionStyle, "Distraction style injected");
+		assert.ok(
+			distractionStyle.textContent.includes('ytd-watch-metadata button[aria-label="Ask" i]') &&
+				distractionStyle.textContent.includes('#actions button[aria-label="Ask" i]'),
+			"Ask button selector is scoped to watch metadata/action bar with exact/prefix match"
+		);
+		assert.ok(
+			!/,\s*button\[aria-label[*^]?="Ask/i.test(distractionStyle.textContent),
+			"No unscoped global Ask button selector"
+		);
+
+		// 3. still-frame-thumbnails handles /vi_webp/ and hq720
+		const webpThumb = doc.getElementById("webp-thumb");
+		assert.strictEqual(
+			webpThumb.getAttribute("src"),
+			"https://i.ytimg.com/vi/vid99999999/hq2.jpg",
+			"Rewrites /vi_webp/.../hq720.webp to hq2.jpg"
+		);
+
+		// 4. blocked-keywords hides matching video inside shelf without hiding the shelf container
+		assert.strictEqual(
+			doc.getElementById("shelf-bad-video").style.display,
+			"none",
+			"Matching video inside shelf is hidden"
+		);
+		assert.strictEqual(
+			doc.getElementById("shelf-good-video").style.display,
+			"",
+			"Non-matching video inside shelf remains visible"
+		);
+		assert.strictEqual(
+			doc.getElementById("mix-shelf").style.display,
+			"",
+			"Shelf container itself is not hidden by blocked-keywords"
+		);
+
+		// Disabling cinema-mode and still-frame-thumbnails restores DOM cleanly
+		settings["video-player-settings"]["cinema-mode"] = false;
+		settings["thumbnail-title-settings"]["still-frame-thumbnails"] = false;
+		win.dispatchEvent(
+			new win.MessageEvent("message", {
+				data: { type: "SHINKU__updateUserSetting", data: settings },
+				source: win,
+				origin: win.location.origin,
+			})
+		);
+		assert.strictEqual(doc.getElementById("shinku-cinema-backdrop"), null, "Cinema backdrop removed");
+		assert.strictEqual(
+			webpThumb.getAttribute("src"),
+			"https://i.ytimg.com/vi_webp/vid99999999/hq720.webp?sqp=123",
+			"Original webp thumbnail src restored"
+		);
+	} finally {
+		dom.window.close();
+	}
+}
+
+async function testYtLiveChatFullContainerRemoval() {
+	console.log("Running testYtLiveChatFullContainerRemoval...");
+	const dom = new JSDOM(
+		`<!DOCTYPE html><html><head></head><body>
+			<ytd-watch-flexy live-chat-present-and-expanded="">
+				<div id="secondary-inner">
+					<div id="chat-container">
+						<ytd-live-chat-frame id="chat">
+							<div id="show-hide-button"><button id="chat-collapse-btn" type="button">Hide chat</button></div>
+						</ytd-live-chat-frame>
+					</div>
+				</div>
+				<ytd-engagement-panel-section-list-renderer target-id="engagement-panel-live-chat-replay" visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED">
+					<div id="visibility-button"><button id="panel-close-btn" type="button">Close</button></div>
+				</ytd-engagement-panel-section-list-renderer>
+			</ytd-watch-flexy>
+		</body></html>`,
+		{ url: "https://www.youtube.com/watch?v=streamVod01", runScripts: "outside-only" }
+	);
+
+	let frameCloseClicks = 0;
+	let panelCloseClicks = 0;
+	const frame = dom.window.document.getElementById("chat");
+	const frameBtn = dom.window.document.getElementById("chat-collapse-btn");
+	const panel = dom.window.document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-live-chat-replay"]');
+	const panelBtn = dom.window.document.getElementById("panel-close-btn");
+	frameBtn.addEventListener("click", () => {
+		frameCloseClicks++;
+		frame.setAttribute("collapsed", "");
+	});
+	panelBtn.addEventListener("click", () => {
+		panelCloseClicks++;
+		panel.setAttribute("visibility", "ENGAGEMENT_PANEL_VISIBILITY_HIDDEN");
+	});
+
+	const origSetTimeout = dom.window.setTimeout.bind(dom.window);
+	const origClearTimeout = dom.window.clearTimeout.bind(dom.window);
+	const timers = [];
+	dom.window.setTimeout = (fn, ms, ...args) => {
+		const id = origSetTimeout(fn, ms, ...args);
+		timers.push(id);
+		return id;
+	};
+	dom.window.requestAnimationFrame = () => 1;
+	dom.window.cancelAnimationFrame = () => {};
+
+	const windowProxy = new Proxy(dom.window, {
+		get(target, prop) {
+			if (prop === "window" || prop === "globalThis" || prop === "self") return windowProxy;
+			if (prop === "addEventListener") {
+				return (type, fn, opts) => {
+					if (type !== "message") return target.addEventListener(type, fn, opts);
+					return target.addEventListener(
+						type,
+						(ev) => {
+							const wrapped = new Proxy(ev, {
+								get(t, p) {
+									if (p === "source") return windowProxy;
+									const v = Reflect.get(t, p, t);
+									return typeof v === "function" ? v.bind(t) : v;
+								},
+							});
+							return fn.call(windowProxy, wrapped);
+						},
+						opts
+					);
+				};
+			}
+			const val = Reflect.get(target, prop, target);
+			return typeof val === "function" ? val.bind(target) : val;
+		},
+		set(target, prop, value) {
+			return Reflect.set(target, prop, value, target);
+		},
+	});
+
+	const context = vm.createContext({
+		window: windowProxy,
+		globalThis: windowProxy,
+		self: windowProxy,
+		document: dom.window.document,
+		location: dom.window.location,
+		navigator: dom.window.navigator,
+		MutationObserver: dom.window.MutationObserver,
+		HTMLElement: dom.window.HTMLElement,
+		Element: dom.window.Element,
+		Node: dom.window.Node,
+		Event: dom.window.Event,
+		MouseEvent: dom.window.MouseEvent,
+		MessageEvent: dom.window.MessageEvent,
+		CustomEvent: dom.window.CustomEvent,
+		URL: dom.window.URL,
+		setTimeout: dom.window.setTimeout,
+		clearTimeout: dom.window.clearTimeout,
+		setInterval: () => 1,
+		clearInterval: () => {},
+		requestAnimationFrame: dom.window.requestAnimationFrame,
+		cancelAnimationFrame: dom.window.cancelAnimationFrame,
+		console,
+	});
+
+	try {
+		loadYtContentInContext(context);
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: {
+					type: "SHINKU__updateUserSetting",
+					data: {
+						"distraction-settings": {
+							"distraction-master": true,
+							"hide-live-chat": true,
+						},
+					},
+				},
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+
+		const styleEl = dom.window.document.getElementById("shinku-distraction-style");
+		assert.ok(styleEl, "Distraction style tag should be injected");
+		assert.ok(styleEl.textContent.includes("#chat-container"), "CSS must hide outer #chat-container box");
+		assert.ok(styleEl.textContent.includes("engagement-panel-live-chat-replay"), "CSS must hide live chat replay engagement panel");
+		assert.ok(styleEl.textContent.includes("#panels-full-bleed-container"), "CSS must hide theater full-bleed chat container");
+		assert.strictEqual(frameCloseClicks, 1, "Expanded live chat frame close button must be clicked once");
+		assert.strictEqual(panelCloseClicks, 1, "Expanded live chat replay panel close button must be clicked once");
+		assert.strictEqual(
+			dom.window.document.querySelector("ytd-watch-flexy").hasAttribute("live-chat-present-and-expanded"),
+			false,
+			"ytd-watch-flexy must have live-chat-present-and-expanded cleared"
+		);
+
+		// Re-sending settings on the same video must NOT click collapse a second time
+		dom.window.dispatchEvent(
+			new dom.window.MessageEvent("message", {
+				data: {
+					type: "SHINKU__updateUserSetting",
+					data: {
+						"distraction-settings": {
+							"distraction-master": true,
+							"hide-live-chat": true,
+						},
+					},
+				},
+				source: dom.window,
+				origin: dom.window.location.origin,
+			})
+		);
+		assert.strictEqual(frameCloseClicks, 1, "Already-collapsed chat frame must not be toggled back open");
+	} finally {
+		for (const id of timers) origClearTimeout(id);
+		dom.window.close();
+	}
+}
+
+async function testYtAuditRegressionGuards() {
+	// 1. yt_tools_service: handleSaveYouTubeLinkToLibrary preserves existing title/channel when oEmbed fails
+	{
+		const mock = createChromeMock({
+			shinkuYtToolsEnabled: true,
+			shinkuLibrary: {
+				keepVid1234: {
+					id: "keepVid1234",
+					videoId: "keepVid1234",
+					title: "Existing Saved Title",
+					channel: "Existing Channel",
+					uploader: "Existing Channel",
+					currentTime: 77,
+					duration: 300,
+					updatedAt: 1000,
+				},
+			},
+		});
+		const origChrome = global.chrome;
+		const origFetch = global.fetch;
+		global.chrome = mock.chrome;
+		global.fetch = async () => {
+			throw new Error("oEmbed network failure");
+		};
+		try {
+			const svc = await import(pathToFileURL(path.join(ROOT, "background/yt_tools_service.js")).href);
+			const res = await svc.handleSaveYouTubeLinkToLibrary(
+				"https://www.youtube.com/watch?v=keepVid1234",
+				null
+			);
+			assert.deepStrictEqual(res, { success: true, videoId: "keepVid1234" });
+			const saved = mock.localData.shinkuLibrary.keepVid1234;
+			assert.strictEqual(saved.title, "Existing Saved Title", "oEmbed failure must preserve existing title");
+			assert.strictEqual(saved.channel, "Existing Channel", "oEmbed failure must preserve existing channel");
+			assert.strictEqual(saved.uploader, "Existing Channel", "oEmbed failure must preserve existing uploader");
+
+			// 2. yt_tools_service: handleYtLibraryMutation rejects op: "save" from non-YouTube tab sender.tab
+			const badSenderRes = await svc.handleYtLibraryMutation(
+				{
+					action: "shinku_yt_library_mutate",
+					op: "save",
+					videoId: "evilTab1234",
+					entry: { title: "Evil Tab Save" },
+				},
+				{ tab: { id: 99, url: "https://evil.example.com/page" } }
+			);
+			assert.strictEqual(badSenderRes.success, false, "Non-YouTube sender.tab must be rejected");
+			assert.strictEqual(
+				mock.localData.shinkuLibrary.evilTab1234,
+				undefined,
+				"Non-YouTube sender.tab must not write to shinkuLibrary"
+			);
+		} finally {
+			global.chrome = origChrome;
+			global.fetch = origFetch;
+		}
+	}
+
+	// 3. yt_content.js: isAdPlaying() blocks handleVideoEnded, flushVideoProgress, applyAutoPause, applyFastResume
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player" class="ad-showing">
+					<video class="html5-main-video"></video>
+					<div class="ytp-right-controls"></div>
+				</div>
+				<h1 class="ytd-watch-metadata"><yt-formatted-string>Main Video</yt-formatted-string></h1>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=adGuard1234", runScripts: "outside-only" }
+		);
+		const timeouts = [];
+		const origSetTimeout = dom.window.setTimeout.bind(dom.window);
+		const origClearTimeout = dom.window.clearTimeout.bind(dom.window);
+		dom.window.setTimeout = (fn, ms, ...args) => {
+			const id = origSetTimeout(fn, ms, ...args);
+			timeouts.push(id);
+			return id;
+		};
+		dom.window.requestAnimationFrame = () => 1;
+		dom.window.cancelAnimationFrame = () => {};
+
+		const postedMessages = [];
+		const origPostMessage = dom.window.postMessage.bind(dom.window);
+		dom.window.postMessage = (msg, targetOrigin) => {
+			postedMessages.push(msg);
+			return origPostMessage(msg, targetOrigin);
+		};
+
+		const player = dom.window.document.getElementById("movie_player");
+		const video = dom.window.document.querySelector("video.html5-main-video");
+		const seekCalls = [];
+		let pauseCalled = false;
+		let assignedUrl = null;
+		player.getVideoData = () => ({ video_id: "adGuard1234" });
+		player.seekTo = (t) => seekCalls.push(t);
+		player.pauseVideo = () => {
+			pauseCalled = true;
+		};
+		player.getPlayerState = () => 1;
+		player.setPlaybackQualityRange = () => {};
+		player.setPlaybackQuality = () => {};
+		Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+		Object.defineProperty(video, "duration", { configurable: true, get: () => 180 });
+		Object.defineProperty(video, "currentTime", { configurable: true, get: () => 30, set: () => {} });
+		Object.defineProperty(video, "paused", { configurable: true, get: () => false });
+
+		const locationProxy = new Proxy(
+			{},
+			{
+				get(_target, prop) {
+					if (prop === "assign") {
+						return (u) => {
+							assignedUrl = u;
+						};
+					}
+					const val = Reflect.get(dom.window.location, prop, dom.window.location);
+					return typeof val === "function" ? val.bind(dom.window.location) : val;
+				},
+			}
+		);
+		const windowProxy = new Proxy(dom.window, {
+			get(target, prop) {
+				if (prop === "location") return locationProxy;
+				if (prop === "window" || prop === "globalThis" || prop === "self") return windowProxy;
+				if (prop === "addEventListener") {
+					return (type, fn, opts) => {
+						if (type !== "message") return target.addEventListener(type, fn, opts);
+						return target.addEventListener(
+							type,
+							(ev) =>
+								fn.call(
+									windowProxy,
+									new Proxy(ev, {
+										get(t, p) {
+											if (p === "source") return windowProxy;
+											const v = Reflect.get(t, p, t);
+											return typeof v === "function" ? v.bind(t) : v;
+										},
+									})
+								),
+							opts
+						);
+					};
+				}
+				const val = Reflect.get(target, prop, target);
+				return typeof val === "function" ? val.bind(target) : val;
+			},
+			set(target, prop, value) {
+				return Reflect.set(target, prop, value, target);
+			},
+		});
+
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			const contentCtx = vm.createContext({
+				window: windowProxy,
+				globalThis: windowProxy,
+				self: windowProxy,
+				document: dom.window.document,
+				URL: dom.window.URL,
+				MutationObserver: dom.window.MutationObserver,
+				setTimeout: dom.window.setTimeout,
+				clearTimeout: dom.window.clearTimeout,
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+				console,
+			});
+			loadYtContentInContext(contentCtx);
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["video-player-settings"].pause = true;
+			settings["playlist-manager"]["auto-update-library"] = true;
+			settings["playlist-manager"]["auto-next"] = true;
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__Library",
+						data: {
+							adGuard1234: { id: "adGuard1234", videoId: "adGuard1234", currentTime: 65, updatedAt: 2000 },
+							nextVid9999: { id: "nextVid9999", videoId: "nextVid9999", currentTime: 0, updatedAt: 1000 },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			video.dispatchEvent(new dom.window.Event("loadedmetadata"));
+			video.dispatchEvent(new dom.window.Event("pause"));
+			video.dispatchEvent(new dom.window.Event("ended"));
+			dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+
+			assert.strictEqual(seekCalls.length, 0, "isAdPlaying must block applyFastResume");
+			assert.strictEqual(pauseCalled, false, "isAdPlaying must block applyAutoPause");
+			assert.strictEqual(assignedUrl, null, "isAdPlaying must block handleVideoEnded auto-next");
+			assert.strictEqual(
+				postedMessages.filter((m) => m.type === "SHINKU__saveToLibrary").length,
+				0,
+				"isAdPlaying must block flushVideoProgress / handleVideoEnded library saves"
+			);
+		} finally {
+			for (const id of timeouts) origClearTimeout(id);
+			dom.window.close();
+		}
+	}
+
+	// 4. yt_content.js: classifyFeedItem shelf safety, hover shield bookmark ignore,
+	//    isWatchedProgressHigh px vs %, strip-tracking-params external links, clean-clickbait-titles DOM & acronyms
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<ytd-rich-section-renderer id="mixed-section">
+					<span id="title">Recommended</span>
+					<a href="/shorts/oneShort123">Short</a>
+				</ytd-rich-section-renderer>
+				<ytd-rich-item-renderer id="px-progress-card">
+					<div class="ytThumbnailOverlayProgressBarHostWatchedProgressBarSegment" style="width: 120px;"></div>
+				</ytd-rich-item-renderer>
+				<ytd-rich-item-renderer id="pct-progress-card">
+					<div class="ytThumbnailOverlayProgressBarHostWatchedProgressBarSegment" style="width: 95%;"></div>
+				</ytd-rich-item-renderer>
+				<ytd-rich-item-renderer id="hover-card">
+					<ytd-thumbnail id="hover-thumb"><a href="/watch?v=hoverVid123"></a></ytd-thumbnail>
+				</ytd-rich-item-renderer>
+				<a id="ext-link" href="https://example.com/page?si=keepme&pp=keepme">External</a>
+				<a id="yt-link" href="https://www.youtube.com/watch?v=track123456&si=stripme&pp=stripme">YT</a>
+				<div id="video-title" class="title-with-child"><span>NASA AND CPU AMAZING!!</span><em id="child-badge">4K</em></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/", runScripts: "outside-only" }
+		);
+		dom.window.requestAnimationFrame = () => 1;
+		dom.window.cancelAnimationFrame = () => {};
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["frame-removal-settings"]["frame-removal"] = true;
+			settings["frame-removal-settings"]["shorts-removal"] = true;
+			settings["frame-removal-settings"]["watched-removal"] = true;
+			settings["thumbnail-title-settings"]["thumbnail-master"] = true;
+			settings["thumbnail-title-settings"]["hover-preview-guard"] = true;
+			settings["thumbnail-title-settings"]["strip-tracking-params"] = true;
+			settings["thumbnail-title-settings"]["clean-clickbait-titles"] = true;
+			settings["playlist-manager"]["playlist-manager"] = true;
+			settings["playlist-manager"]["thumbnail-bookmark-btn"] = true;
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			// Shelf safety: mixed ytd-rich-section-renderer with a single /shorts/ link must NOT be hidden
+			const mixedSection = dom.window.document.getElementById("mixed-section");
+			assert.strictEqual(
+				mixedSection.hasAttribute("data-shinku-hidden"),
+				false,
+				"classifyFeedItem must not hide a whole ytd-rich-section-renderer just for containing one Shorts link"
+			);
+
+			// isWatchedProgressHigh: ignores px widths, hides percentage >= 90%
+			assert.strictEqual(
+				dom.window.document.getElementById("px-progress-card").hasAttribute("data-shinku-hidden"),
+				false,
+				"isWatchedProgressHigh must ignore pixel widths like 120px"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("pct-progress-card").hasAttribute("data-shinku-hidden"),
+				true,
+				"isWatchedProgressHigh must match percentages like 95%"
+			);
+
+			// Hover shield ignores pointer events targeting .shinku-thumb-bookmark-btn
+			const bmBtn = dom.window.document.querySelector("#hover-thumb .shinku-thumb-bookmark-btn");
+			assert.ok(bmBtn, "Thumbnail bookmark button should be attached");
+			const hoverEv = new dom.window.MouseEvent("mouseover", { bubbles: true, cancelable: true });
+			bmBtn.dispatchEvent(hoverEv);
+			assert.strictEqual(
+				hoverEv.defaultPrevented,
+				false,
+				"Hover shield must ignore pointer events targeting .shinku-thumb-bookmark-btn"
+			);
+
+			// strip-tracking-params must NOT strip si=/pp= from non-YouTube external links
+			assert.strictEqual(
+				dom.window.document.getElementById("ext-link").getAttribute("href"),
+				"https://example.com/page?si=keepme&pp=keepme",
+				"strip-tracking-params must preserve si=/pp= on non-YouTube links"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("yt-link").getAttribute("href"),
+				"https://www.youtube.com/watch?v=track123456",
+				"strip-tracking-params must strip si=/pp= on YouTube links"
+			);
+
+			// clean-clickbait-titles preserves child elements and acronyms (NASA, CPU)
+			const childBadge = dom.window.document.getElementById("child-badge");
+			assert.ok(childBadge, "clean-clickbait-titles must preserve child elements");
+			assert.strictEqual(childBadge.textContent, "4K");
+			const cleanedText = dom.window.document.querySelector("#video-title span").textContent;
+			assert.ok(cleanedText.includes("NASA"), `NASA acronym must be preserved, got: ${cleanedText}`);
+			assert.ok(cleanedText.includes("CPU"), `CPU acronym must be preserved, got: ${cleanedText}`);
+			assert.ok(cleanedText.includes("Amazing!"), `Clickbait caps/bangs cleaned, got: ${cleanedText}`);
+		} finally {
+			dom.window.close();
+		}
+	}
+}
+
+async function main() {
+	await testYtContentGuardsAndSchema();
+	await testYtFeedFilterAndHoverGuard();
+	await testYtExtendedSettingsFeatures();
+	await testYtAuditBugFixes();
+	await testYtLiveChatFullContainerRemoval();
+	await testYtAuditRegressionGuards();
+	console.log("test_yt_tools_content passed!");
+}
+
+main().catch((err) => {
+	console.error(err);
+	process.exit(1);
+});
