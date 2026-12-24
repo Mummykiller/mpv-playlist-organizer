@@ -27,8 +27,38 @@ DEFAULT_SOURCE_DIR = ROOT_DIR / "yt-tools-standalone"
 
 YT_TOOL_FILES = (
 	"yt_defaults.js",
+	"yt_diag.js",
+	"yt_bridge_data.js",
+	"yt_bridge_transport.js",
 	"yt_bridge.js",
+	"yt_core.js",
+	"yt_shadow_resume.js",
+	"yt_player.js",
+	"yt_feed_filter.js",
+	"yt_hover_guard.js",
+	"yt_thumbnails.js",
+	"yt_subscriptions.js",
 	"yt_content.js",
+)
+
+POPUP_YT_FILES = (
+	"popup_youtube.js",
+	"diagnostic_log_ui.js",
+	"youtube_helpers.js",
+	"youtube_library.js",
+	"youtube_channels.js",
+	"youtube_shadow_resume.js",
+	"youtube_settings.js",
+)
+
+YT_SERVICE_SUBMODULES = (
+	"common.js",
+	"action_icon.js",
+	"registration.js",
+	"library.js",
+	"channels.js",
+	"shadow_resume.js",
+	"diagnostics.js",
 )
 
 ICON_FILES = (
@@ -39,10 +69,9 @@ ICON_FILES = (
 )
 
 REQUIRED_FILES = (
-	"yt-tools/yt_defaults.js",
-	"yt-tools/yt_bridge.js",
-	"yt-tools/yt_content.js",
-	"popup/popup_youtube.js",
+	*(f"yt-tools/{name}" for name in YT_TOOL_FILES),
+	*(f"popup/{name}" for name in POPUP_YT_FILES),
+	*(f"background/yt_tools/{name}" for name in YT_SERVICE_SUBMODULES),
 	"background/yt_tools_service.js",
 )
 
@@ -283,10 +312,16 @@ def port_to_main(source_dir: Path, root_dir: Path = ROOT_DIR, dry_run: bool = Fa
 		if src_icon.is_file():
 			record_copy_bytes(src_icon, root_dir / "yt-tools" / "icons" / icon)
 
-	# 3. Port popup/popup_youtube.js
-	record_copy_bytes(source_dir / "popup" / "popup_youtube.js", root_dir / "popup" / "popup_youtube.js")
+	# 3. Port popup/popup_youtube.js and popup/youtube_*.js
+	for filename in POPUP_YT_FILES:
+		record_copy_bytes(source_dir / "popup" / filename, root_dir / "popup" / filename)
 
-	# 4. Port & adapt background/yt_tools_service.js
+	# 4. Port background/yt_tools/*.js submodules & adapt background/yt_tools_service.js
+	for filename in YT_SERVICE_SUBMODULES:
+		record_copy_bytes(
+			source_dir / "background" / "yt_tools" / filename,
+			root_dir / "background" / "yt_tools" / filename,
+		)
 	service_src = (source_dir / "background" / "yt_tools_service.js").read_text(encoding="utf-8")
 	record_write_text(
 		root_dir / "background" / "yt_tools_service.js",

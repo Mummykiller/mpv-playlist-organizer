@@ -37,7 +37,7 @@ CONTROL_ACTIONS = frozenset({
     "get_playback_status",
     "is_mpv_running",
     "log_event",
-    "log_browser_error",
+    "log_browser_error", "save_browser_diagnostics",
     "cancel_task",
 })
 

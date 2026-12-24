@@ -27,8 +27,38 @@ DEFAULT_OUT_DIR = ROOT_DIR / "yt-tools-standalone"
 
 YT_TOOL_FILES = (
 	"yt_defaults.js",
+	"yt_diag.js",
+	"yt_bridge_data.js",
+	"yt_bridge_transport.js",
 	"yt_bridge.js",
+	"yt_core.js",
+	"yt_shadow_resume.js",
+	"yt_player.js",
+	"yt_feed_filter.js",
+	"yt_hover_guard.js",
+	"yt_thumbnails.js",
+	"yt_subscriptions.js",
 	"yt_content.js",
+)
+
+POPUP_YT_FILES = (
+	"popup_youtube.js",
+	"diagnostic_log_ui.js",
+	"youtube_helpers.js",
+	"youtube_library.js",
+	"youtube_channels.js",
+	"youtube_shadow_resume.js",
+	"youtube_settings.js",
+)
+
+YT_SERVICE_SUBMODULES = (
+	"common.js",
+	"action_icon.js",
+	"registration.js",
+	"library.js",
+	"channels.js",
+	"shadow_resume.js",
+	"diagnostics.js",
 )
 
 ICON_FILES = (
@@ -75,8 +105,17 @@ STANDALONE_BACKGROUND_JS = """import {
 	handleShadowResumeMutation,
 	handleChannelRuleMutation,
 	handleSyncYouTubeSubscriptions,
+	handleDiagnosticLogMessage,
+	recordDiagnostic,
 	YT_LIBRARY_MENU_ID,
 } from "./background/yt_tools_service.js";
+
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+	self.addEventListener("unhandledrejection", (event) => {
+		const r = event?.reason;
+		recordDiagnostic({ level: "error", context: "yt_background", area: "unhandledrejection", message: r?.message || String(r || "Unhandled rejection"), stackSnippet: r?.stack || "" }).catch(() => {});
+	});
+}
 
 let _menuSyncQueue = Promise.resolve();
 
@@ -179,6 +218,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
 	if (request.action === "shinku_yt_sync_subscriptions") {
 		handleSyncYouTubeSubscriptions(sender)
+			.then((res) => sendResponse(res))
+			.catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+		return true;
+	}
+
+	if (request.action === "shinku_diag_record" || request.action === "shinku_diag_get" || request.action === "shinku_diag_clear") {
+		handleDiagnosticLogMessage(request, sender)
 			.then((res) => sendResponse(res))
 			.catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
 		return true;
@@ -309,6 +355,14 @@ function showStatus(text, isError = false) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+	window.addEventListener("error", (ev) => {
+		const err = ev?.error;
+		chrome.runtime.sendMessage({ action: "shinku_diag_record", entry: { level: "error", context: "yt_popup", area: "uncaught", message: err?.message || ev?.message || "Uncaught error", stackSnippet: err?.stack || "", urlPath: "ext:/popup.html" } }).catch(() => {});
+	});
+	window.addEventListener("unhandledrejection", (ev) => {
+		const r = ev?.reason;
+		chrome.runtime.sendMessage({ action: "shinku_diag_record", entry: { level: "error", context: "yt_popup", area: "unhandledrejection", message: r?.message || String(r || "Unhandled rejection"), stackSnippet: r?.stack || "", urlPath: "ext:/popup.html" } }).catch(() => {});
+	});
 	const manager = createYouTubeToolsManager({ showStatus });
 	manager.initialize().catch((err) => {
 		console.error("[Shinku YT Tools] Popup initialization failed:", err);
@@ -526,7 +580,7 @@ def export_standalone(out_dir: Path, make_zip: bool = False, force: bool = False
 		shutil.rmtree(out_dir)
 
 	(out_dir / "yt-tools").mkdir(parents=True, exist_ok=True)
-	(out_dir / "background").mkdir(parents=True, exist_ok=True)
+	(out_dir / "background" / "yt_tools").mkdir(parents=True, exist_ok=True)
 	(out_dir / "popup").mkdir(parents=True, exist_ok=True)
 	(out_dir / "images").mkdir(parents=True, exist_ok=True)
 
@@ -534,10 +588,16 @@ def export_standalone(out_dir: Path, make_zip: bool = False, force: bool = False
 	for filename in YT_TOOL_FILES:
 		shutil.copy2(YT_TOOLS_DIR / filename, out_dir / "yt-tools" / filename)
 
-	# 2. Copy popup controller
-	shutil.copy2(ROOT_DIR / "popup" / "popup_youtube.js", out_dir / "popup" / "popup_youtube.js")
+	# 2. Copy popup controller and sub-modules
+	for filename in POPUP_YT_FILES:
+		shutil.copy2(ROOT_DIR / "popup" / filename, out_dir / "popup" / filename)
 
-	# 3. Copy & adapt background/yt_tools_service.js (drop main-repo SystemLogger dependency & update icon paths/title)
+	# 3. Copy background/yt_tools/*.js submodules and adapt background/yt_tools_service.js
+	for filename in YT_SERVICE_SUBMODULES:
+		shutil.copy2(
+			ROOT_DIR / "background" / "yt_tools" / filename,
+			out_dir / "background" / "yt_tools" / filename,
+		)
 	service_src = (ROOT_DIR / "background" / "yt_tools_service.js").read_text(encoding="utf-8")
 	(out_dir / "background" / "yt_tools_service.js").write_text(
 		adapt_service_for_standalone(service_src),

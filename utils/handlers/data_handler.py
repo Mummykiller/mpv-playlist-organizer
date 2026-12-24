@@ -55,6 +55,39 @@ class DataHandler(BaseHandler):
         browser_logger.error(formatted)
         return native_link.success()
 
+    @command('save_browser_diagnostics')
+    def handle_save_browser_diagnostics(self, request: native_link.DataSyncRequest):
+        snapshot = request.data
+        if not isinstance(snapshot, dict):
+            return native_link.failure("Invalid browser diagnostics payload.")
+        try:
+            raw_json = json.dumps(snapshot, ensure_ascii=False, default=str)
+            if len(raw_json.encode('utf-8')) > MAX_JS_DIAGNOSTICS_BYTES:
+                return native_link.failure("Browser diagnostics snapshot exceeds size limit.")
+            masked_json = security.mask_path(raw_json, self.ctx.data_dir, self.ctx.script_dir)
+            target_path = os.path.join(self.ctx.data_dir, "browser_diagnostics.json")
+            tmp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp_path, flags, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(masked_json)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError as rm_err:
+                    logging.debug(f"[PY][Diag] Cleanup of temp diagnostics snapshot failed: {rm_err}")
+                raise
+            os.replace(tmp_path, target_path)
+            return native_link.success()
+        except Exception as exc:
+            logging.debug(f"[PY][Diag] Failed to persist browser diagnostics snapshot: {exc}")
+            return native_link.failure("Failed to save browser diagnostics snapshot.")
+
     @command('get_unified_diagnostics')
     def handle_get_unified_diagnostics(self, request: native_link.DataSyncRequest):
         # Safely flush active log handlers without tearing down QueueListener/root.handlers

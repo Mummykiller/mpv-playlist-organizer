@@ -312,6 +312,17 @@ const ACTION_SCHEMAS = {
         "message",
         "context",
         "stack"
+    ],
+    "save_browser_diagnostics": [
+        "folder_id",
+        "data",
+        "is_incremental",
+        "filename",
+        "subfolder",
+        "custom_names",
+        "preferences",
+        "shard",
+        "task_id"
     ]
 };
 

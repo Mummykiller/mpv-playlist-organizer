@@ -12,6 +12,7 @@ try:
 except ImportError:  # pragma: no cover
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[import-not-found,no-redef]
 
+import browser_diagnostics
 import bug_store
 import tools_impl
 
@@ -43,7 +44,15 @@ def inspect_runtime(
     socket_path: str | None = None,
     property_name: str | None = None,
 ) -> str:
-    """Read-only runtime diagnostics: target='logs'|'state'|'registration'|'ipc'."""
+    """Read-only runtime diagnostics: target='logs'|'state'|'registration'|'ipc'|'browser_diagnostics'."""
+    if target == "browser_diagnostics":
+        return tools_impl.compact_json(
+            browser_diagnostics.inspect_browser_diagnostics(
+                lines=lines,
+                grep=grep,
+                level=level,
+            )
+        )
     return tools_impl.compact_json(
         tools_impl.inspect_runtime(
             target=target,

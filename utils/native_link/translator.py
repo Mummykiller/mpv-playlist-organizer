@@ -48,6 +48,7 @@ ACTION_MAP: Dict[str, Type[BaseRequest]] = {
     # Logging
     'log_event': LogRequest,
     'log_browser_error': LogBrowserErrorRequest,
+    'save_browser_diagnostics': DataSyncRequest,
 }
 
 import re

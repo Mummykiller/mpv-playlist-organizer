@@ -1,6 +1,9 @@
 // popup/settings_diagnostics.js
 // Extracted dependency status rendering, section reload, and diagnostics reporting for OptionsManager.
 
+import { logger } from "../utils/SystemLogger.module.js";
+import { mountDiagnosticsCard, wirePopupLoggerDiagnosticSink } from "./diagnostic_log_ui.js";
+
 export function renderDependencyStatus(status) {
 	if (!status) return;
 
@@ -114,6 +117,8 @@ export async function handleSectionReload(ctx, btn) {
 }
 
 export function bindDiagnosticsListeners(ctx) {
+	wirePopupLoggerDiagnosticSink(logger);
+
 	const reloadBtns = document.querySelectorAll(".section-reload-btn");
 	reloadBtns.forEach((btn) => {
 		btn.addEventListener("click", (e) => {
@@ -132,6 +137,13 @@ export function bindDiagnosticsListeners(ctx) {
 
 	const copyDiagBtn = document.getElementById("btn-copy-diagnostics");
 	if (copyDiagBtn) {
+		const diagParent = copyDiagBtn.closest(".control-group")?.parentElement;
+		if (diagParent) {
+			mountDiagnosticsCard(diagParent, {
+				showStatus: (msg, isError) => ctx.showStatus(msg, isError),
+				idPrefix: "mpv-browser-diag",
+			});
+		}
 		copyDiagBtn.addEventListener("click", async () => {
 			if (copyDiagBtn.disabled) return;
 			copyDiagBtn.disabled = true;

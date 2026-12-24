@@ -5,6 +5,10 @@ import {
 	flushPendingSync,
 } from "./background/core_services.js";
 import {
+	initBackgroundDiagnostics, handleLogBrowserError, handleGetUnifiedDiagnostics,
+	handleDiagRecord, handleDiagGet, handleDiagClear,
+} from "./background/diagnostic_log_service.js";
+import {
 	syncYtToolsRegistration,
 	setYtToolsEnabled,
 	handleSaveYouTubeLinkToLibrary,
@@ -36,6 +40,7 @@ import * as playlistManager from "./utils/playlistManager.js";
 import { isSafeWebUrl } from "./utils/security.module.js";
 
 setLogBroadcaster(broadcastLog);
+initBackgroundDiagnostics();
 
 // --- Shared State ---
 let nativeHostStatus = { status: "unknown", lastCheck: 0, info: null };
@@ -322,24 +327,10 @@ self.addEventListener("unhandledrejection", (event) => {
 
 // --- Main Message Listener ---
 const actionHandlers = {
-	log_browser_error: async (request) => {
-		const MAX_LOG_LEN = 4096;
-		const context = String(request.context || "Browser").slice(0, 256);
-		const rawMessage = request.message || request.error || "Unknown error";
-		const message = String(rawMessage).slice(0, MAX_LOG_LEN);
-		const stack = String(request.stack || "").slice(0, MAX_LOG_LEN);
-		logger.error(`[${context}] ${message}`, { persist: false, stack });
-		try {
-			await nativeLink.call("log_browser_error", {
-				context,
-				message,
-				stack,
-			});
-		} catch (e) {
-			logger.debug(`[Background] Failed to forward browser error to native host: ${e.message}`);
-		}
-		return { success: true };
-	},
+	log_browser_error: handleLogBrowserError,
+	shinku_diag_record: handleDiagRecord,
+	shinku_diag_get: handleDiagGet,
+	shinku_diag_clear: handleDiagClear,
 	get_extension_styles: async () => {
 		try {
 			const [shared, content] = await Promise.all([
@@ -465,13 +456,7 @@ const actionHandlers = {
 	user_confirmed_ytdlp_update:
 		dependency_anilist_handlers.handleUserConfirmedYtdlpUpdate,
 	manual_ytdlp_update: dependency_anilist_handlers.handleManualYtdlpUpdate,
-	get_unified_diagnostics: async () => {
-		const jsDiagnostics = logger.getDiagnostics();
-		const response = await nativeLink.call("get_unified_diagnostics", {
-			data: jsDiagnostics,
-		});
-		return response;
-	},
+	get_unified_diagnostics: handleGetUnifiedDiagnostics,
 	get_yt_tools_enabled: async () => {
 		const { shinkuYtToolsEnabled } = await chrome.storage.local.get("shinkuYtToolsEnabled");
 		return { success: true, enabled: Boolean(shinkuYtToolsEnabled) };
@@ -499,8 +484,7 @@ const POPUP_ONLY_ADMIN_ACTIONS = new Set([
 	"open_export_folder",
 	"manual_ytdlp_update",
 	"force_refresh_dependencies",
-	"set_yt_tools_enabled",
-	"shinku_yt_sync_subscriptions",
+	"set_yt_tools_enabled", "shinku_yt_sync_subscriptions", "shinku_diag_get", "shinku_diag_clear",
 ]);
 
 // Centralized Python Log Listener

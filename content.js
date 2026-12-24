@@ -87,6 +87,21 @@ if (!window.__mpvErrorHandlersAttached) {
 				});
 			});
 		}
+		if (MPV.logger && typeof MPV.logger.setDiagnosticSink === "function" && !MPV.logger.diagnosticSink) {
+			MPV.logger.setDiagnosticSink((entry) => {
+				safeSendMessage({
+					action: "shinku_diag_record",
+					entry: {
+						level: entry.level,
+						context: "content",
+						area: entry.context || "content_script",
+						message: entry.message,
+						stackSnippet: entry.stack || "",
+						urlPath: `${window.location?.hostname || ""}${window.location?.pathname || ""}`
+					}
+				});
+			});
+		}
 
 		if (!MPV.MpvController) {
 			console.error("[MPV] Critical Error: MpvController class not found.");

@@ -45,8 +45,10 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 			// Context Management
 			this.activeContext = null;
 
-			// Re-entrancy Guard for log_event
+			// Re-entrancy Guard for log_event and diagnostic sink
 			this.isPersisting = false;
+			this.diagnosticSink = null;
+			this._inDiagnosticSink = false;
 		}
 
 		get logCounts() {
@@ -121,6 +123,14 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 		}
 
 		/**
+		 * Injects a local sink for aggregated warnings/errors (never throws or recurses).
+		 * @param {Function|null} sinkFn
+		 */
+		setDiagnosticSink(sinkFn) {
+			this.diagnosticSink = typeof sinkFn === "function" ? sinkFn : null;
+		}
+
+		/**
 		 * Runs a function with a specific request ID context.
 		 * @param {string} requestId 
 		 * @param {Function} fn 
@@ -162,14 +172,24 @@ window.MPV_INTERNAL = window.MPV_INTERNAL || {};
 				case LogLevel.FATAL: console.error(...consoleArgs); break;
 			}
 
-			// 2. Diagnostics Collection (Errors only)
+			// 2. Diagnostics Collection (Warnings and Errors)
+			const stack = meta.stack || meta.data?.stack || (message instanceof Error ? message.stack : "") || "";
 			if (level >= LogLevel.WARN) {
 				this._addDiagnostic(levelName, msgText, contextId);
+				if (this.diagnosticSink && !this._inDiagnosticSink && meta.aggregate !== false) {
+					this._inDiagnosticSink = true;
+					try {
+						this.diagnosticSink({ level: levelName, message: msgText, context: contextId || "JS_CORE", stack });
+					} catch (_sinkErr) {
+						void _sinkErr;
+					} finally {
+						this._inDiagnosticSink = false;
+					}
+				}
 			}
 
 			// 3. Persistence (Remote Logging)
 			if (meta.persist !== false && (meta.persist || level >= LogLevel.ERROR)) {
-				const stack = meta.stack || meta.data?.stack || (message instanceof Error ? message.stack : "") || "";
 				this._persist(levelName, formattedMsg, contextId, stack, msgText);
 			}
 		}

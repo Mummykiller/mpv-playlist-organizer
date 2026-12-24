@@ -119,7 +119,7 @@ function connectToNativeHost() {
 			}
 
 			console.error("Native host disconnected:", lastError);
-			logger.error(`Native host disconnected: ${friendlyError}`, { persist: false });
+			logger.error(`Native host disconnected: ${friendlyError}`, { persist: false, aggregate: false });
 			
 			emitLog({
 				text: `[Background]: Fatal Connection Error: ${friendlyError}`,
@@ -362,8 +362,12 @@ export async function callNativeHost(message, shouldThrow = false) {
 		const errorMessage = `Native Host Error (${message.action}): ${error.message}`;
 		console.error(errorMessage);
 		
-		// Avoid infinite loops if the logger itself triggers this
-		if (message.action !== "log_event") {
+		// Avoid infinite loops if the logger or diagnostic snapshot flush itself triggers this
+		if (
+			message.action !== "log_event" &&
+			message.action !== "log_browser_error" &&
+			message.action !== "save_browser_diagnostics"
+		) {
 			logger.error(errorMessage, { persist: false, requestId: message.request_id });
 			emitLog({ text: `[Background]: ${errorMessage}`, type: "error" });
 		}
