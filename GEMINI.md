@@ -16,6 +16,7 @@ Before undertaking work in specific architectural domains, read the correspondin
 - **Site Compatibility & Scraping**: [.gemini/skills/site-compatibility-and-scraping/SKILL.md](.gemini/skills/site-compatibility-and-scraping/SKILL.md)
 - **Playlist Operations & Reordering**: [.gemini/skills/playlist-operations-and-reordering/SKILL.md](.gemini/skills/playlist-operations-and-reordering/SKILL.md)
 - **YouTube Tools Sub-Extension**: [.gemini/skills/youtube-tools-subextension/SKILL.md](.gemini/skills/youtube-tools-subextension/SKILL.md)
+- **Skill Drift Sync**: [.gemini/skills/skill-drift-sync/SKILL.md](.gemini/skills/skill-drift-sync/SKILL.md)
 
 ## Audit-Driven Review Checklist
 Before finishing code changes, verify against these recurring failure classes:
