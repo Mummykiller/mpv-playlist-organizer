@@ -133,7 +133,7 @@ async function testYtDefaults() {
 		assert.ok(Array.isArray(win.SHINKU_YT_QUALITIES) && win.SHINKU_YT_QUALITIES.length > 0);
 		assert.ok(Array.isArray(win.SHINKU_YT_SPEEDS) && win.SHINKU_YT_SPEEDS.length > 0);
 		assert.ok(Array.isArray(win.SHINKU_YT_CODECS) && win.SHINKU_YT_CODECS.length > 0);
-		assert.ok(Array.isArray(win.SHINKU_YT_UI_SCHEMA) && win.SHINKU_YT_UI_SCHEMA.length === 5);
+		assert.ok(Array.isArray(win.SHINKU_YT_UI_SCHEMA) && win.SHINKU_YT_UI_SCHEMA.length === 6);
 	} finally {
 		dom.window.close();
 	}
@@ -4037,6 +4037,3466 @@ async function testYtRound3AuditRegressions() {
 	}
 }
 
+async function testYtChannelFilterProofingAndSubscriptionSync() {
+	// 1. Per-channel filter-proofing & hot-reload restore in yt_content.js
+	{
+		const html = `<!DOCTYPE html><html><body>
+			<ytd-rich-item-renderer id="card-a-live">
+				<ytd-channel-name><a href="/@ChannelAlpha">Channel Alpha</a></ytd-channel-name>
+				<div overlay-style="LIVE"></div>
+			</ytd-rich-item-renderer>
+			<ytd-rich-item-renderer id="card-a-streamed">
+				<ytd-channel-name><a href="/@ChannelAlpha">Channel Alpha</a></ytd-channel-name>
+				<div id="metadata-line"><span>10K views</span><span>Streamed 2 days ago</span></div>
+			</ytd-rich-item-renderer>
+			<ytd-rich-item-renderer id="card-a-shorts">
+				<ytd-channel-name><a href="/@ChannelAlpha">Channel Alpha</a></ytd-channel-name>
+				<a href="/shorts/abc123">Short</a>
+			</ytd-rich-item-renderer>
+			<ytd-rich-item-renderer id="card-b-shorts">
+				<a id="avatar-link" href="/channel/UC1234567890abcdef" title="Channel Beta"></a>
+				<a href="/shorts/def456">Short</a>
+			</ytd-rich-item-renderer>
+			<ytd-rich-item-renderer id="card-c-live">
+				<ytd-channel-name><a href="/@ChannelGamma">Channel Gamma</a></ytd-channel-name>
+				<div overlay-style="LIVE"></div>
+			</ytd-rich-item-renderer>
+		</body></html>`;
+		const dom = new JSDOM(html, {
+			url: "https://www.youtube.com/feed/subscriptions",
+			runScripts: "outside-only",
+		});
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["frame-removal-settings"]["frame-removal"] = true;
+			settings["frame-removal-settings"]["live-removal"] = true;
+			settings["frame-removal-settings"]["streamed-removal"] = true;
+			settings["frame-removal-settings"]["shorts-removal"] = true;
+
+			const rules = {
+				"@channelalpha": {
+					key: "@channelalpha",
+					handle: "@channelalpha",
+					name: "Channel Alpha",
+					exemptFilters: ["live", "streamed"],
+				},
+				UC1234567890abcdef: {
+					key: "UC1234567890abcdef",
+					channelId: "UC1234567890abcdef",
+					name: "Channel Beta",
+					exemptFilters: ["all"],
+				},
+			};
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__channelFilterRules", data: rules },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			const cardALive = dom.window.document.getElementById("card-a-live");
+			const cardAStreamed = dom.window.document.getElementById("card-a-streamed");
+			const cardAShorts = dom.window.document.getElementById("card-a-shorts");
+			const cardBShorts = dom.window.document.getElementById("card-b-shorts");
+			const cardCLive = dom.window.document.getElementById("card-c-live");
+
+			assert.strictEqual(cardALive.hasAttribute("data-shinku-hidden"), false, "Alpha live should be filter-proofed");
+			assert.strictEqual(cardAStreamed.hasAttribute("data-shinku-hidden"), false, "Alpha streamed should be filter-proofed");
+			assert.strictEqual(cardAShorts.getAttribute("data-shinku-hidden"), "shorts", "Alpha shorts should still be hidden");
+			assert.strictEqual(cardBShorts.hasAttribute("data-shinku-hidden"), false, "Beta (all) shorts should be filter-proofed");
+			assert.strictEqual(cardCLive.getAttribute("data-shinku-hidden"), "live", "Gamma live should be hidden");
+
+			// Hot-reload rules: add Gamma, remove Alpha
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__updateChannelFilterRules",
+						data: {
+							"@channelgamma": {
+								key: "@channelgamma",
+								handle: "@channelgamma",
+								name: "Channel Gamma",
+								exemptFilters: ["live"],
+							},
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			assert.strictEqual(cardCLive.hasAttribute("data-shinku-hidden"), false, "Gamma live should be restored on rule add");
+			assert.strictEqual(cardALive.getAttribute("data-shinku-hidden"), "live", "Alpha live should be hidden on rule remove");
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 2. Subscription scraping via /feed/channels in yt_content.js
+	{
+		const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {
+			url: "https://www.youtube.com/",
+			runScripts: "outside-only",
+		});
+		try {
+			const fakeInitialData = {
+				contents: {
+					items: [
+						{
+							channelRenderer: {
+								channelId: "UC999888777666555",
+								title: { simpleText: "Tech Streamer" },
+								navigationEndpoint: {
+									browseEndpoint: { canonicalBaseUrl: "/@TechStreamer" },
+								},
+								thumbnail: {
+									thumbnails: [{ url: "//yt3.ggpht.com/avatar1.jpg" }],
+								},
+							},
+						},
+					],
+				},
+			};
+			dom.window.fetch = async (url) => {
+				if (String(url).includes("/feed/channels")) {
+					return {
+						ok: true,
+						text: async () =>
+							`<script>var ytInitialData = ${JSON.stringify(fakeInitialData)};</script>`,
+					};
+				}
+				return { ok: false, text: async () => "" };
+			};
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__scrapeSubscriptions", data: { syncRequestId: "sync_1" } },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			await new Promise((r) => setTimeout(r, 30));
+			const reply = posted.find((m) => m && m.type === "SHINKU__subscriptionsScraped");
+			assert.ok(reply, "Expected SHINKU__subscriptionsScraped reply");
+			assert.strictEqual(reply.data.syncRequestId, "sync_1");
+			assert.strictEqual(reply.data.success, true);
+			assert.strictEqual(reply.data.channels.length, 1);
+			assert.strictEqual(reply.data.channels[0].channelId, "UC999888777666555");
+			assert.strictEqual(reply.data.channels[0].handle, "@techstreamer");
+			assert.strictEqual(reply.data.channels[0].name, "Tech Streamer");
+			assert.strictEqual(reply.data.channels[0].avatar, "https://yt3.ggpht.com/avatar1.jpg");
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 3. Service sanitization & popup-only enforcement
+	{
+		const svc = await import("../../background/yt_tools_service.js");
+		const tabRes = await svc.handleSyncYouTubeSubscriptions({ tab: { id: 99 } });
+		assert.strictEqual(tabRes.success, false, "Tab caller must be rejected from syncing subscriptions");
+
+		const sanitizedSubs = svc.sanitizeSubscribedChannels([
+			{
+				channelId: "UC111222333444555",
+				handle: "@GoodChannel",
+				name: "Good Channel",
+				avatar: "https://yt3.ggpht.com/ok.jpg",
+			},
+			{
+				channelId: "UC555444333222111",
+				handle: "@EvilAvatar",
+				name: "Evil Avatar",
+				avatar: "https://evil.example/xss.png",
+			},
+			{ key: "__proto__", channelId: "__proto__", name: "" },
+		]);
+		assert.strictEqual(sanitizedSubs.length, 2);
+		assert.strictEqual(sanitizedSubs[0].avatar, "https://yt3.ggpht.com/ok.jpg");
+		assert.strictEqual(sanitizedSubs[1].avatar, "", "Untrusted avatar host must be stripped");
+
+		const sanitizedRules = svc.sanitizeChannelFilterRules({
+			"@good": {
+				key: "@good",
+				handle: "@good",
+				name: "Good",
+				exemptFilters: ["live", "invalid-cat", "streamed"],
+			},
+			__proto__: { exemptFilters: ["all"] },
+		});
+		assert.deepStrictEqual(Object.keys(sanitizedRules), ["@good"]);
+		assert.deepStrictEqual(sanitizedRules["@good"].exemptFilters, ["live", "streamed"]);
+	}
+
+	// 4. Popup Channels tab UI (manual add + per-channel filter chips + XSS safety)
+	{
+		const popupHtml = fs.readFileSync(path.join(ROOT, "popup.html"), "utf8");
+		const dom = new JSDOM(popupHtml, { url: "chrome-extension://test/popup.html" });
+		const prevDoc = globalThis.document;
+		const prevWin = globalThis.window;
+		const prevChrome = globalThis.chrome;
+		const prevDefaults = globalThis.SHINKU_YT_DEFAULTS;
+		const prevSchema = globalThis.SHINKU_YT_UI_SCHEMA;
+		const prevCats = globalThis.SHINKU_YT_CHANNEL_FILTER_CATEGORIES;
+		try {
+			globalThis.document = dom.window.document;
+			globalThis.window = dom.window;
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuSubscribedChannels: {
+					syncedAt: Date.now(),
+					channels: [
+						{
+							key: "UCabc1234567890",
+							channelId: "UCabc1234567890",
+							handle: "@streamerx",
+							name: "<img src=x onerror=alert(1)> Streamer X",
+							avatar: "",
+						},
+					],
+				},
+			});
+			globalThis.chrome = mock.chrome;
+
+			const defaultsSrc = fs.readFileSync(path.join(ROOT, "yt-tools/yt_defaults.js"), "utf8");
+			new Function(defaultsSrc)();
+
+			const { createYouTubeToolsManager } = await import("../../popup/popup_youtube.js");
+			const manager = createYouTubeToolsManager({});
+			await manager.initialize();
+
+			manager.switchSubview("channels", { persist: false });
+			assert.strictEqual(
+				dom.window.document.getElementById("yt-tools-channels-panel").style.display,
+				"flex",
+				"Channels panel should be visible"
+			);
+
+			const channelNameEl = dom.window.document.querySelector(".yt-channel-name");
+			assert.ok(channelNameEl, "Synced subscription should render");
+			assert.strictEqual(
+				channelNameEl.querySelector("img"),
+				null,
+				"Channel name must render as textContent (XSS-safe)"
+			);
+
+			// Manual add @myfav
+			const manualInput = dom.window.document.getElementById("yt-channel-manual-input");
+			const manualBtn = dom.window.document.getElementById("yt-channel-manual-add-btn");
+			manualInput.value = "@MyFav";
+			manualBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+
+			assert.ok(
+				mock.localData.shinkuChannelFilterRules?.["@myfav"],
+				"Manual add should persist @myfav rule"
+			);
+			assert.deepStrictEqual(
+				mock.localData.shinkuChannelFilterRules["@myfav"].exemptFilters,
+				["all"]
+			);
+
+			// Click Live chip (switches from All -> ["live"]), then Streamed -> ["live", "streamed"]
+			const chips = Array.from(dom.window.document.querySelectorAll(".yt-channel-chip"));
+			const liveChip = chips.find((c) => c.textContent === "Live");
+			assert.ok(liveChip, "Live chip should render on protected channel");
+			liveChip.click();
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepStrictEqual(
+				mock.localData.shinkuChannelFilterRules["@myfav"].exemptFilters,
+				["live"]
+			);
+
+			const chipsAfter = Array.from(dom.window.document.querySelectorAll(".yt-channel-chip"));
+			const streamedChip = chipsAfter.find((c) => c.textContent === "Streamed");
+			streamedChip.click();
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepStrictEqual(
+				mock.localData.shinkuChannelFilterRules["@myfav"].exemptFilters,
+				["live", "streamed"]
+			);
+
+			// Verify undefined response from background surfaces explicit diagnostic
+			const statuses = [];
+			mock.chrome.runtime.sendMessage = async () => undefined;
+			const manager2 = createYouTubeToolsManager({
+				showStatus: (msg, isErr) => statuses.push({ msg, isErr }),
+			});
+			await manager2.initialize();
+			const syncBtn = dom.window.document.getElementById("yt-sync-subs-btn");
+			syncBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+			assert.ok(
+				statuses.some((s) => s.isErr && /no response from background/i.test(s.msg)),
+				`Expected explicit no-response diagnostic, got: ${JSON.stringify(statuses)}`
+			);
+		} finally {
+			globalThis.document = prevDoc;
+			globalThis.window = prevWin;
+			globalThis.chrome = prevChrome;
+			globalThis.SHINKU_YT_DEFAULTS = prevDefaults;
+			globalThis.SHINKU_YT_UI_SCHEMA = prevSchema;
+			globalThis.SHINKU_YT_CHANNEL_FILTER_CATEGORIES = prevCats;
+			dom.window.close();
+		}
+	}
+
+	// 5. Direct service-worker fallback & stage-specific error reporting
+	{
+		const svc = await import("../../background/yt_tools_service.js");
+		const prevChrome = globalThis.chrome;
+		const prevFetch = globalThis.fetch;
+		try {
+			const mock = createChromeMock({ shinkuYtToolsEnabled: true });
+			mock.chrome.tabs = {
+				async query() {
+					return []; // No open YouTube tabs
+				},
+				async sendMessage() {
+					throw new Error("should not be called");
+				},
+			};
+			globalThis.chrome = mock.chrome;
+
+			// Direct fetch succeeds with gridChannelRenderer + decoy earlier ytInitialData mention
+			const fakeGridData = {
+				contents: {
+					items: [
+						{
+							gridChannelRenderer: {
+								channelId: "UC777666555444333",
+								title: { simpleText: "Direct Fallback Creator" },
+								navigationEndpoint: {
+									browseEndpoint: { canonicalBaseUrl: "/@DirectFallback" },
+								},
+								thumbnail: {
+									thumbnails: [{ url: "https://yt3.ggpht.com/direct.jpg" }],
+								},
+							},
+						},
+					],
+				},
+			};
+			globalThis.fetch = async () => ({
+				ok: true,
+				status: 200,
+				text: async () =>
+					`<script>/* var ytInitialData = not_json */</script><script>var ytInitialData = ${JSON.stringify(fakeGridData)};</script>`,
+			});
+
+			const directRes = await svc.handleSyncYouTubeSubscriptions(null);
+			assert.strictEqual(directRes.success, true, `Direct fallback should succeed: ${JSON.stringify(directRes)}`);
+			assert.strictEqual(directRes.count, 1);
+			assert.strictEqual(directRes.source, "service_worker_fetch");
+			assert.strictEqual(
+				mock.localData.shinkuSubscribedChannels.channels[0].handle,
+				"@directfallback"
+			);
+
+			// When both tab discovery and direct fetch fail, surface exact stage diagnostics
+			globalThis.fetch = async () => ({
+				ok: false,
+				status: 403,
+				text: async () => "",
+			});
+			const failRes = await svc.handleSyncYouTubeSubscriptions(null);
+			assert.strictEqual(failRes.success, false);
+			assert.ok(
+				failRes.error.includes("no open YouTube tab found") && failRes.error.includes("HTTP 403"),
+				`Expected stage-specific error, got: ${failRes.error}`
+			);
+		} finally {
+			globalThis.chrome = prevChrome;
+			globalThis.fetch = prevFetch;
+		}
+	}
+}
+
+async function testYtShadowResumeLibrary() {
+	// 1. Service-level TTL pruning, 200-entry rolling cap, and popup-only clear guard
+	{
+		const svc = await import("../../background/yt_tools_service.js");
+		const now = Date.now();
+		const oldTs = now - 10 * 86400 * 1000;
+		const freshMap = {
+			oldVid12345: { videoId: "oldVid12345", time: 500, duration: 1200, updatedAt: oldTs },
+			newVid12345: { videoId: "newVid12345", time: 600, duration: 1200, updatedAt: now - 1000 },
+		};
+		const pruned = svc.normalizeAndPruneShadowResumeMap(freshMap, { retentionDays: 7, now });
+		assert.strictEqual(pruned.oldVid12345, undefined, "Expired entry (>7d) must be pruned");
+		assert.strictEqual(pruned.newVid12345?.time, 600, "Fresh entry must be retained");
+
+		// Rolling cap at 200 entries
+		const bulk = {};
+		for (let i = 0; i < 215; i++) {
+			const id = `vid_${String(i).padStart(4, "0")}`;
+			bulk[id] = { videoId: id, time: 100, duration: 600, updatedAt: now - (215 - i) * 1000 };
+		}
+		const capped = svc.normalizeAndPruneShadowResumeMap(bulk, { retentionDays: 7, maxEntries: 200, now });
+		assert.strictEqual(Object.keys(capped).length, 200, "Shadow resume map must cap at 200 entries");
+		assert.strictEqual(capped.vid_0000, undefined, "Oldest entry should be evicted");
+		assert.ok(capped.vid_0214, "Newest entry should be kept");
+
+		// Popup-only clear guard
+		const prevChrome = globalThis.chrome;
+		try {
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuShadowResume: { abcdef12345: { videoId: "abcdef12345", time: 200, duration: 1000, updatedAt: now } },
+			});
+			globalThis.chrome = mock.chrome;
+
+			const tabClearRes = await svc.handleShadowResumeMutation(
+				{ op: "clear" },
+				{ tab: { id: 1, url: "https://www.youtube.com/watch?v=abcdef12345" } }
+			);
+			assert.strictEqual(tabClearRes.success, false, "Tab caller must not clear shadow resume history");
+
+			const popupClearRes = await svc.handleShadowResumeMutation({ op: "clear" }, null);
+			assert.strictEqual(popupClearRes.success, true);
+			assert.deepStrictEqual(mock.localData.shinkuShadowResume, {});
+		} finally {
+			globalThis.chrome = prevChrome;
+		}
+	}
+
+	// 2. Auto-resume, no-clobber before resume check, ad skip, finish delete, never touches shinkuLibrary
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=shadowVid01", runScripts: "outside-only" }
+		);
+		try {
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 2;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 3600, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["shadow-resume-settings"]["shadow-resume-master"] = true;
+			settings["shadow-resume-settings"]["shadow-resume-mode"] = "auto";
+			settings["shadow-resume-settings"]["shadow-resume-min-duration"] = 60;
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			// Pause before shadow resume data arrives must NOT overwrite saved 40:00
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+				false,
+				"Must not write shadow progress before shadow data is loaded & checked"
+			);
+
+			// Deliver saved 40:00 (2400s) -> auto-resume seeks to 2400s
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							shadowVid01: { videoId: "shadowVid01", time: 2400, duration: 3600, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(currentTime, 2400, "Auto-resume should seek to saved 2400s");
+
+			// Advance to 2500s and pause -> saves shadow entry, never touches shinkuLibrary
+			currentTime = 2500;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const saveMsg = posted.find((m) => m?.type === "SHINKU__saveShadowResume" && !m.data?.remove);
+			assert.ok(saveMsg, "Pause should persist shadow progress");
+			assert.strictEqual(saveMsg.data.time, 2500);
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveToLibrary"),
+				false,
+				"Shadow resume must NEVER write to main shinkuLibrary"
+			);
+
+			// Ad playing must skip recording
+			const playerEl = dom.window.document.getElementById("movie_player");
+			playerEl.classList.add("ad-showing");
+			currentTime = 2600;
+			posted.length = 0;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.strictEqual(posted.length, 0, "Ad playback must not record shadow progress");
+			playerEl.classList.remove("ad-showing");
+
+			// Reaching end (within default last 20s) with default 3-day completed retention moves entry to Completed
+			currentTime = 3585;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const completeMsg = posted.find(
+				(m) => m?.type === "SHINKU__saveShadowResume" && m.data?.completed === true
+			);
+			assert.ok(completeMsg, "Finishing video should mark its shadow resume entry as completed");
+			assert.strictEqual(completeMsg.data.videoId, "shadowVid01");
+			assert.strictEqual(completeMsg.data.time, 3585);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 3. Prompt toast mode & explicit ?t= respect
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=promptVid01", runScripts: "outside-only" }
+		);
+		try {
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 1;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 1800, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["shadow-resume-settings"]["shadow-resume-mode"] = "prompt";
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							promptVid01: { videoId: "promptVid01", time: 615, duration: 1800, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			const toast = dom.window.document.getElementById("shinku-shadow-resume-toast");
+			assert.ok(toast, "Prompt mode should render resume toast");
+			assert.ok(toast.textContent.includes("10:15"), `Expected 10:15 in toast, got: ${toast.textContent}`);
+			assert.strictEqual(currentTime, 1, "Prompt mode must not auto-seek before user clicks Resume");
+
+			// Playing past 15s while toast is still open must NOT dismiss toast or overwrite saved timestamp
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+			currentTime = 25;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.ok(
+				dom.window.document.getElementById("shinku-shadow-resume-toast"),
+				"Prompt toast must stay open when playback crosses 15s before user responds"
+			);
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+				false,
+				"Must pause shadow writes while prompt toast is still open"
+			);
+
+			const resumeBtn = Array.from(toast.querySelectorAll("button")).find((b) => b.textContent === "Resume");
+			resumeBtn.click();
+			assert.strictEqual(currentTime, 615, "Clicking Resume must seek to 615s");
+			assert.strictEqual(dom.window.document.getElementById("shinku-shadow-resume-toast"), null);
+
+			// Once toast closes, subsequent pause writes resume normally
+			currentTime = 630;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const postResumeSave = posted.find((m) => m?.type === "SHINKU__saveShadowResume");
+			assert.ok(postResumeSave, "Shadow writes should resume after user clicks Resume");
+			assert.strictEqual(postResumeSave.data.time, 630);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 4. Explicit ?t= URL parameter must NOT be overridden
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=explicitVid1&t=120s", runScripts: "outside-only" }
+		);
+		try {
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 0;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 1800, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							explicitVid1: { videoId: "explicitVid1", time: 900, duration: 1800, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(currentTime, 0, "Explicit ?t= URL param must prevent shadow auto-resume");
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 5. Popup Shadow Resume Settings UI counts + Clear Completed & Clear Shadow History buttons
+	{
+		const popupHtml = fs.readFileSync(path.join(ROOT, "popup.html"), "utf8");
+		const dom = new JSDOM(popupHtml, { url: "chrome-extension://test/popup.html" });
+		const prevDoc = globalThis.document;
+		const prevWin = globalThis.window;
+		const prevChrome = globalThis.chrome;
+		const prevDefaults = globalThis.SHINKU_YT_DEFAULTS;
+		const prevSchema = globalThis.SHINKU_YT_UI_SCHEMA;
+		try {
+			globalThis.document = dom.window.document;
+			globalThis.window = dom.window;
+			const now = Date.now();
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuShadowResume: {
+					vidA: { videoId: "vidA", time: 100, duration: 500, updatedAt: now },
+					vidB: { videoId: "vidB", time: 200, duration: 500, updatedAt: now },
+					vidDone: {
+						videoId: "vidDone",
+						time: 490,
+						duration: 500,
+						updatedAt: now,
+						completed: true,
+						completedAt: now,
+					},
+				},
+			});
+			let clearedCompleted = false;
+			let clearedAll = false;
+			mock.chrome.runtime.sendMessage = async (msg) => {
+				if (msg?.action === "shinku_yt_shadow_resume_mutate" && msg.op === "clear_completed") {
+					clearedCompleted = true;
+					delete mock.localData.shinkuShadowResume.vidDone;
+					return { success: true, count: 2, activeCount: 2, completedCount: 0 };
+				}
+				if (msg?.action === "shinku_yt_shadow_resume_mutate" && msg.op === "clear") {
+					clearedAll = true;
+					mock.localData.shinkuShadowResume = {};
+					return { success: true, count: 0, activeCount: 0, completedCount: 0 };
+				}
+				return { success: true };
+			};
+			globalThis.chrome = mock.chrome;
+
+			const defaultsSrc = fs.readFileSync(path.join(ROOT, "yt-tools/yt_defaults.js"), "utf8");
+			new Function(defaultsSrc)();
+
+			const { createYouTubeToolsManager } = await import("../../popup/popup_youtube.js");
+			const manager = createYouTubeToolsManager({});
+			await manager.initialize();
+
+			const countEl = dom.window.document.getElementById("yt-shadow-resume-count");
+			const clearCompletedBtn = dom.window.document.getElementById("yt-shadow-resume-clear-completed-btn");
+			const clearBtn = dom.window.document.getElementById("yt-shadow-resume-clear-btn");
+			assert.ok(countEl && clearCompletedBtn && clearBtn, "Shadow Resume count & clear buttons should render");
+			assert.strictEqual(countEl.textContent, "In-progress: 2 · Completed: 1");
+			assert.strictEqual(clearCompletedBtn.disabled, false);
+			assert.strictEqual(clearBtn.disabled, false);
+
+			clearCompletedBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+			assert.strictEqual(clearedCompleted, true);
+			assert.strictEqual(countEl.textContent, "In-progress: 2 · Completed: 0");
+			assert.strictEqual(clearCompletedBtn.disabled, true);
+			assert.strictEqual(clearBtn.disabled, false);
+
+			clearBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+			assert.strictEqual(clearedAll, true);
+			assert.strictEqual(countEl.textContent, "In-progress: 0 · Completed: 0");
+			assert.strictEqual(clearCompletedBtn.disabled, true);
+			assert.strictEqual(clearBtn.disabled, true);
+		} finally {
+			globalThis.document = prevDoc;
+			globalThis.window = prevWin;
+			globalThis.chrome = prevChrome;
+			globalThis.SHINKU_YT_DEFAULTS = prevDefaults;
+			globalThis.SHINKU_YT_UI_SCHEMA = prevSchema;
+			dom.window.close();
+		}
+	}
+
+	// 6. Pre-roll ad defers applyShadowResume until real video starts (even without loadedmetadata)
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player" class="ad-showing"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=adResume001", runScripts: "outside-only" }
+		);
+		try {
+			const playerEl = dom.window.document.getElementById("movie_player");
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 0;
+			let duration = 30;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => duration, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+			dom.window.requestAnimationFrame = () => 1;
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["shadow-resume-settings"]["shadow-resume-master"] = true;
+			settings["shadow-resume-settings"]["shadow-resume-mode"] = "auto";
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							adResume001: { videoId: "adResume001", time: 420, duration: 1800, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			assert.strictEqual(currentTime, 0, "Pre-roll ad must not be sought");
+
+			// Even pausing during the ad must not write shadow progress
+			currentTime = 20;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+				false,
+				"Pre-roll ad must not record shadow progress"
+			);
+
+			// Real video starts (no loadedmetadata re-fired; ad-showing removed)
+			currentTime = 0;
+			duration = 1800;
+			playerEl.classList.remove("ad-showing");
+			await new Promise((r) => setTimeout(r, 15));
+			assert.strictEqual(currentTime, 420, "Shadow resume should apply once pre-roll ad finishes");
+
+			// Subsequent pause now records progress (proving shadowResumeCheckedForId was set for real video)
+			currentTime = 450;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const saved = posted.find((m) => m?.type === "SHINKU__saveShadowResume");
+			assert.ok(saved, "Progress should record after pre-roll ad finishes and video resumes");
+			assert.strictEqual(saved.data.time, 450);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 7. SPA navigation (Video A -> Video B) flushes A and blocks A's stale currentTime from bleeding into B
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=spaVidA0001", runScripts: "outside-only" }
+		);
+		try {
+			const playerEl = dom.window.document.getElementById("movie_player");
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 1200;
+			let duration = 1800;
+			let playerVideoId = "spaVidA0001";
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => duration, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+			playerEl.getVideoData = () => (playerVideoId ? { video_id: playerVideoId } : {});
+			dom.window.requestAnimationFrame = () => 1;
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["shadow-resume-settings"]["shadow-resume-master"] = true;
+			settings["shadow-resume-settings"]["shadow-resume-mode"] = "auto";
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							spaVidB0002: { videoId: "spaVidB0002", time: 500, duration: 1500, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			// SPA navigate A -> B while video.currentTime is STILL Video A's 1200s
+			dom.window.history.pushState({}, "", "https://www.youtube.com/watch?v=spaVidB0002");
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__NEW_YOUTUBE_URL", videoId: "spaVidB0002" },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			// Must flush Video A at 1200s
+			const flushA = posted.find(
+				(m) => m?.type === "SHINKU__saveShadowResume" && m.data?.videoId === "spaVidA0001"
+			);
+			assert.ok(flushA, "SPA navigation must flush Video A before switching pageID");
+			assert.strictEqual(flushA.data.time, 1200);
+
+			// Even if player.getVideoData() returns empty or flips to B before currentTime resets,
+			// Video A's stale 1200s must NOT bleed into Video B's check or first save
+			posted.length = 0;
+			playerVideoId = "";
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__updatingShadowResume",
+						data: {
+							spaVidB0002: { videoId: "spaVidB0002", time: 500, duration: 1500, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+				false,
+				"Empty player video_id during SPA transition must not save stale time under Video B"
+			);
+
+			// Flip playerVideoId to B while currentTime is STILL Video A's stale 1200s,
+			// and let initWatchPage retry bind the video element and invoke applyShadowResume()
+			playerVideoId = "spaVidB0002";
+			await new Promise((r) => setTimeout(r, 290));
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+				false,
+				"Video A stale currentTime (1200s) must not save under Video B before reset"
+			);
+
+			// Once Video B actually loads (currentTime resets to 0 and loadedmetadata fires), Video B resumes to 500s
+			currentTime = 0;
+			duration = 1500;
+			video.dispatchEvent(new dom.window.Event("loadedmetadata"));
+			assert.strictEqual(currentTime, 500, "Video B should resume to its own saved 500s after reset");
+
+			currentTime = 520;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const saveB = posted.find(
+				(m) => m?.type === "SHINKU__saveShadowResume" && m.data?.videoId === "spaVidB0002"
+			);
+			assert.ok(saveB, "Video B should record its own progress after resume");
+			assert.strictEqual(saveB.data.time, 520);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 8. Custom completion % and remaining-seconds thresholds (including remainingSec = 0)
+	{
+		const setupCustomThresholdDom = (videoId, durationSec) => {
+			const dom = new JSDOM(
+				`<!DOCTYPE html><html><body>
+					<div id="movie_player"><video class="html5-main-video"></video></div>
+				</body></html>`,
+				{ url: `https://www.youtube.com/watch?v=${videoId}`, runScripts: "outside-only" }
+			);
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 0;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => durationSec, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			return {
+				dom,
+				video,
+				posted,
+				getCurrentTime: () => currentTime,
+				setCurrentTime: (v) => {
+					currentTime = v;
+				},
+			};
+		};
+
+		// 8a. Custom completion percent (80%) triggers completion before default 95%
+		{
+			const ctx = setupCustomThresholdDom("pctVid00001", 1000);
+			try {
+				const settings = JSON.parse(JSON.stringify(ctx.dom.window.SHINKU_YT_DEFAULTS));
+				settings["shadow-resume-settings"]["shadow-resume-complete-percent"] = 80;
+				settings["shadow-resume-settings"]["shadow-resume-complete-remaining-sec"] = 10;
+				settings["shadow-resume-settings"]["shadow-resume-completed-retention-days"] = 3;
+
+				ctx.dom.window.dispatchEvent(
+					new ctx.dom.window.MessageEvent("message", {
+						data: { type: "SHINKU__userSetting", data: settings },
+						source: ctx.dom.window,
+						origin: ctx.dom.window.location.origin,
+					})
+				);
+				ctx.dom.window.dispatchEvent(
+					new ctx.dom.window.MessageEvent("message", {
+						data: { type: "SHINKU__shadowResume", data: {} },
+						source: ctx.dom.window,
+						origin: ctx.dom.window.location.origin,
+					})
+				);
+
+				// Record active progress at 750s (75% < 80%)
+				ctx.setCurrentTime(750);
+				ctx.video.dispatchEvent(new ctx.dom.window.Event("pause"));
+				const activeSave = ctx.posted.find(
+					(m) => m?.type === "SHINKU__saveShadowResume" && !m.data?.completed && !m.data?.remove
+				);
+				assert.ok(activeSave, "75% should stay active under 80% completion threshold");
+
+				// Cross 80% at 810s (190s remaining > 10s, but 81% >= 80%)
+				ctx.posted.length = 0;
+				ctx.setCurrentTime(810);
+				ctx.video.dispatchEvent(new ctx.dom.window.Event("pause"));
+				const completeSave = ctx.posted.find(
+					(m) => m?.type === "SHINKU__saveShadowResume" && m.data?.completed === true
+				);
+				assert.ok(completeSave, "81% must trigger completion under custom 80% threshold");
+			} finally {
+				ctx.dom.window.close();
+			}
+		}
+
+		// 8b. Custom remaining seconds (120s) triggers completion; remainingSec = 0 disables remaining check
+		{
+			const ctx = setupCustomThresholdDom("remVid00001", 1000);
+			try {
+				const settings = JSON.parse(JSON.stringify(ctx.dom.window.SHINKU_YT_DEFAULTS));
+				settings["shadow-resume-settings"]["shadow-resume-complete-percent"] = 99;
+				settings["shadow-resume-settings"]["shadow-resume-complete-remaining-sec"] = 120;
+				settings["shadow-resume-settings"]["shadow-resume-completed-retention-days"] = 3;
+
+				ctx.dom.window.dispatchEvent(
+					new ctx.dom.window.MessageEvent("message", {
+						data: { type: "SHINKU__userSetting", data: settings },
+						source: ctx.dom.window,
+						origin: ctx.dom.window.location.origin,
+					})
+				);
+				ctx.dom.window.dispatchEvent(
+					new ctx.dom.window.MessageEvent("message", {
+						data: { type: "SHINKU__shadowResume", data: {} },
+						source: ctx.dom.window,
+						origin: ctx.dom.window.location.origin,
+					})
+				);
+
+				ctx.setCurrentTime(500);
+				ctx.video.dispatchEvent(new ctx.dom.window.Event("pause"));
+				ctx.posted.length = 0;
+
+				// 890s = 89% (< 99%), 110s remaining (<= 120s) -> completes!
+				ctx.setCurrentTime(890);
+				ctx.video.dispatchEvent(new ctx.dom.window.Event("pause"));
+				const completeSave = ctx.posted.find(
+					(m) => m?.type === "SHINKU__saveShadowResume" && m.data?.completed === true
+				);
+				assert.ok(completeSave, "110s remaining must trigger completion under 120s threshold");
+			} finally {
+				ctx.dom.window.close();
+			}
+		}
+
+		// 8c. remainingSec = 0 disables remaining-seconds check (only percent applies)
+		{
+			const ctx = setupCustomThresholdDom("remZero0001", 100);
+			try {
+				const settings = JSON.parse(JSON.stringify(ctx.dom.window.SHINKU_YT_DEFAULTS));
+				settings["shadow-resume-settings"]["shadow-resume-complete-percent"] = 95;
+				settings["shadow-resume-settings"]["shadow-resume-complete-remaining-sec"] = 0;
+				settings["shadow-resume-settings"]["shadow-resume-completed-retention-days"] = 3;
+
+				ctx.dom.window.dispatchEvent(
+					new ctx.dom.window.MessageEvent("message", {
+						data: { type: "SHINKU__userSetting", data: settings },
+						source: ctx.dom.window,
+						origin: ctx.dom.window.location.origin,
+					})
+				);
+				ctx.dom.window.dispatchEvent(
+					new ctx.dom.window.MessageEvent("message", {
+						data: { type: "SHINKU__shadowResume", data: {} },
+						source: ctx.dom.window,
+						origin: ctx.dom.window.location.origin,
+					})
+				);
+
+				// 90s on 100s video = 10s remaining, 90% < 95% -> must stay active when remainingSec = 0
+				ctx.setCurrentTime(90);
+				ctx.video.dispatchEvent(new ctx.dom.window.Event("pause"));
+				const activeSave = ctx.posted.find(
+					(m) => m?.type === "SHINKU__saveShadowResume" && !m.data?.completed && !m.data?.remove
+				);
+				assert.ok(activeSave, "remainingSec=0 must disable remaining-seconds completion check");
+			} finally {
+				ctx.dom.window.close();
+			}
+		}
+	}
+
+	// 9. Completed bucket 3-day TTL pruning, separate rolling cap, op: "complete", op: "clear_completed", and 0-day delete
+	{
+		const svc = await import("../../background/yt_tools_service.js");
+		const now = Date.now();
+		const mixedMap = {
+			activeFresh: { videoId: "activeFresh", time: 300, duration: 1000, updatedAt: now - 5 * 86400 * 1000 },
+			doneFresh: {
+				videoId: "doneFresh",
+				time: 980,
+				duration: 1000,
+				updatedAt: now - 2 * 86400 * 1000,
+				completed: true,
+				completedAt: now - 2 * 86400 * 1000,
+			},
+			doneExpired: {
+				videoId: "doneExpired",
+				time: 990,
+				duration: 1000,
+				updatedAt: now - 4 * 86400 * 1000,
+				completed: true,
+				completedAt: now - 4 * 86400 * 1000,
+			},
+		};
+		const pruned = svc.normalizeAndPruneShadowResumeMap(mixedMap, {
+			retentionDays: 7,
+			completedRetentionDays: 3,
+			now,
+		});
+		assert.ok(pruned.activeFresh, "5-day-old active entry must survive 7-day active TTL");
+		assert.ok(pruned.doneFresh && pruned.doneFresh.completed === true, "2-day-old completed entry must survive 3-day TTL");
+		assert.strictEqual(pruned.doneExpired, undefined, "4-day-old completed entry must be pruned under 3-day TTL");
+
+		// completedRetentionDays = 0 prunes all completed entries immediately while keeping active entries
+		const zeroPruned = svc.normalizeAndPruneShadowResumeMap(mixedMap, {
+			retentionDays: 7,
+			completedRetentionDays: 0,
+			now,
+		});
+		assert.ok(zeroPruned.activeFresh, "Active entry must remain when completedRetentionDays = 0");
+		assert.strictEqual(zeroPruned.doneFresh, undefined, "Completed entry must be pruned when completedRetentionDays = 0");
+
+		// Separate rolling cap for completed entries
+		const bulkCompleted = {};
+		for (let i = 0; i < 210; i++) {
+			const id = `done_${String(i).padStart(4, "0")}`;
+			bulkCompleted[id] = {
+				videoId: id,
+				time: 990,
+				duration: 1000,
+				updatedAt: now - (210 - i) * 1000,
+				completed: true,
+				completedAt: now - (210 - i) * 1000,
+			};
+		}
+		bulkCompleted.activeKeep = { videoId: "activeKeep", time: 120, duration: 1000, updatedAt: now };
+		const capped = svc.normalizeAndPruneShadowResumeMap(bulkCompleted, {
+			retentionDays: 7,
+			completedRetentionDays: 3,
+			maxEntries: 200,
+			maxCompletedEntries: 200,
+			now,
+		});
+		assert.ok(capped.activeKeep, "Active entry must not be evicted by completed bucket cap");
+		assert.strictEqual(capped.done_0000, undefined, "Oldest completed entry should be evicted at 200 cap");
+		assert.ok(capped.done_0209, "Newest completed entry should be retained");
+		assert.strictEqual(Object.keys(capped).length, 201, "200 completed + 1 active = 201 entries");
+
+		// Service mutations: complete, re-activate via save, clear_completed guard & behavior, 0-day immediate delete
+		const prevChrome = globalThis.chrome;
+		try {
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuExtensionSettings: {
+					"shadow-resume-settings": {
+						"shadow-resume-retention-days": 7,
+						"shadow-resume-completed-retention-days": 3,
+					},
+				},
+				shinkuShadowResume: {
+					vidActive1: { videoId: "vidActive1", time: 400, duration: 1000, updatedAt: now },
+					vidToDone1: { videoId: "vidToDone1", time: 800, duration: 1000, updatedAt: now },
+				},
+			});
+			globalThis.chrome = mock.chrome;
+			const ytSender = { tab: { id: 7, url: "https://www.youtube.com/watch?v=vidToDone1" } };
+
+			// Complete from YouTube tab
+			const compRes = await svc.handleShadowResumeMutation(
+				{ op: "complete", videoId: "vidToDone1", time: 970, duration: 1000 },
+				ytSender
+			);
+			assert.strictEqual(compRes.success, true);
+			assert.strictEqual(compRes.completed, true);
+			assert.strictEqual(compRes.activeCount, 1);
+			assert.strictEqual(compRes.completedCount, 1);
+			assert.strictEqual(mock.localData.shinkuShadowResume.vidToDone1.completed, true);
+			assert.ok(mock.localData.shinkuShadowResume.vidToDone1.completedAt > 0);
+
+			// Tab cannot call clear_completed
+			const tabClearComp = await svc.handleShadowResumeMutation({ op: "clear_completed" }, ytSender);
+			assert.strictEqual(tabClearComp.success, false, "Tab caller must not clear completed bucket");
+
+			// Re-activating via op: "save" clears completed flag
+			const reactivateRes = await svc.handleShadowResumeMutation(
+				{ op: "save", videoId: "vidToDone1", time: 45, duration: 1000 },
+				ytSender
+			);
+			assert.strictEqual(reactivateRes.success, true);
+			assert.strictEqual(reactivateRes.activeCount, 2);
+			assert.strictEqual(reactivateRes.completedCount, 0);
+			assert.strictEqual(mock.localData.shinkuShadowResume.vidToDone1.completed, undefined);
+
+			// Mark completed again, then popup clear_completed removes only completed entries
+			await svc.handleShadowResumeMutation(
+				{ op: "complete", videoId: "vidToDone1", time: 980, duration: 1000 },
+				ytSender
+			);
+			const popupClearComp = await svc.handleShadowResumeMutation({ op: "clear_completed" }, null);
+			assert.strictEqual(popupClearComp.success, true);
+			assert.strictEqual(popupClearComp.activeCount, 1);
+			assert.strictEqual(popupClearComp.completedCount, 0);
+			assert.ok(mock.localData.shinkuShadowResume.vidActive1, "clear_completed must keep active entries");
+			assert.strictEqual(mock.localData.shinkuShadowResume.vidToDone1, undefined);
+
+			// With completed-retention-days = 0, op: "complete" deletes immediately
+			mock.localData.shinkuExtensionSettings["shadow-resume-settings"][
+				"shadow-resume-completed-retention-days"
+			] = 0;
+			const zeroCompRes = await svc.handleShadowResumeMutation(
+				{ op: "complete", videoId: "vidActive1", time: 990, duration: 1000 },
+				ytSender
+			);
+			assert.strictEqual(zeroCompRes.success, true);
+			assert.strictEqual(zeroCompRes.completed, false);
+			assert.strictEqual(zeroCompRes.removed, true);
+			assert.strictEqual(mock.localData.shinkuShadowResume.vidActive1, undefined);
+		} finally {
+			globalThis.chrome = prevChrome;
+		}
+	}
+
+	// 10. Completed video never auto-resumes or shows toast, and re-activates when re-watched past 15s
+	{
+		for (const mode of ["auto", "prompt"]) {
+			const dom = new JSDOM(
+				`<!DOCTYPE html><html><body>
+					<div id="movie_player"><video class="html5-main-video"></video></div>
+				</body></html>`,
+				{ url: "https://www.youtube.com/watch?v=rewatchVid1", runScripts: "outside-only" }
+			);
+			try {
+				const video = dom.window.document.querySelector("video");
+				let currentTime = 0;
+				Object.defineProperty(video, "currentTime", {
+					get: () => currentTime,
+					set: (v) => {
+						currentTime = v;
+					},
+					configurable: true,
+				});
+				Object.defineProperty(video, "duration", { get: () => 1000, configurable: true });
+				Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+				const posted = [];
+				const origPost = dom.window.postMessage.bind(dom.window);
+				dom.window.postMessage = (msg, origin) => {
+					posted.push(msg);
+					return origPost(msg, origin);
+				};
+
+				runScriptInDom(dom, "yt-tools/yt_defaults.js");
+				dom.window.requestAnimationFrame = () => 1;
+				dom.window.cancelAnimationFrame = () => {};
+				runScriptInDom(dom, "yt-tools/yt_content.js", {
+					requestAnimationFrame: dom.window.requestAnimationFrame,
+					cancelAnimationFrame: dom.window.cancelAnimationFrame,
+				});
+
+				const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+				settings["shadow-resume-settings"]["shadow-resume-mode"] = mode;
+
+				dom.window.dispatchEvent(
+					new dom.window.MessageEvent("message", {
+						data: { type: "SHINKU__userSetting", data: settings },
+						source: dom.window,
+						origin: dom.window.location.origin,
+					})
+				);
+				const now = Date.now();
+				dom.window.dispatchEvent(
+					new dom.window.MessageEvent("message", {
+						data: {
+							type: "SHINKU__shadowResume",
+							data: {
+								rewatchVid1: {
+									videoId: "rewatchVid1",
+									time: 970,
+									duration: 1000,
+									updatedAt: now,
+									completed: true,
+									completedAt: now,
+								},
+							},
+						},
+						source: dom.window,
+						origin: dom.window.location.origin,
+					})
+				);
+
+				assert.strictEqual(currentTime, 0, `Completed video must start at 0:00 in ${mode} mode`);
+				assert.strictEqual(
+					dom.window.document.getElementById("shinku-shadow-resume-toast"),
+					null,
+					`Completed video must not show resume toast in ${mode} mode`
+				);
+
+				// Below 15s stays completed (no write)
+				posted.length = 0;
+				currentTime = 10;
+				video.dispatchEvent(new dom.window.Event("pause"));
+				assert.strictEqual(
+					posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+					false,
+					"Re-watch below 15s must not re-activate completed video"
+				);
+
+				// Past 15s and below completion threshold re-activates to active tracking
+				currentTime = 35;
+				video.dispatchEvent(new dom.window.Event("pause"));
+				const reactivateMsg = posted.find(
+					(m) => m?.type === "SHINKU__saveShadowResume" && !m.data?.completed && !m.data?.remove
+				);
+				assert.ok(reactivateMsg, `Re-watch past 15s must re-activate tracking in ${mode} mode`);
+				assert.strictEqual(reactivateMsg.data.time, 35);
+			} finally {
+				dom.window.close();
+			}
+		}
+	}
+
+	// 11. 0-day completed retention deletes immediately on completion in content script
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=zeroRetVid1", runScripts: "outside-only" }
+		);
+		try {
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 500;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 1000, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["shadow-resume-settings"]["shadow-resume-completed-retention-days"] = 0;
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							zeroRetVid1: { videoId: "zeroRetVid1", time: 500, duration: 1000, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			currentTime = 985;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const removeMsg = posted.find((m) => m?.type === "SHINKU__saveShadowResume" && m.data?.remove === true);
+			assert.ok(removeMsg, "0-day completed retention must immediately delete on completion");
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume" && m.data?.completed === true),
+				false,
+				"0-day completed retention must not emit completed: true"
+			);
+		} finally {
+			dom.window.close();
+		}
+	}
+}
+
+async function testYtStage1AuditExpansion() {
+	// 1. Channel filter-proofing: shelf containers never exempted, display-name & keyword/watched/members/posts/mixes/upcoming exemptions
+	{
+		const html = `<!DOCTYPE html><html><body>
+			<ytd-reel-shelf-renderer id="shorts-shelf">
+				<span id="title">Shorts</span>
+				<ytd-channel-name><a href="/@SafeCreator">Safe Creator</a></ytd-channel-name>
+			</ytd-reel-shelf-renderer>
+			<ytd-rich-item-renderer id="card-name-keyword">
+				<ytd-channel-name>Plain Display Name</ytd-channel-name>
+				<a id="video-title">Huge Clickbait Spoiler Video</a>
+			</ytd-rich-item-renderer>
+			<ytd-rich-item-renderer id="card-watched-exempt">
+				<ytd-channel-name><a href="/@SafeCreator">Safe Creator</a></ytd-channel-name>
+				<div id="progress" style="width: 96%;"></div>
+			</ytd-rich-item-renderer>
+			<ytd-rich-item-renderer id="card-members-not-exempt">
+				<ytd-channel-name><a href="/@SafeCreator">Safe Creator</a></ytd-channel-name>
+				<div class="badge-style-type-members-only">Members only</div>
+			</ytd-rich-item-renderer>
+			<ytd-backstage-post-thread-renderer id="card-post-exempt">
+				<a href="/@PostCreator">Post Creator</a>
+			</ytd-backstage-post-thread-renderer>
+			<ytd-rich-item-renderer id="card-lockup-mix-exempt">
+				<div class="yt-lockup-metadata-view-model__avatar"><a href="/@MixCreator"></a></div>
+				<a href="/watch?v=abc12345678&list=RDabc12345678">Mix</a>
+			</ytd-rich-item-renderer>
+		</body></html>`;
+		const dom = new JSDOM(html, {
+			url: "https://www.youtube.com/feed/subscriptions",
+			runScripts: "outside-only",
+		});
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["frame-removal-settings"]["frame-removal"] = true;
+			settings["frame-removal-settings"]["shorts-removal"] = true;
+			settings["frame-removal-settings"]["watched-removal"] = true;
+			settings["frame-removal-settings"]["members-removal"] = true;
+			settings["frame-removal-settings"]["posts-removal"] = true;
+			settings["frame-removal-settings"]["mixes-removal"] = true;
+			settings["frame-removal-settings"]["blocked-keywords"] = "spoiler";
+
+			const rules = {
+				"@safecreator": {
+					key: "@safecreator",
+					handle: "@safecreator",
+					name: "Safe Creator",
+					exemptFilters: ["watched", "shorts"],
+				},
+				"name:plain display name": {
+					key: "name:plain display name",
+					name: "Plain Display Name",
+					exemptFilters: ["keyword"],
+				},
+				"@postcreator": {
+					key: "@postcreator",
+					handle: "@postcreator",
+					name: "Post Creator",
+					exemptFilters: ["posts"],
+				},
+				"@mixcreator": {
+					key: "@mixcreator",
+					handle: "@mixcreator",
+					name: "Mix Creator",
+					exemptFilters: ["mixes"],
+				},
+			};
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__channelFilterRules", data: rules },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			assert.strictEqual(
+				dom.window.document.getElementById("shorts-shelf").getAttribute("data-shinku-hidden"),
+				"shorts",
+				"Shelf containers must never be exempted by individual channel rules"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("card-name-keyword").hasAttribute("data-shinku-hidden"),
+				false,
+				"Display-name channel rule must exempt keyword filter"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("card-watched-exempt").hasAttribute("data-shinku-hidden"),
+				false,
+				"Channel rule must exempt watched filter"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("card-members-not-exempt").getAttribute("data-shinku-hidden"),
+				"members",
+				"Non-exempt category on partially protected channel must still hide"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("card-post-exempt").hasAttribute("data-shinku-hidden"),
+				false,
+				"Channel rule must exempt community posts"
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("card-lockup-mix-exempt").hasAttribute("data-shinku-hidden"),
+				false,
+				"Modern lockup avatar link must match channel rule and exempt mixes"
+			);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 2. Subscription scraping: InnerTube continuation pagination & DOM sidebar fallback
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<ytd-guide-section-renderer>
+					<a href="/feed/subscriptions"><span id="guide-section-title">Subscriptions</span></a>
+					<ytd-guide-entry-renderer>
+						<a id="endpoint" href="/@SidebarSub"><yt-formatted-string class="title">Sidebar Sub</yt-formatted-string><img id="img" src="https://yt3.ggpht.com/side.jpg"></a>
+					</ytd-guide-entry-renderer>
+				</ytd-guide-section-renderer>
+			</body></html>`,
+			{ url: "https://www.youtube.com/", runScripts: "outside-only" }
+		);
+		try {
+			const page1Data = {
+				contents: {
+					items: [
+						{
+							channelRenderer: {
+								channelId: "UC111111111111111",
+								title: { runs: [{ text: "Page One" }] },
+								navigationEndpoint: { browseEndpoint: { canonicalBaseUrl: "/@PageOne" } },
+							},
+						},
+						{
+							continuationItemRenderer: {
+								continuationEndpoint: { continuationCommand: { token: "CONT_TOKEN_1" } },
+							},
+						},
+					],
+				},
+			};
+			const page2Data = {
+				onResponseReceivedActions: [
+					{
+						appendContinuationItemsAction: {
+							continuationItems: [
+								{
+									channelRenderer: {
+										channelId: "UC222222222222222",
+										title: { simpleText: "Page Two" },
+										navigationEndpoint: { browseEndpoint: { canonicalBaseUrl: "/@PageTwo" } },
+									},
+								},
+							],
+						},
+					},
+				],
+			};
+
+			dom.window.ytcfg = {
+				get(k) {
+					if (k === "INNERTUBE_API_KEY") return "TEST_KEY";
+					if (k === "INNERTUBE_CONTEXT") return { client: { clientName: "WEB" } };
+					return null;
+				},
+			};
+
+			let failFetch = false;
+			dom.window.fetch = async (url, opts) => {
+				if (failFetch) throw new Error("network down");
+				if (String(url).includes("/feed/channels")) {
+					return {
+						ok: true,
+						status: 200,
+						text: async () => `<script>var ytInitialData = ${JSON.stringify(page1Data)};</script>`,
+					};
+				}
+				if (String(url).includes("/youtubei/v1/browse") && opts?.method === "POST") {
+					const body = JSON.parse(opts.body);
+					assert.strictEqual(body.continuation, "CONT_TOKEN_1");
+					return { ok: true, status: 200, json: async () => page2Data };
+				}
+				return { ok: false, status: 404, text: async () => "" };
+			};
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			runScriptInDom(dom, "yt-tools/yt_content.js");
+
+			// 2a. Continuation pagination
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__scrapeSubscriptions", data: { syncRequestId: "sync_cont" } },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			await new Promise((r) => setTimeout(r, 30));
+			const contReply = posted.find(
+				(m) => m?.type === "SHINKU__subscriptionsScraped" && m.data?.syncRequestId === "sync_cont"
+			);
+			assert.ok(contReply, "Expected continuation scrape reply");
+			assert.strictEqual(contReply.data.channels.length, 2, "Must merge page 1 + continuation page 2");
+			assert.strictEqual(contReply.data.diagnostics.continuationPages, 1);
+
+			// 2b. DOM sidebar fallback when fetch fails
+			failFetch = true;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__scrapeSubscriptions", data: { syncRequestId: "sync_dom" } },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			await new Promise((r) => setTimeout(r, 30));
+			const domReply = posted.find(
+				(m) => m?.type === "SHINKU__subscriptionsScraped" && m.data?.syncRequestId === "sync_dom"
+			);
+			assert.ok(domReply, "Expected DOM fallback scrape reply");
+			assert.strictEqual(domReply.data.source, "dom");
+			assert.strictEqual(domReply.data.channels.length, 1);
+			assert.strictEqual(domReply.data.channels[0].handle, "@sidebarsub");
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 3. Service sanitization caps (500 rules / 2000 subs), avatar host/port/creds, and shadow resume security guards
+	{
+		const svc = await import("../../background/yt_tools_service.js");
+
+		// Avatar allowlist edge cases
+		const subs = svc.sanitizeSubscribedChannels([
+			{ channelId: "UC000000000000001", name: "Good1", avatar: "https://yt3.googleusercontent.com/abc" },
+			{ channelId: "UC000000000000002", name: "HttpBad", avatar: "http://yt3.ggpht.com/abc" },
+			{ channelId: "UC000000000000003", name: "PortBad", avatar: "https://yt3.ggpht.com:8443/abc" },
+			{ channelId: "UC000000000000004", name: "CredBad", avatar: "https://user:pass@yt3.ggpht.com/abc" },
+			{ channelId: "UC000000000000005", name: "LongBad", avatar: `https://yt3.ggpht.com/${"a".repeat(260)}` },
+		]);
+		assert.strictEqual(subs[0].avatar, "https://yt3.googleusercontent.com/abc");
+		assert.strictEqual(subs[1].avatar, "");
+		assert.strictEqual(subs[2].avatar, "");
+		assert.strictEqual(subs[3].avatar, "");
+		assert.strictEqual(subs[4].avatar, "");
+
+		// MAX_CHANNEL_RULES = 500 cap & forbidden keys
+		const manyRules = { constructor: { exemptFilters: ["all"] }, prototype: { exemptFilters: ["all"] } };
+		for (let i = 0; i < 520; i++) {
+			manyRules[`@chan_${i}`] = { key: `@chan_${i}`, handle: `@chan_${i}`, exemptFilters: ["live"] };
+		}
+		const sanitizedMany = svc.sanitizeChannelFilterRules(manyRules);
+		assert.strictEqual(Object.keys(sanitizedMany).length, 500, "sanitizeChannelFilterRules must cap at 500");
+		assert.strictEqual(Object.prototype.hasOwnProperty.call(sanitizedMany, "constructor"), false);
+		assert.strictEqual(Object.prototype.hasOwnProperty.call(sanitizedMany, "prototype"), false);
+
+		// handleShadowResumeMutation security & validation guards
+		const prevChrome = globalThis.chrome;
+		try {
+			const now = Date.now();
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuShadowResume: {
+					delVid00001: { videoId: "delVid00001", time: 120, duration: 600, updatedAt: now },
+				},
+			});
+			globalThis.chrome = mock.chrome;
+
+			const evilOriginRes = await svc.handleShadowResumeMutation(
+				{ op: "save", videoId: "abc12345678", time: 50, duration: 500 },
+				{ tab: { id: 1, url: "https://evil.example/watch?v=abc12345678" } }
+			);
+			assert.strictEqual(evilOriginRes.success, false, "Non-YouTube tab origin must be rejected");
+
+			const badIdRes = await svc.handleShadowResumeMutation(
+				{ op: "save", videoId: "../bad", time: 50, duration: 500 },
+				null
+			);
+			assert.strictEqual(badIdRes.success, false, "Invalid videoId must be rejected");
+
+			const protoIdRes = await svc.handleShadowResumeMutation(
+				{ op: "save", videoId: "__proto__", time: 50, duration: 500 },
+				null
+			);
+			assert.strictEqual(protoIdRes.success, false, "Forbidden videoId must be rejected");
+
+			const negTimeRes = await svc.handleShadowResumeMutation(
+				{ op: "save", videoId: "abc12345678", time: -5, duration: 500 },
+				null
+			);
+			assert.strictEqual(negTimeRes.success, false, "Negative time must be rejected");
+
+			const zeroDurRes = await svc.handleShadowResumeMutation(
+				{ op: "save", videoId: "abc12345678", time: 50, duration: 0 },
+				null
+			);
+			assert.strictEqual(zeroDurRes.success, false, "Zero duration must be rejected");
+
+			const badOpRes = await svc.handleShadowResumeMutation({ op: "nuke" }, null);
+			assert.strictEqual(badOpRes.success, false, "Unsupported op must be rejected");
+
+			const delRes = await svc.handleShadowResumeMutation({ op: "delete", videoId: "delVid00001" }, null);
+			assert.strictEqual(delRes.success, true);
+			assert.strictEqual(delRes.removed, true);
+			assert.strictEqual(delRes.activeCount, 0);
+
+			mock.localData.shinkuYtToolsEnabled = false;
+			const disabledTabRes = await svc.handleShadowResumeMutation(
+				{ op: "save", videoId: "abc12345678", time: 50, duration: 500 },
+				{ tab: { id: 1, url: "https://www.youtube.com/watch?v=abc12345678" } }
+			);
+			assert.strictEqual(disabledTabRes.success, false, "Disabled tools must reject tab shadow resume writes");
+		} finally {
+			globalThis.chrome = prevChrome;
+		}
+	}
+
+	// 4. Shadow resume yields to active shinkuLibrary bookmark, skips live streams & short videos, handles Dismiss & yt-navigate-start/pagehide
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=libYield001", runScripts: "outside-only" }
+		);
+		try {
+			const playerEl = dom.window.document.getElementById("movie_player");
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 0;
+			let duration = 1200;
+			let isLive = false;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => duration, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+			playerEl.getVideoData = () => ({ video_id: "libYield001", isLive });
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["video-player-settings"]["force-seek-to-saved"] = true;
+			settings["shadow-resume-settings"]["shadow-resume-mode"] = "auto";
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			// Library arrives first with 300s bookmark
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__Library",
+						data: { libYield001: { id: "libYield001", currentTime: 300, done: false } },
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(currentTime, 300, "Library applyFastResume should seek to 300s");
+
+			// Shadow resume arrives with 700s -> must yield to active library resume
+			currentTime = 2;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							libYield001: { videoId: "libYield001", time: 700, duration: 1200, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(currentTime, 2, "Shadow resume must yield when applyFastResume already applied");
+
+			// yt-navigate-start flushes shadow progress
+			posted.length = 0;
+			currentTime = 450;
+			dom.window.dispatchEvent(new dom.window.Event("yt-navigate-start"));
+			const navFlush = posted.find((m) => m?.type === "SHINKU__saveShadowResume");
+			assert.ok(navFlush, "yt-navigate-start must flush shadow progress");
+			assert.strictEqual(navFlush.data.time, 450);
+
+			// Live stream must skip recording
+			posted.length = 0;
+			isLive = true;
+			currentTime = 500;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+				false,
+				"Live stream must not record shadow progress"
+			);
+
+			// Short video (< minDuration) must skip recording
+			isLive = false;
+			duration = 30;
+			currentTime = 20;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+				false,
+				"Videos shorter than shadow-resume-min-duration must not record shadow progress"
+			);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 5. Popup Channels UI: filter pills, search, manual URL parsing, unchecking last chip disables protection, remove button
+	{
+		const popupHtml = fs.readFileSync(path.join(ROOT, "popup.html"), "utf8");
+		const dom = new JSDOM(popupHtml, { url: "chrome-extension://test/popup.html" });
+		const prevDoc = globalThis.document;
+		const prevWin = globalThis.window;
+		const prevChrome = globalThis.chrome;
+		const prevDefaults = globalThis.SHINKU_YT_DEFAULTS;
+		const prevSchema = globalThis.SHINKU_YT_UI_SCHEMA;
+		const prevCats = globalThis.SHINKU_YT_CHANNEL_FILTER_CATEGORIES;
+		try {
+			globalThis.document = dom.window.document;
+			globalThis.window = dom.window;
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuSubscribedChannels: {
+					syncedAt: Date.now(),
+					channels: [
+						{ key: "UCsub00000000001", channelId: "UCsub00000000001", handle: "@subone", name: "Sub One", avatar: "" },
+						{ key: "UCsub00000000002", channelId: "UCsub00000000002", handle: "@subtwo", name: "Sub Two", avatar: "" },
+					],
+				},
+			});
+			globalThis.chrome = mock.chrome;
+
+			const defaultsSrc = fs.readFileSync(path.join(ROOT, "yt-tools/yt_defaults.js"), "utf8");
+			new Function(defaultsSrc)();
+
+			const { createYouTubeToolsManager } = await import("../../popup/popup_youtube.js");
+			const manager = createYouTubeToolsManager({});
+			await manager.initialize();
+			manager.switchSubview("channels", { persist: false });
+
+			// Add manual channel via full URL
+			const manualInput = dom.window.document.getElementById("yt-channel-manual-input");
+			const manualBtn = dom.window.document.getElementById("yt-channel-manual-add-btn");
+			manualInput.value = "https://www.youtube.com/@UrlCreator";
+			manualBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+			assert.ok(mock.localData.shinkuChannelFilterRules["@urlcreator"], "URL manual input should extract @handle");
+
+			// Filter pill: Protected shows only 1 card
+			const protPill = dom.window.document.querySelector('.yt-channel-filter-pill[data-channel-filter="protected"]');
+			protPill.click();
+			assert.strictEqual(dom.window.document.querySelectorAll(".yt-channel-card").length, 1);
+
+			// Filter pill: Subscribed shows 2 cards
+			const subPill = dom.window.document.querySelector('.yt-channel-filter-pill[data-channel-filter="subscribed"]');
+			subPill.click();
+			assert.strictEqual(dom.window.document.querySelectorAll(".yt-channel-card").length, 2);
+
+			// Search narrows to 1 card
+			const searchInput = dom.window.document.getElementById("yt-channel-search-input");
+			searchInput.value = "subtwo";
+			searchInput.dispatchEvent(new dom.window.Event("input"));
+			assert.strictEqual(dom.window.document.querySelectorAll(".yt-channel-card").length, 1);
+
+			// Reset search & switch to Protected, click Live then click Live again -> disables protection
+			searchInput.value = "";
+			searchInput.dispatchEvent(new dom.window.Event("input"));
+			protPill.click();
+			const liveChip = Array.from(dom.window.document.querySelectorAll(".yt-channel-chip")).find(
+				(c) => c.textContent === "Live"
+			);
+			liveChip.click();
+			await new Promise((r) => setTimeout(r, 20));
+			assert.deepStrictEqual(mock.localData.shinkuChannelFilterRules["@urlcreator"].exemptFilters, ["live"]);
+
+			const liveChip2 = Array.from(dom.window.document.querySelectorAll(".yt-channel-chip")).find(
+				(c) => c.textContent === "Live"
+			);
+			liveChip2.click();
+			await new Promise((r) => setTimeout(r, 20));
+			assert.strictEqual(
+				mock.localData.shinkuChannelFilterRules["@urlcreator"],
+				undefined,
+				"Unchecking last active filter chip must remove channel protection"
+			);
+		} finally {
+			globalThis.document = prevDoc;
+			globalThis.window = prevWin;
+			globalThis.chrome = prevChrome;
+			globalThis.SHINKU_YT_DEFAULTS = prevDefaults;
+			globalThis.SHINKU_YT_UI_SCHEMA = prevSchema;
+			globalThis.SHINKU_YT_CHANNEL_FILTER_CATEGORIES = prevCats;
+			dom.window.close();
+		}
+	}
+
+	// 6. Standalone export parity check (export_standalone.py includes channels + shadow resume wiring)
+	{
+		const exportPy = fs.readFileSync(path.join(ROOT, "yt-tools/export_standalone.py"), "utf8");
+		assert.ok(
+			exportPy.includes("shinku_yt_shadow_resume_mutate") && exportPy.includes("handleShadowResumeMutation"),
+			"export_standalone.py must wire shinku_yt_shadow_resume_mutate"
+		);
+		assert.ok(
+			exportPy.includes("shinku_yt_sync_subscriptions") && exportPy.includes("handleSyncYouTubeSubscriptions"),
+			"export_standalone.py must wire shinku_yt_sync_subscriptions"
+		);
+		assert.ok(
+			exportPy.includes('id="yt-tools-channels-panel"') && exportPy.includes('id="yt-shadow-resume-settings"'),
+			"export_standalone.py popup HTML must include Channels panel and Shadow Resume settings group"
+		);
+	}
+}
+
+async function testYtStage1FixRegressions() {
+	// 1. Empty string "" in numeric Shadow Resume settings falls back to defaults (never coerces to 0)
+	{
+		const svc = await import("../../background/yt_tools_service.js");
+		const now = Date.now();
+		const map = {
+			active1: { videoId: "active1", time: 200, duration: 1000, updatedAt: now - 2 * 86400 * 1000 },
+			done1: {
+				videoId: "done1",
+				time: 980,
+				duration: 1000,
+				updatedAt: now - 1 * 86400 * 1000,
+				completed: true,
+				completedAt: now - 1 * 86400 * 1000,
+			},
+		};
+		const pruned = svc.normalizeAndPruneShadowResumeMap(map, {
+			retentionDays: "",
+			completedRetentionDays: "",
+			now,
+		});
+		assert.ok(pruned.active1, 'Empty string retentionDays must fall back to default 7d, not 0');
+		assert.ok(pruned.done1, 'Empty string completedRetentionDays must fall back to default 3d, not 0');
+	}
+
+	// 2. Out-of-order SHINKU__Library arriving after SHINKU__shadowResume dismisses shadow toast and applies fast resume
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=raceLibVid1", runScripts: "outside-only" }
+		);
+		try {
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 1;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 1800, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["shadow-resume-settings"]["shadow-resume-mode"] = "prompt";
+			settings["video-player-settings"]["force-seek-to-saved"] = true;
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							raceLibVid1: { videoId: "raceLibVid1", time: 300, duration: 1800, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.ok(
+				dom.window.document.getElementById("shinku-shadow-resume-toast"),
+				"Shadow toast renders before library arrives"
+			);
+
+			// Library arrives with active bookmark -> dismisses shadow toast and seeks to library time
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__Library",
+						data: {
+							raceLibVid1: { id: "raceLibVid1", currentTime: 900, done: false },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("shinku-shadow-resume-toast"),
+				null,
+				"SHINKU__Library with active bookmark must dismiss shadow resume toast"
+			);
+			assert.strictEqual(currentTime, 900, "applyFastResume must seek to library timestamp");
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 3. Disabling tools clears cached shadow resume state so re-enabling does not auto-resume cleared entries
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=toggleOff01", runScripts: "outside-only" }
+		);
+		try {
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 0;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 1800, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							toggleOff01: { videoId: "toggleOff01", time: 500, duration: 1800, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(currentTime, 500);
+
+			// Toggle OFF -> reset playback to 0 -> toggle ON without re-delivering shadow entry
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__toolsDisabled", data: {} },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			currentTime = 0;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__toolsEnabled", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(currentTime, 0, "Re-enabling tools must not auto-resume stale pre-disable shadow entry");
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 4. Popup: changing shadow-resume-completed-retention-days updates footer counts immediately & combined onChanged does not drop settings
+	{
+		const popupHtml = fs.readFileSync(path.join(ROOT, "popup.html"), "utf8");
+		const dom = new JSDOM(popupHtml, { url: "chrome-extension://test/popup.html" });
+		const prevDoc = globalThis.document;
+		const prevWin = globalThis.window;
+		const prevChrome = globalThis.chrome;
+		const prevDefaults = globalThis.SHINKU_YT_DEFAULTS;
+		const prevSchema = globalThis.SHINKU_YT_UI_SCHEMA;
+		try {
+			globalThis.document = dom.window.document;
+			globalThis.window = dom.window;
+			const now = Date.now();
+			const onChangedListeners = [];
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuShadowResume: {
+					act1: { videoId: "act1", time: 100, duration: 500, updatedAt: now },
+					done1: {
+						videoId: "done1",
+						time: 490,
+						duration: 500,
+						updatedAt: now,
+						completed: true,
+						completedAt: now,
+					},
+				},
+			});
+			const origAddListener = mock.chrome.storage.onChanged.addListener;
+			mock.chrome.storage.onChanged.addListener = (fn) => {
+				onChangedListeners.push(fn);
+				return origAddListener(fn);
+			};
+			globalThis.chrome = mock.chrome;
+
+			const defaultsSrc = fs.readFileSync(path.join(ROOT, "yt-tools/yt_defaults.js"), "utf8");
+			new Function(defaultsSrc)();
+
+			const { createYouTubeToolsManager } = await import("../../popup/popup_youtube.js");
+			const manager = createYouTubeToolsManager({});
+			await manager.initialize();
+
+			const countEl = dom.window.document.getElementById("yt-shadow-resume-count");
+			const clearCompletedBtn = dom.window.document.getElementById("yt-shadow-resume-clear-completed-btn");
+			assert.strictEqual(countEl.textContent, "In-progress: 1 · Completed: 1");
+			assert.strictEqual(clearCompletedBtn.disabled, false);
+
+			// Change completed-retention-days input from 3 -> 0
+			const completedRetInput = dom.window.document.getElementById("yt-setting-shadow-resume-completed-retention-days");
+			assert.ok(completedRetInput, "Completed retention input should exist");
+			completedRetInput.value = "0";
+			completedRetInput.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+			await new Promise((r) => setTimeout(r, 20));
+			assert.strictEqual(
+				countEl.textContent,
+				"In-progress: 1 · Completed: 0",
+				"Changing completed retention to 0 must immediately update footer count"
+			);
+			assert.strictEqual(clearCompletedBtn.disabled, true);
+
+			// Combined onChanged with channel rules + settings must not skip settings sync
+			const updatedSettings = JSON.parse(JSON.stringify(globalThis.SHINKU_YT_DEFAULTS));
+			updatedSettings["shadow-resume-settings"]["shadow-resume-complete-percent"] = 85;
+			for (const fn of onChangedListeners) {
+				fn(
+					{
+						shinkuChannelFilterRules: { newValue: {} },
+						shinkuExtensionSettings: { newValue: updatedSettings },
+					},
+					"local"
+				);
+			}
+			const pctInput = dom.window.document.getElementById("yt-setting-shadow-resume-complete-percent");
+			assert.strictEqual(pctInput.value, "85", "Combined storage.onChanged must still sync shinkuExtensionSettings");
+		} finally {
+			globalThis.document = prevDoc;
+			globalThis.window = prevWin;
+			globalThis.chrome = prevChrome;
+			globalThis.SHINKU_YT_DEFAULTS = prevDefaults;
+			globalThis.SHINKU_YT_UI_SCHEMA = prevSchema;
+			dom.window.close();
+		}
+	}
+}
+
+async function testYtStage2AuditRegressions() {
+	// 1. Outro anti-spam: crossing completion threshold emits only ONE complete (or remove when retention=0)
+	//    across repeated pause, pagehide, yt-navigate-start, and SHINKU__NEW_YOUTUBE_URL flushes
+	for (const completedDays of [3, 0]) {
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=outroSpam01", runScripts: "outside-only" }
+		);
+		try {
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 500;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 1000, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["shadow-resume-settings"]["shadow-resume-completed-retention-days"] = completedDays;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							outroSpam01: { videoId: "outroSpam01", time: 500, duration: 1000, updatedAt: Date.now() },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			posted.length = 0;
+			// Cross 95% threshold at 960s, then fire multiple outro events from 960s -> 995s
+			currentTime = 960;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			currentTime = 975;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			currentTime = 985;
+			dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+			currentTime = 995;
+			dom.window.dispatchEvent(new dom.window.Event("yt-navigate-start"));
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__NEW_YOUTUBE_URL", videoId: "nextVideo02" },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			const shadowSaves = posted.filter((m) => m?.type === "SHINKU__saveShadowResume");
+			assert.strictEqual(
+				shadowSaves.length,
+				1,
+				`Expected exactly 1 completion write during outro (completedDays=${completedDays}), got ${shadowSaves.length}`
+			);
+			if (completedDays > 0) {
+				assert.strictEqual(shadowSaves[0].data.completed, true);
+			} else {
+				assert.strictEqual(shadowSaves[0].data.remove, true);
+			}
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 2. Same-session replay (no reload) + full storage round-trip strips completed & completedAt without double-counting
+	{
+		const svc = await import("../../background/yt_tools_service.js");
+		const prevChrome = globalThis.chrome;
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=replayVid01", runScripts: "outside-only" }
+		);
+		try {
+			const now = Date.now();
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuExtensionSettings: {
+					"shadow-resume-settings": {
+						"shadow-resume-retention-days": 7,
+						"shadow-resume-completed-retention-days": 3,
+					},
+				},
+				shinkuShadowResume: {
+					replayVid01: { videoId: "replayVid01", time: 400, duration: 1000, updatedAt: now },
+				},
+			});
+			globalThis.chrome = mock.chrome;
+			const ytSender = { tab: { id: 3, url: "https://www.youtube.com/watch?v=replayVid01" } };
+
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 400;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 1000, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__shadowResume", data: { ...mock.localData.shinkuShadowResume } },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			// Finish video -> mark completed in content & service
+			posted.length = 0;
+			currentTime = 980;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const compMsg = posted.find((m) => m?.type === "SHINKU__saveShadowResume" && m.data?.completed === true);
+			assert.ok(compMsg, "Video should emit completed: true on finish");
+			const compRes = await svc.handleShadowResumeMutation(
+				{ op: "complete", videoId: compMsg.data.videoId, time: compMsg.data.time, duration: compMsg.data.duration },
+				ytSender
+			);
+			assert.strictEqual(compRes.activeCount, 0);
+			assert.strictEqual(compRes.completedCount, 1);
+
+			// Same-session replay: seek back to 0:00, pause at 10s (stays completed), then advance to 25s (re-activates!)
+			posted.length = 0;
+			currentTime = 10;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			assert.strictEqual(
+				posted.some((m) => m?.type === "SHINKU__saveShadowResume"),
+				false,
+				"Same-session replay < 15s must keep video completed"
+			);
+
+			currentTime = 25;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const saveMsg = posted.find(
+				(m) => m?.type === "SHINKU__saveShadowResume" && !m.data?.completed && !m.data?.remove
+			);
+			assert.ok(saveMsg, "Same-session replay past 15s must emit active save");
+			const saveRes = await svc.handleShadowResumeMutation(
+				{ op: "save", videoId: saveMsg.data.videoId, time: saveMsg.data.time, duration: saveMsg.data.duration },
+				ytSender
+			);
+			assert.strictEqual(saveRes.activeCount, 1);
+			assert.strictEqual(saveRes.completedCount, 0);
+			assert.strictEqual(Object.keys(mock.localData.shinkuShadowResume).length, 1);
+			assert.strictEqual(mock.localData.shinkuShadowResume.replayVid01.completed, undefined);
+			assert.strictEqual(mock.localData.shinkuShadowResume.replayVid01.completedAt, undefined);
+		} finally {
+			globalThis.chrome = prevChrome;
+			dom.window.close();
+		}
+	}
+
+	// 3. Edge case: complete-remaining-sec >= duration must NOT prematurely complete at 20s; falls back to percent
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=shortRem001", runScripts: "outside-only" }
+		);
+		try {
+			const video = dom.window.document.querySelector("video");
+			let currentTime = 0;
+			Object.defineProperty(video, "currentTime", {
+				get: () => currentTime,
+				set: (v) => {
+					currentTime = v;
+				},
+				configurable: true,
+			});
+			Object.defineProperty(video, "duration", { get: () => 120, configurable: true });
+			Object.defineProperty(video, "readyState", { get: () => 4, configurable: true });
+
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["shadow-resume-settings"]["shadow-resume-complete-percent"] = 95;
+			settings["shadow-resume-settings"]["shadow-resume-complete-remaining-sec"] = 180;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__shadowResume", data: {} },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			// At 20s on a 120s video (remaining=100 <= 180), must save active progress rather than completing immediately
+			posted.length = 0;
+			currentTime = 20;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const activeSave = posted.find(
+				(m) => m?.type === "SHINKU__saveShadowResume" && !m.data?.completed && !m.data?.remove
+			);
+			assert.ok(activeSave, "remainingSec >= duration must not prematurely complete at 20s");
+
+			// Reaching 95% (114s) still completes via completePercent
+			posted.length = 0;
+			currentTime = 115;
+			video.dispatchEvent(new dom.window.Event("pause"));
+			const pctComplete = posted.find(
+				(m) => m?.type === "SHINKU__saveShadowResume" && m.data?.completed === true
+			);
+			assert.ok(pctComplete, "Video should still complete when crossing completePercent (95%)");
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 4. Settings backup/restore round-trip: preserves 3 new Shadow Resume settings, excludes shinkuShadowResume,
+	//    and caps merged shinkuChannelFilterRules at 500
+	{
+		const prevChrome = globalThis.chrome;
+		const { storage } = await import("../../background/storage_instance.js");
+		const { nativeLink } = await import("../../utils/nativeLink.js");
+		const { handleExportSettings, handleImportFromFile } = await import(
+			"../../background/handlers/import_export.js"
+		);
+		const origGet = storage.get.bind(storage);
+		const origSet = storage.set.bind(storage);
+		const origWithLock = storage.withLock.bind(storage);
+		const origCall = nativeLink.call.bind(nativeLink);
+		try {
+			const now = Date.now();
+			const existingRules = {};
+			for (let i = 0; i < 300; i++) {
+				existingRules[`@exist${i}`] = {
+					key: `@exist${i}`,
+					handle: `@exist${i}`,
+					name: `Exist ${i}`,
+					exemptFilters: ["all"],
+					source: "manual",
+					updatedAt: now,
+				};
+			}
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuExtensionSettings: {
+					"shadow-resume-settings": {
+						"shadow-resume-master": true,
+						"shadow-resume-complete-percent": 82,
+						"shadow-resume-complete-remaining-sec": 45,
+						"shadow-resume-completed-retention-days": 5,
+					},
+				},
+				shinkuShadowResume: {
+					activeVid: { videoId: "activeVid", time: 120, duration: 600, updatedAt: now },
+					doneVid: {
+						videoId: "doneVid",
+						time: 590,
+						duration: 600,
+						updatedAt: now,
+						completed: true,
+						completedAt: now,
+					},
+				},
+				shinkuChannelFilterRules: existingRules,
+			});
+			mock.chrome.runtime.getManifest = () => ({ version: "1.0.0" });
+			mock.chrome.runtime.sendMessage = (msg, cb) => {
+				const res = msg?.action === "show_popup_confirmation" ? { confirmed: true } : { success: true };
+				if (typeof cb === "function") cb(res);
+				return Promise.resolve(res);
+			};
+			mock.chrome.contextMenus = {
+				removeAll: (cb) => {
+					if (typeof cb === "function") cb();
+				},
+				create: () => {},
+			};
+			globalThis.chrome = mock.chrome;
+
+			let mockAppData = {
+				folders: {},
+				folderOrder: [],
+				settings: { uiPreferences: { global: {}, domains: {} } },
+			};
+			storage.get = async () => mockAppData;
+			storage.set = async (next) => {
+				mockAppData = next;
+			};
+			storage.withLock = async (fn) => fn();
+
+			let exportedPayload = null;
+			nativeLink.call = async (action, payload) => {
+				if (action === "export_playlists") {
+					exportedPayload = payload.data;
+					return { success: true };
+				}
+				if (action === "import_from_file") {
+					return { success: true, data: exportedPayload };
+				}
+				return { success: true };
+			};
+
+			await handleExportSettings({ filename: "test_settings.json" });
+			assert.ok(exportedPayload?.youtubeTools, "Export should include youtubeTools");
+			assert.strictEqual(
+				exportedPayload.youtubeTools.settings["shadow-resume-settings"]["shadow-resume-complete-percent"],
+				82
+			);
+			assert.strictEqual(
+				exportedPayload.youtubeTools.settings["shadow-resume-settings"]["shadow-resume-complete-remaining-sec"],
+				45
+			);
+			assert.strictEqual(
+				exportedPayload.youtubeTools.settings["shadow-resume-settings"]["shadow-resume-completed-retention-days"],
+				5
+			);
+			assert.strictEqual(
+				exportedPayload.youtubeTools.shadowResume,
+				undefined,
+				"Ephemeral shinkuShadowResume must be excluded from settings backup"
+			);
+
+			// Prepare 300 imported rules + clear local shadow-resume settings, then import
+			const importedRules = {};
+			for (let i = 0; i < 300; i++) {
+				importedRules[`@import${i}`] = {
+					key: `@import${i}`,
+					handle: `@import${i}`,
+					name: `Import ${i}`,
+					exemptFilters: ["shorts"],
+					source: "manual",
+					updatedAt: now,
+				};
+			}
+			exportedPayload.youtubeTools.channelFilterRules = importedRules;
+			mock.localData.shinkuExtensionSettings = {};
+
+			await handleImportFromFile({ filename: "test_settings.json" });
+			const restoredShadowCfg = mock.localData.shinkuExtensionSettings["shadow-resume-settings"];
+			assert.strictEqual(restoredShadowCfg["shadow-resume-complete-percent"], 82);
+			assert.strictEqual(restoredShadowCfg["shadow-resume-complete-remaining-sec"], 45);
+			assert.strictEqual(restoredShadowCfg["shadow-resume-completed-retention-days"], 5);
+
+			const mergedRulesCount = Object.keys(mock.localData.shinkuChannelFilterRules).length;
+			assert.strictEqual(mergedRulesCount, 500, "Merged channel filter rules must be capped at MAX_CHANNEL_RULES=500");
+			assert.ok(
+				mock.localData.shinkuChannelFilterRules["@import0"],
+				"Imported channel rules should be prioritized within the 500-entry cap"
+			);
+		} finally {
+			storage.get = origGet;
+			storage.set = origSet;
+			storage.withLock = origWithLock;
+			nativeLink.call = origCall;
+			globalThis.chrome = prevChrome;
+		}
+	}
+
+	// 5. SHINKU__toolsDisabled -> SHINKU__toolsEnabled requests SHINKU__requestShadowResume when cache was cleared
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<div id="movie_player"><video class="html5-main-video"></video></div>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=reEnable001", runScripts: "outside-only" }
+		);
+		try {
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__toolsDisabled", data: {} },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			posted.length = 0;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__toolsEnabled", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.ok(
+				posted.some((m) => m?.type === "SHINKU__requestShadowResume"),
+				"Re-enabling tools when shadowResumeLoaded is false must request fresh shadow resume data"
+			);
+		} finally {
+			dom.window.close();
+		}
+	}
+}
+
+async function testYtSixEnhancements() {
+	// 1. Shadow Progress Bar & "Done" Badge on Thumbnails (classic + modern + toggle/cleanup)
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<ytd-rich-item-renderer>
+					<ytd-thumbnail><a href="/watch?v=progVid0001"></a></ytd-thumbnail>
+				</ytd-rich-item-renderer>
+				<yt-lockup-view-model>
+					<a href="/watch?v=doneVid0002">
+						<yt-thumbnail-view-model></yt-thumbnail-view-model>
+					</a>
+				</yt-lockup-view-model>
+			</body></html>`,
+			{ url: "https://www.youtube.com/", runScripts: "outside-only" }
+		);
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			assert.strictEqual(
+				settings["shadow-resume-settings"]["shadow-resume-thumbnail-overlays"],
+				true,
+				"shadow-resume-thumbnail-overlays should default to true"
+			);
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			const now = Date.now();
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__shadowResume",
+						data: {
+							progVid0001: { videoId: "progVid0001", time: 250, duration: 1000, updatedAt: now },
+							doneVid0002: {
+								videoId: "doneVid0002",
+								time: 990,
+								duration: 1000,
+								updatedAt: now,
+								completed: true,
+								completedAt: now,
+							},
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			const bar = dom.window.document.querySelector("ytd-thumbnail > .shinku-shadow-thumb-bar");
+			const fill = bar?.querySelector(".shinku-shadow-thumb-fill");
+			assert.ok(bar && fill, "In-progress classic card should render shadow progress bar");
+			assert.strictEqual(parseFloat(fill.style.width), 25);
+
+			const doneBadge = dom.window.document.querySelector(
+				"yt-thumbnail-view-model > .shinku-shadow-done-badge"
+			);
+			assert.ok(doneBadge, "Completed modern card should render Done badge");
+			assert.strictEqual(doneBadge.textContent, "Done");
+
+			// Toggle OFF -> overlays cleaned up immediately
+			const disabledOverlaySettings = JSON.parse(JSON.stringify(settings));
+			disabledOverlaySettings["shadow-resume-settings"]["shadow-resume-thumbnail-overlays"] = false;
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__updateUserSetting", data: disabledOverlaySettings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(
+				dom.window.document.querySelectorAll(".shinku-shadow-thumb-bar, .shinku-shadow-done-badge").length,
+				0,
+				"Disabling shadow-resume-thumbnail-overlays must immediately remove overlays"
+			);
+
+			// Toggle ON -> overlays restored
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__updateUserSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(
+				dom.window.document.querySelectorAll(".shinku-shadow-thumb-bar").length,
+				1,
+				"Re-enabling overlay toggle must restore progress bar"
+			);
+			assert.strictEqual(
+				dom.window.document.querySelectorAll(".shinku-shadow-done-badge").length,
+				1,
+				"Re-enabling overlay toggle must restore Done badge"
+			);
+
+			// Clearing shadow resume cleans up overlays
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__updatingShadowResume", data: {} },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(
+				dom.window.document.querySelectorAll(".shinku-shadow-thumb-bar, .shinku-shadow-done-badge").length,
+				0,
+				"Clearing shadow resume must clean up overlays"
+			);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 2 & 6. Duration Filter + Peek Hidden with Reason Tags + Channel Exemption for duration
+	{
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<ytd-video-renderer id="card-short-clip">
+					<ytd-thumbnail-overlay-time-status-renderer><span id="text">0:45</span></ytd-thumbnail-overlay-time-status-renderer>
+					<a id="video-title">Clickbait Clip</a>
+					<ytd-channel-name><a href="/@normalchan">NormalChan</a></ytd-channel-name>
+				</ytd-video-renderer>
+				<yt-lockup-view-model id="card-long-vod">
+					<yt-thumbnail-badge-view-model><badge-shape class="yt-badge-shape__text">2:30:00</badge-shape></yt-thumbnail-badge-view-model>
+					<h3 class="yt-lockup-metadata-view-model__title">Long VOD</h3>
+					<a href="/@exemptchan">ExemptChan</a>
+				</yt-lockup-view-model>
+				<ytd-video-renderer id="card-live">
+					<ytd-thumbnail-overlay-time-status-renderer overlay-style="LIVE"><span id="text">LIVE</span></ytd-thumbnail-overlay-time-status-renderer>
+					<a id="video-title">Live Stream</a>
+				</ytd-video-renderer>
+				<ytd-video-renderer id="card-normal">
+					<ytd-thumbnail-overlay-time-status-renderer><span id="text">12:30</span></ytd-thumbnail-overlay-time-status-renderer>
+					<a id="video-title">Regular Video</a>
+				</ytd-video-renderer>
+			</body></html>`,
+			{ url: "https://www.youtube.com/", runScripts: "outside-only" }
+		);
+		try {
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			assert.ok(
+				dom.window.SHINKU_YT_CHANNEL_FILTER_CATEGORIES.some((c) => c.id === "duration"),
+				"duration category must exist in SHINKU_YT_CHANNEL_FILTER_CATEGORIES"
+			);
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			settings["frame-removal-settings"]["live-removal"] = false;
+			settings["frame-removal-settings"]["duration-filter-enable"] = true;
+			settings["frame-removal-settings"]["min-duration-sec"] = 120;
+			settings["frame-removal-settings"]["max-duration-sec"] = 3600;
+			settings["frame-removal-settings"]["blocked-keywords"] = "clickbait";
+
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+
+			const shortCard = dom.window.document.getElementById("card-short-clip");
+			const longCard = dom.window.document.getElementById("card-long-vod");
+			const liveCard = dom.window.document.getElementById("card-live");
+			const normalCard = dom.window.document.getElementById("card-normal");
+
+			assert.strictEqual(shortCard.style.display, "none", "Short non-Short clip (<120s) should be hidden");
+			assert.strictEqual(longCard.style.display, "none", "Long VOD (>3600s) should be hidden");
+			assert.notStrictEqual(liveCard.style.display, "none", "LIVE badge must be ignored by duration filter");
+			assert.notStrictEqual(normalCard.style.display, "none", "Normal 12:30 video must stay visible");
+
+			// Peek Hidden ON -> unhides cards with dashed outline class and reason pill
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__peekHidden", data: { enabled: true } },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.notStrictEqual(shortCard.style.display, "none", "Peek Hidden ON must unhide filtered card");
+			assert.ok(shortCard.classList.contains("shinku-peek-hidden"));
+			const shortBadge = shortCard.querySelector(".shinku-peek-reason-badge");
+			assert.ok(shortBadge, "Peek Hidden must render reason pill");
+			assert.ok(
+				shortBadge.textContent.includes("duration") && shortBadge.textContent.includes("keyword"),
+				`Reason pill should show all matched reasons, got: ${shortBadge.textContent}`
+			);
+
+			// Peek Hidden OFF -> immediately restores hiding without reload
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__peekHidden", data: { enabled: false } },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(shortCard.style.display, "none", "Peek Hidden OFF must immediately re-hide card");
+			assert.strictEqual(shortCard.querySelector(".shinku-peek-reason-badge"), null);
+
+			// Exempt @exemptchan from "duration" -> longCard is restored
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__updateChannelFilterRules",
+						data: {
+							"@exemptchan": {
+								key: "@exemptchan",
+								handle: "@exemptchan",
+								name: "ExemptChan",
+								exemptFilters: ["duration"],
+							},
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.notStrictEqual(
+				longCard.style.display,
+				"none",
+				"Channel exempted from duration filter must not be hidden"
+			);
+			assert.strictEqual(shortCard.style.display, "none", "Non-exempt card must remain hidden");
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 3. One-Click "Filter-Proof Channel" on YouTube + handleChannelRuleMutation
+	{
+		const mock = createChromeMock({
+			shinkuYtToolsEnabled: true,
+			shinkuChannelFilterRules: {
+				"@granchan": {
+					key: "@granchan",
+					handle: "@granchan",
+					name: "Granular Channel",
+					exemptFilters: ["live"],
+					source: "manual",
+					updatedAt: 1000,
+				},
+			},
+		});
+		const prevChrome = globalThis.chrome;
+		try {
+			globalThis.chrome = mock.chrome;
+			const { handleChannelRuleMutation } = await import("../../background/yt_tools_service.js");
+			const ytSender = { tab: { id: 1, url: "https://www.youtube.com/watch?v=abc12345678" } };
+
+			// Toggle ON on channel with existing granular rule -> adds "all" while preserving "live"
+			const onRes = await handleChannelRuleMutation(
+				{ op: "toggle_all", handle: "@granchan", name: "Granular Channel" },
+				ytSender
+			);
+			assert.strictEqual(onRes.success, true);
+			assert.strictEqual(onRes.isFilterProof, true);
+			assert.deepStrictEqual(
+				mock.localData.shinkuChannelFilterRules["@granchan"].exemptFilters,
+				["all", "live"],
+				"Toggling all ON must preserve existing granular filters"
+			);
+
+			// Toggle OFF -> removes "all" and preserves "live"
+			const offRes = await handleChannelRuleMutation(
+				{ op: "toggle_all", handle: "@granchan", name: "Granular Channel" },
+				ytSender
+			);
+			assert.strictEqual(offRes.success, true);
+			assert.strictEqual(offRes.isFilterProof, false);
+			assert.deepStrictEqual(
+				mock.localData.shinkuChannelFilterRules["@granchan"].exemptFilters,
+				["live"],
+				"Toggling all OFF must preserve previously configured granular filters"
+			);
+
+			// Toggle ON then OFF on a brand-new channel -> adds then removes completely
+			const newOn = await handleChannelRuleMutation(
+				{ op: "toggle_all", channelId: "UC1234567890abcdef", handle: "@newchan", name: "New Chan" },
+				ytSender
+			);
+			assert.strictEqual(newOn.isFilterProof, true);
+			assert.ok(mock.localData.shinkuChannelFilterRules.UC1234567890abcdef);
+			const newOff = await handleChannelRuleMutation(
+				{ op: "toggle_all", channelId: "UC1234567890abcdef", handle: "@newchan", name: "New Chan" },
+				ytSender
+			);
+			assert.strictEqual(newOff.isFilterProof, false);
+			assert.strictEqual(mock.localData.shinkuChannelFilterRules.UC1234567890abcdef, undefined);
+		} finally {
+			globalThis.chrome = prevChrome;
+		}
+
+		// DOM injection on /watch page + click + cleanup on disable
+		const dom = new JSDOM(
+			`<!DOCTYPE html><html><body>
+				<ytd-watch-metadata>
+					<div id="owner">
+						<ytd-channel-name><a href="/@watchchan">WatchChan</a></ytd-channel-name>
+					</div>
+				</ytd-watch-metadata>
+			</body></html>`,
+			{ url: "https://www.youtube.com/watch?v=chanBtn0001", runScripts: "outside-only" }
+		);
+		try {
+			const posted = [];
+			const origPost = dom.window.postMessage.bind(dom.window);
+			dom.window.postMessage = (msg, origin) => {
+				posted.push(msg);
+				return origPost(msg, origin);
+			};
+			runScriptInDom(dom, "yt-tools/yt_defaults.js");
+			dom.window.requestAnimationFrame = () => 1;
+			dom.window.cancelAnimationFrame = () => {};
+			runScriptInDom(dom, "yt-tools/yt_content.js", {
+				requestAnimationFrame: dom.window.requestAnimationFrame,
+				cancelAnimationFrame: dom.window.cancelAnimationFrame,
+			});
+			const settings = JSON.parse(JSON.stringify(dom.window.SHINKU_YT_DEFAULTS));
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__userSetting", data: settings },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			const btn = dom.window.document.getElementById("shinku-channel-filter-proof-btn");
+			assert.ok(btn, "Filter-Proof button should be injected on /watch page");
+			assert.strictEqual(btn.getAttribute("aria-pressed"), "false");
+			btn.click();
+			const toggleMsg = posted.find((m) => m?.type === "SHINKU__toggleChannelFilterProof");
+			assert.ok(toggleMsg, "Clicking Filter-Proof button must post SHINKU__toggleChannelFilterProof");
+			assert.strictEqual(toggleMsg.data.handle, "@watchchan");
+
+			// Live update when channel rules arrive
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: {
+						type: "SHINKU__updateChannelFilterRules",
+						data: {
+							"@watchchan": { key: "@watchchan", handle: "@watchchan", name: "WatchChan", exemptFilters: ["all"] },
+						},
+					},
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(btn.getAttribute("aria-pressed"), "true");
+			assert.strictEqual(btn.textContent, "✓ Filter-Proof");
+
+			// Clean up on toolsDisabled
+			dom.window.dispatchEvent(
+				new dom.window.MessageEvent("message", {
+					data: { type: "SHINKU__toolsDisabled", data: {} },
+					source: dom.window,
+					origin: dom.window.location.origin,
+				})
+			);
+			assert.strictEqual(
+				dom.window.document.getElementById("shinku-channel-filter-proof-btn"),
+				null,
+				"Filter-Proof button must be removed when tools are disabled"
+			);
+		} finally {
+			dom.window.close();
+		}
+	}
+
+	// 4. Shadow Resume -> MPV Handoff (Main Extension Only)
+	{
+		const {
+			resolveShadowResumeTimestamp,
+			applyShadowResumeHandoffToItem,
+		} = await import("../../background/shadow_resume_handoff.js");
+		const now = Date.now();
+		const baseSnapshot = {
+			shinkuYtToolsEnabled: true,
+			shinkuExtensionSettings: {
+				"shadow-resume-settings": {
+					"shadow-resume-master": true,
+					"shadow-resume-retention-days": 7,
+					"shadow-resume-complete-percent": 95,
+					"shadow-resume-complete-remaining-sec": 20,
+				},
+				"video-player-settings": {
+					"video-settings": true,
+					"force-seek-to-saved": true,
+				},
+			},
+			shinkuShadowResume: {
+				activeVid01: { videoId: "activeVid01", time: 345, duration: 1200, updatedAt: now },
+				doneVid0002: {
+					videoId: "doneVid0002",
+					time: 1190,
+					duration: 1200,
+					updatedAt: now,
+					completed: true,
+					completedAt: now,
+				},
+				expiredVid3: {
+					videoId: "expiredVid3",
+					time: 200,
+					duration: 1200,
+					updatedAt: now - 10 * 86400 * 1000,
+				},
+				libOwned004: { videoId: "libOwned004", time: 400, duration: 1200, updatedAt: now },
+			},
+			shinkuLibrary: {
+				libOwned004: { id: "libOwned004", currentTime: 600, duration: 1200, done: false },
+			},
+		};
+
+		// Falls back to shadow resume when resumeTime < 10 and no ?t=/#t=
+		const resActive = await applyShadowResumeHandoffToItem(
+			{ url: "https://www.youtube.com/watch?v=activeVid01", resumeTime: 4 },
+			baseSnapshot
+		);
+		assert.strictEqual(resActive.resumeTime, 345, "Should hand off active shadow resume timestamp to MPV");
+
+		// Explicit ?t= or #t= must not be overridden
+		assert.strictEqual(
+			resolveShadowResumeTimestamp(
+				{ url: "https://www.youtube.com/watch?v=activeVid01&t=90s", resumeTime: 0 },
+				baseSnapshot,
+				now
+			),
+			null,
+			"Explicit ?t= must prevent shadow handoff"
+		);
+		assert.strictEqual(
+			resolveShadowResumeTimestamp(
+				{ url: "https://www.youtube.com/watch?v=activeVid01#t=90", resumeTime: 0 },
+				baseSnapshot,
+				now
+			),
+			null,
+			"Explicit #t= must prevent shadow handoff"
+		);
+
+		// Existing resumeTime >= 10s must not be overridden
+		assert.strictEqual(
+			resolveShadowResumeTimestamp(
+				{ url: "https://www.youtube.com/watch?v=activeVid01", resumeTime: 25 },
+				baseSnapshot,
+				now
+			),
+			null,
+			"Existing resumeTime >= 10s must not be overridden"
+		);
+
+		// Yields to active shinkuLibrary bookmark
+		assert.strictEqual(
+			resolveShadowResumeTimestamp(
+				{ url: "https://www.youtube.com/watch?v=libOwned004", resumeTime: 0 },
+				baseSnapshot,
+				now
+			),
+			null,
+			"Shadow handoff must yield to active shinkuLibrary bookmark"
+		);
+
+		// Completed or expired shadow entries must not be used
+		assert.strictEqual(
+			resolveShadowResumeTimestamp(
+				{ url: "https://www.youtube.com/watch?v=doneVid0002", resumeTime: 0 },
+				baseSnapshot,
+				now
+			),
+			null,
+			"Completed shadow entry must not be handed off"
+		);
+		assert.strictEqual(
+			resolveShadowResumeTimestamp(
+				{ url: "https://www.youtube.com/watch?v=expiredVid3", resumeTime: 0 },
+				baseSnapshot,
+				now
+			),
+			null,
+			"Expired shadow entry must not be handed off"
+		);
+	}
+
+	// 5. Collapsible "Recent Shadow" Drawer + Peek Hidden Toggle in Popup
+	{
+		const popupHtml = fs.readFileSync(path.join(ROOT, "popup.html"), "utf8");
+		const dom = new JSDOM(popupHtml, { url: "chrome-extension://test/popup.html" });
+		const prevDoc = globalThis.document;
+		const prevWin = globalThis.window;
+		const prevChrome = globalThis.chrome;
+		const prevDefaults = globalThis.SHINKU_YT_DEFAULTS;
+		const prevSchema = globalThis.SHINKU_YT_UI_SCHEMA;
+		try {
+			globalThis.document = dom.window.document;
+			globalThis.window = dom.window;
+			const now = Date.now();
+			const openedUrls = [];
+			const promotedPayloads = [];
+			const mock = createChromeMock({
+				shinkuYtToolsEnabled: true,
+				shinkuShadowResume: {
+					recentVid01: {
+						videoId: "recentVid01",
+						title: "<img src=x onerror=alert(1)> My Video",
+						time: 125,
+						duration: 600,
+						updatedAt: now,
+					},
+					recentVid02: {
+						videoId: "recentVid02",
+						time: 45,
+						duration: 300,
+						updatedAt: now - 5000,
+					},
+				},
+			});
+			mock.chrome.tabs = {
+				create: async (opts) => {
+					openedUrls.push(opts.url);
+				},
+			};
+			mock.chrome.runtime.sendMessage = async (msg) => {
+				if (msg?.action === "shinku_yt_library_mutate" && msg.op === "save") {
+					promotedPayloads.push(msg);
+					return { success: true };
+				}
+				return { success: true };
+			};
+			globalThis.chrome = mock.chrome;
+
+			const defaultsSrc = fs.readFileSync(path.join(ROOT, "yt-tools/yt_defaults.js"), "utf8");
+			new Function(defaultsSrc)();
+
+			const { createYouTubeToolsManager } = await import("../../popup/popup_youtube.js");
+			const manager = createYouTubeToolsManager({});
+			await manager.initialize();
+
+			// Peek Hidden button starts OFF and toggles shinkuPeekHidden
+			const peekBtn = dom.window.document.getElementById("yt-peek-hidden-btn");
+			assert.ok(peekBtn, "Peek Hidden button should exist in popup header");
+			assert.strictEqual(peekBtn.getAttribute("aria-pressed"), "false");
+			peekBtn.click();
+			await new Promise((r) => setTimeout(r, 15));
+			assert.strictEqual(mock.localData.shinkuPeekHidden, true);
+			assert.strictEqual(peekBtn.getAttribute("aria-pressed"), "true");
+
+			// Recent Shadow drawer is collapsed by default
+			const drawer = dom.window.document.getElementById("yt-recent-shadow-drawer");
+			const summary = dom.window.document.getElementById("yt-recent-shadow-summary");
+			assert.ok(drawer && summary, "Recent Shadow drawer should render in Shadow Resume settings");
+			assert.strictEqual(drawer.open, false, "Recent Shadow drawer must be collapsed by default");
+			assert.strictEqual(summary.textContent, "Recent Shadow (2)");
+
+			const rows = dom.window.document.querySelectorAll(".yt-recent-shadow-row");
+			assert.strictEqual(rows.length, 2);
+			const firstTitle = rows[0].querySelector(".yt-recent-shadow-title");
+			assert.strictEqual(
+				firstTitle.textContent,
+				"<img src=x onerror=alert(1)> My Video",
+				"Title must be rendered via textContent (XSS-safe)"
+			);
+			assert.strictEqual(rows[0].querySelector("img"), null, "Must never inject HTML tags from title");
+			assert.strictEqual(
+				rows[1].querySelector(".yt-recent-shadow-title").textContent,
+				"recentVid02",
+				"Entries without title must fall back to videoId"
+			);
+
+			// Open at MM:SS + Promote to Library
+			rows[0].querySelector(".yt-recent-shadow-open-btn").click();
+			assert.strictEqual(openedUrls[0], "https://www.youtube.com/watch?v=recentVid01&t=125s");
+
+			rows[0].querySelector(".yt-recent-shadow-promote-btn").click();
+			await new Promise((r) => setTimeout(r, 15));
+			assert.strictEqual(promotedPayloads.length, 1);
+			assert.strictEqual(promotedPayloads[0].videoId, "recentVid01");
+			assert.strictEqual(promotedPayloads[0].promote, true);
+			assert.strictEqual(promotedPayloads[0].entry.currentTime, 125);
+		} finally {
+			globalThis.document = prevDoc;
+			globalThis.window = prevWin;
+			globalThis.chrome = prevChrome;
+			globalThis.SHINKU_YT_DEFAULTS = prevDefaults;
+			globalThis.SHINKU_YT_UI_SCHEMA = prevSchema;
+			dom.window.close();
+		}
+	}
+
+	// 6b. Audit regression fixes: non-clobbering promote + serialized channel rule import
+	{
+		const mock = createChromeMock({
+			shinkuYtToolsEnabled: true,
+			shinkuLibrary: {
+				existingDone: {
+					id: "existingDone",
+					videoId: "existingDone",
+					title: "Real Saved Title",
+					currentTime: 500,
+					duration: 600,
+					done: true,
+					doneAt: 123456,
+					updatedAt: 1000,
+				},
+			},
+			shinkuChannelFilterRules: {},
+		});
+		const prevChrome = globalThis.chrome;
+		try {
+			globalThis.chrome = mock.chrome;
+			const { handleYtLibraryMutation, handleChannelRuleMutation } = await import(
+				"../../background/yt_tools_service.js"
+			);
+
+			const promoRes = await handleYtLibraryMutation({
+				op: "save",
+				promote: true,
+				videoId: "existingDone",
+				entry: {
+					id: "existingDone",
+					videoId: "existingDone",
+					title: "YouTube Video (existingDone)",
+					currentTime: 120,
+					duration: 600,
+					done: false,
+					doneAt: null,
+				},
+			});
+			assert.strictEqual(promoRes.success, true);
+			const saved = mock.localData.shinkuLibrary.existingDone;
+			assert.strictEqual(saved.title, "Real Saved Title", "Promote must not overwrite real saved title");
+			assert.strictEqual(saved.currentTime, 500, "Promote must not regress existing higher currentTime");
+			assert.strictEqual(saved.done, true, "Promote must preserve existing done state");
+			assert.strictEqual(saved.doneAt, 123456, "Promote must preserve existing doneAt timestamp");
+
+			// Tab sender cannot call op: "import"
+			const blockedImport = await handleChannelRuleMutation(
+				{ op: "import", rules: { "@evil": { key: "@evil", handle: "@evil", exemptFilters: ["all"] } } },
+				{ tab: { id: 1, url: "https://www.youtube.com/" } }
+			);
+			assert.strictEqual(blockedImport.success, false);
+
+			// Background/popup import succeeds and sanitizes
+			const okImport = await handleChannelRuleMutation({
+				op: "import",
+				rules: {
+					"@imported": { key: "@imported", handle: "@imported", name: "Imported", exemptFilters: ["duration"] },
+				},
+			});
+			assert.strictEqual(okImport.success, true);
+			assert.strictEqual(okImport.imported, 1);
+			assert.deepStrictEqual(
+				mock.localData.shinkuChannelFilterRules["@imported"].exemptFilters,
+				["duration"]
+			);
+		} finally {
+			globalThis.chrome = prevChrome;
+		}
+	}
+}
+
 async function main() {
 	await testYtDefaults();
 	await testYtBridge();
@@ -4054,6 +7514,12 @@ async function main() {
 	await testYtSettingsComprehensiveAuditRegressions();
 	await testYtAuditRegressionGuards();
 	await testYtRound3AuditRegressions();
+	await testYtChannelFilterProofingAndSubscriptionSync();
+	await testYtShadowResumeLibrary();
+	await testYtStage1AuditExpansion();
+	await testYtStage1FixRegressions();
+	await testYtStage2AuditRegressions();
+	await testYtSixEnhancements();
 	console.log("All YouTube Tools unit tests passed!");
 }
 

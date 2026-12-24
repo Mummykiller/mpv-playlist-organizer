@@ -2447,4 +2447,351 @@ button.btn-closing::after {
 	accent-color: var(--accent-primary);
 	cursor: pointer;
 }
+
+/* --- YouTube Filter-Proof Channels Tab --- */
+#yt-tools-channels-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.yt-channels-toolbar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.yt-channels-sync-btn,
+.yt-channels-add-btn {
+	padding: 6px 10px;
+	font-size: 12px;
+	font-weight: 500;
+	color: #fff;
+	background-color: var(--accent-primary);
+	border: none;
+	border-radius: var(--radius);
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: background-color var(--transition-speed) ease, opacity var(--transition-speed) ease;
+}
+
+.yt-channels-sync-btn:hover:not(:disabled),
+.yt-channels-add-btn:hover:not(:disabled) {
+	background-color: var(--accent-primary-hover);
+}
+
+.yt-channels-sync-btn:disabled {
+	opacity: 0.6;
+	cursor: default;
+}
+
+.yt-channels-sync-meta {
+	font-size: 11.5px;
+	color: var(--text-secondary);
+	text-align: right;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.yt-channels-manual-row {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+}
+
+.yt-channels-input {
+	flex: 1;
+	min-width: 0;
+	padding: 6px 8px;
+	font-size: 12px;
+	background-color: var(--bg-primary);
+	color: var(--text-primary);
+	border: 1px solid var(--border-primary);
+	border-radius: var(--radius);
+}
+
+.yt-channels-filter-bar {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.yt-channels-filter-pills {
+	display: flex;
+	gap: 4px;
+	flex-wrap: wrap;
+}
+
+.yt-channel-filter-pill {
+	padding: 3px 8px;
+	font-size: 11px;
+	font-weight: 500;
+	color: var(--text-secondary);
+	background-color: var(--bg-secondary);
+	border: 1px solid var(--border-primary);
+	border-radius: 999px;
+	cursor: pointer;
+	transition: background-color var(--transition-speed) ease, color var(--transition-speed) ease, border-color var(--transition-speed) ease;
+}
+
+.yt-channel-filter-pill:hover {
+	color: var(--text-primary);
+	border-color: var(--border-hover);
+}
+
+.yt-channel-filter-pill.active {
+	color: #fff;
+	background-color: var(--accent-primary);
+	border-color: var(--accent-primary);
+}
+
+.yt-channels-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.yt-channel-card {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px 10px;
+	background-color: var(--bg-secondary);
+	border: 1px solid var(--border-primary);
+	border-radius: var(--radius);
+}
+
+.yt-channel-card.is-protected {
+	border-color: var(--accent-primary);
+}
+
+.yt-channel-card-top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.yt-channel-info {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.yt-channel-name {
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--text-primary);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.yt-channel-submeta {
+	font-size: 11px;
+	color: var(--text-secondary);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.yt-channel-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-shrink: 0;
+}
+
+.yt-channel-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+	padding-top: 4px;
+	border-top: 1px solid var(--border-primary);
+}
+
+.yt-channel-chip {
+	padding: 2px 7px;
+	font-size: 10.5px;
+	font-weight: 500;
+	color: var(--text-secondary);
+	background-color: var(--bg-primary);
+	border: 1px solid var(--border-primary);
+	border-radius: 999px;
+	cursor: pointer;
+	transition: background-color var(--transition-speed) ease, color var(--transition-speed) ease, border-color var(--transition-speed) ease;
+}
+
+.yt-channel-chip:hover {
+	color: var(--text-primary);
+	border-color: var(--border-hover);
+}
+
+.yt-channel-chip.active {
+	color: #fff;
+	background-color: var(--accent-primary);
+	border-color: var(--accent-primary);
+}
+
+.yt-shadow-resume-footer {
+	padding-top: 6px;
+	margin-top: 2px;
+	border-top: 1px solid var(--border-primary);
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.yt-shadow-resume-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.yt-shadow-resume-count {
+	font-size: 11.5px;
+	color: var(--text-secondary);
+}
+
+.yt-shadow-resume-clear-btn:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
+
+.yt-tools-header-top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	width: 100%;
+}
+
+.yt-peek-hidden-btn {
+	padding: 4px 9px;
+	font-size: 11px;
+	font-weight: 600;
+	border-radius: 999px;
+	border: 1px solid var(--border-primary);
+	background: var(--bg-tertiary, rgba(255, 255, 255, 0.06));
+	color: var(--text-secondary);
+	cursor: pointer;
+	white-space: nowrap;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.yt-peek-hidden-btn:hover:not(:disabled) {
+	color: var(--text-primary);
+	border-color: var(--accent-primary);
+}
+
+.yt-peek-hidden-btn.active {
+	background: rgba(255, 160, 64, 0.18);
+	border-color: rgba(255, 160, 64, 0.72);
+	color: #ffb36b;
+}
+
+.yt-peek-hidden-btn:disabled {
+	opacity: 0.45;
+	cursor: default;
+}
+
+.yt-recent-shadow-drawer {
+	margin-top: 6px;
+	border: 1px solid var(--border-primary);
+	border-radius: 6px;
+	background: rgba(0, 0, 0, 0.12);
+	padding: 4px 8px;
+}
+
+.yt-recent-shadow-summary {
+	cursor: pointer;
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-secondary);
+	user-select: none;
+	padding: 2px 0;
+}
+
+.yt-recent-shadow-drawer[open] .yt-recent-shadow-summary {
+	color: var(--text-primary);
+	margin-bottom: 6px;
+}
+
+.yt-recent-shadow-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding-bottom: 4px;
+}
+
+.yt-recent-shadow-empty {
+	font-size: 11.5px;
+	color: var(--text-secondary);
+	padding: 4px 2px;
+}
+
+.yt-recent-shadow-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 5px 6px;
+	border-radius: 5px;
+	background: rgba(255, 255, 255, 0.03);
+	border: 1px solid var(--border-primary);
+}
+
+.yt-recent-shadow-meta {
+	min-width: 0;
+	flex: 1 1 auto;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.yt-recent-shadow-title {
+	font-size: 11.5px;
+	font-weight: 500;
+	color: var(--text-primary);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.yt-recent-shadow-time {
+	font-size: 10.5px;
+	color: var(--text-secondary);
+}
+
+.yt-recent-shadow-actions {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex-shrink: 0;
+}
+
+.yt-recent-shadow-btn {
+	padding: 3px 6px;
+	font-size: 10.5px;
+	font-weight: 600;
+	border-radius: 4px;
+	border: 1px solid var(--border-primary);
+	background: var(--bg-tertiary, rgba(255, 255, 255, 0.06));
+	color: var(--text-primary);
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+.yt-recent-shadow-btn:hover:not(:disabled) {
+	border-color: var(--accent-primary);
+	color: var(--accent-primary);
+}
+
+.yt-recent-shadow-btn:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
 /* END SHINKU YT TOOLS */

@@ -30,7 +30,14 @@
   const PROGRESS_FILL_ID = "staticProgress-bar-fill";
   const ON_PLAYER_STATUS_ID = "shinku-on-player-status";
   const PLUS_BUTTON_ID = "Shinku-plus-button";
+  const SHADOW_RESUME_TOAST_ID = "shinku-shadow-resume-toast";
   const TRACKER_INTERVAL_MS = 15000;
+  const SHADOW_TRACKER_INTERVAL_MS = 10000;
+  const SHADOW_MIN_RECORD_SECONDS = 15;
+  const SHADOW_MAX_START_SECONDS = 10;
+  const SHADOW_DEFAULT_COMPLETE_PERCENT = 95;
+  const SHADOW_DEFAULT_COMPLETE_REMAINING_SECONDS = 20;
+  const SHADOW_DEFAULT_COMPLETED_RETENTION_DAYS = 3;
 
   let toolsEnabled = true;
   let bridgeConnected = false;
@@ -38,8 +45,24 @@
   let userSetting = null;
   let userSettingSig = "";
   let shinkuLibrary = {};
+  let shinkuShadowResume = {};
+  let shadowResumeLoaded = false;
+  let shadowResumeCheckedForId = null;
+  let shadowLastRecordedTime = -1;
+  let shadowLastRecordedId = null;
+  let shadowTrackerTimerId = null;
+  let shadowToastTimerId = null;
+  let shadowAdObserver = null;
+  let shadowAdObservedPlayer = null;
+  let shadowAwaitNavResetForId = null;
+  let shadowAwaitNavPrevVideoEl = null;
+  let channelFilterRules = {};
+  let channelRulesIndex = null;
+  let lastChannelRulesSig = null;
   let pageID = extractVideoId(window.location.href);
   let lastBlockedKeywordsSig = null;
+  let lastDurationFilterSig = null;
+  let peekHidden = false;
 
   // Managed loop / timer handles
   let rafId = null;
@@ -147,6 +170,487 @@
 
   function getThumbnailSettings() {
     return userSetting?.["thumbnail-title-settings"] || {};
+  }
+
+  function getShadowResumeSettings() {
+    return userSetting?.["shadow-resume-settings"] || {};
+  }
+
+  function isShadowResumeMasterOn() {
+    const s = getShadowResumeSettings();
+    return toolsEnabled && s["shadow-resume-master"] !== false;
+  }
+
+  function isShadowWatchPage() {
+    return window.location.pathname === "/watch" && Boolean(pageID);
+  }
+
+  function isLiveStreamWatchPage() {
+    const video = getVideo();
+    if (!video || !Number.isFinite(video.duration) || video.duration <= 0) {
+      return true;
+    }
+    const player = getPlayer();
+    if (player && typeof player.getVideoData === "function") {
+      const vd = player.getVideoData();
+      if (vd && vd.isLive) return true;
+    }
+    if (player && player.querySelector(".ytp-live")) {
+      return true;
+    }
+    return false;
+  }
+
+  function hasExplicitUrlTimestamp() {
+    try {
+      const url = new URL(window.location.href);
+      if (
+        url.searchParams.has("t") ||
+        url.searchParams.has("start") ||
+        url.searchParams.has("time_continue")
+      ) {
+        return true;
+      }
+      if (/(?:^|[#&])t=\d+/i.test(url.hash || "")) {
+        return true;
+      }
+    } catch (_err) {
+      return false;
+    }
+    return false;
+  }
+
+  function formatShadowTimestamp(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function removeShadowResumeToast() {
+    if (shadowToastTimerId !== null) {
+      clearTimeout(shadowToastTimerId);
+      shadowToastTimerId = null;
+    }
+    const existing = document.getElementById(SHADOW_RESUME_TOAST_ID);
+    if (existing) {
+      existing.remove();
+    }
+  }
+
+  function isShadowResumeToastOpen() {
+    return Boolean(document.getElementById(SHADOW_RESUME_TOAST_ID));
+  }
+
+  function disconnectShadowAdWatcher() {
+    if (shadowAdObserver) {
+      shadowAdObserver.disconnect();
+      shadowAdObserver = null;
+    }
+    shadowAdObservedPlayer = null;
+  }
+
+  function ensureShadowAdWatcher() {
+    const player = getPlayer();
+    if (!player || typeof MutationObserver !== "function") {
+      return;
+    }
+    if (shadowAdObserver && shadowAdObservedPlayer === player) {
+      return;
+    }
+    disconnectShadowAdWatcher();
+    shadowAdObservedPlayer = player;
+    let wasAd = isAdPlaying();
+    shadowAdObserver = new MutationObserver(() => {
+      const nowAd = isAdPlaying();
+      if (!nowAd && wasAd) {
+        applyShadowResume();
+        if (
+          shadowResumeCheckedForId === pageID ||
+          !isShadowResumeMasterOn() ||
+          !isShadowWatchPage()
+        ) {
+          disconnectShadowAdWatcher();
+        }
+      }
+      wasAd = nowAd;
+    });
+    shadowAdObserver.observe(player, { attributes: true, attributeFilter: ["class"] });
+  }
+
+  function isShadowPlayerMismatch(player) {
+    if (!player || typeof player.getVideoData !== "function") {
+      return false;
+    }
+    const vd = player.getVideoData();
+    const playerVideoId =
+      vd && typeof vd.video_id === "string" && vd.video_id ? vd.video_id : null;
+    if (!playerVideoId) {
+      return true;
+    }
+    return Boolean(pageID && playerVideoId !== pageID);
+  }
+
+  function isAwaitingShadowNavReset(video) {
+    if (shadowAwaitNavResetForId !== pageID) {
+      return false;
+    }
+    if (!video) {
+      return true;
+    }
+    const swappedEl = shadowAwaitNavPrevVideoEl && video !== shadowAwaitNavPrevVideoEl;
+    const resetNearStart =
+      Number.isFinite(video.currentTime) && video.currentTime < SHADOW_MAX_START_SECONDS;
+    if (swappedEl || resetNearStart) {
+      shadowAwaitNavResetForId = null;
+      shadowAwaitNavPrevVideoEl = null;
+      return false;
+    }
+    return true;
+  }
+
+  function seekToTimestamp(targetSeconds) {
+    const player = getPlayer();
+    const video = getVideo();
+    if (player && typeof player.seekTo === "function") {
+      player.seekTo(targetSeconds, true);
+    } else if (video) {
+      video.currentTime = targetSeconds;
+    }
+  }
+
+  function showShadowResumeToast(videoId, targetSeconds) {
+    removeShadowResumeToast();
+    const host = getPlayer() || document.body;
+    if (!host) return;
+
+    const toast = document.createElement("div");
+    toast.id = SHADOW_RESUME_TOAST_ID;
+    toast.setAttribute("data-shinku-own", "true");
+    toast.style.cssText = [
+      "position:absolute",
+      "bottom:64px",
+      "left:16px",
+      "z-index:2147483640",
+      "display:flex",
+      "align-items:center",
+      "gap:8px",
+      "padding:8px 12px",
+      "border-radius:8px",
+      "background:rgba(15,15,18,0.92)",
+      "color:#fff",
+      "border:1px solid rgba(255,255,255,0.18)",
+      "box-shadow:0 4px 16px rgba(0,0,0,0.45)",
+      "font-family:Roboto,Arial,sans-serif",
+      "font-size:13px"
+    ].join(";");
+
+    const label = document.createElement("span");
+    label.textContent = `Resume at ${formatShadowTimestamp(targetSeconds)}?`;
+
+    const resumeBtn = document.createElement("button");
+    resumeBtn.type = "button";
+    resumeBtn.textContent = "Resume";
+    resumeBtn.style.cssText =
+      "padding:4px 10px;border:none;border-radius:4px;background:#5865f2;color:#fff;font-size:12px;font-weight:600;cursor:pointer;";
+    resumeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (pageID === videoId) {
+        seekToTimestamp(targetSeconds);
+      }
+      removeShadowResumeToast();
+    });
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.textContent = "Dismiss";
+    dismissBtn.style.cssText =
+      "padding:4px 8px;border:1px solid rgba(255,255,255,0.22);border-radius:4px;background:transparent;color:#ccc;font-size:12px;cursor:pointer;";
+    dismissBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeShadowResumeToast();
+    });
+
+    toast.append(label, resumeBtn, dismissBtn);
+    host.appendChild(toast);
+
+    shadowToastTimerId = setTimeout(() => {
+      removeShadowResumeToast();
+    }, 15000);
+  }
+
+  function hasActiveLibraryResume(videoId) {
+    if (!videoId) return false;
+    if (fastResumeAppliedForId === videoId) return true;
+    if (!isPlayerMasterOn() || !getPlayerSettings()["force-seek-to-saved"]) return false;
+    const saved = shinkuLibrary?.[videoId];
+    return Boolean(saved && !saved.done && Number(saved.currentTime) > 1);
+  }
+
+  function parseFiniteNumber(raw) {
+    if (typeof raw === "number") return Number.isFinite(raw) ? raw : Number.NaN;
+    if (typeof raw === "string" && raw.trim() !== "") {
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : Number.NaN;
+    }
+    return Number.NaN;
+  }
+
+  function getShadowCompletionConfig(cfg) {
+    const parsedPct = parseFiniteNumber(cfg["shadow-resume-complete-percent"]);
+    const completePercent = Number.isFinite(parsedPct)
+      ? Math.min(100, Math.max(50, parsedPct))
+      : SHADOW_DEFAULT_COMPLETE_PERCENT;
+    const parsedRem = parseFiniteNumber(cfg["shadow-resume-complete-remaining-sec"]);
+    const completeRemainingSec = Number.isFinite(parsedRem)
+      ? Math.min(600, Math.max(0, parsedRem))
+      : SHADOW_DEFAULT_COMPLETE_REMAINING_SECONDS;
+    const parsedCompletedDays = parseFiniteNumber(cfg["shadow-resume-completed-retention-days"]);
+    const completedRetentionDays = Number.isFinite(parsedCompletedDays)
+      ? Math.min(30, Math.max(0, parsedCompletedDays))
+      : SHADOW_DEFAULT_COMPLETED_RETENTION_DAYS;
+    return { completePercent, completeRemainingSec, completedRetentionDays };
+  }
+
+  function isShadowTimeFinished(timeSec, durationSec, completePercent, completeRemainingSec) {
+    if (!Number.isFinite(timeSec) || !Number.isFinite(durationSec) || durationSec <= 0) {
+      return false;
+    }
+    const percent = (timeSec / durationSec) * 100;
+    const remaining = durationSec - timeSec;
+    const reachedPercent = percent >= completePercent;
+    const reachedRemaining =
+      completeRemainingSec > 0 &&
+      durationSec > completeRemainingSec &&
+      timeSec >= SHADOW_MIN_RECORD_SECONDS &&
+      remaining <= completeRemainingSec;
+    return reachedPercent || reachedRemaining;
+  }
+
+  function applyShadowResume() {
+    if (!isShadowResumeMasterOn() || !isShadowWatchPage()) {
+      disconnectShadowAdWatcher();
+      return;
+    }
+    if (isAdPlaying()) {
+      ensureShadowAdWatcher();
+      return;
+    }
+    if (!shadowResumeLoaded) {
+      return;
+    }
+    if (shadowResumeCheckedForId === pageID) {
+      disconnectShadowAdWatcher();
+      return;
+    }
+    const video = getVideo();
+    if (!video || !Number.isFinite(video.duration) || video.duration <= 0 || video.readyState < 1) {
+      return;
+    }
+    if (isLiveStreamWatchPage()) {
+      shadowResumeCheckedForId = pageID;
+      disconnectShadowAdWatcher();
+      return;
+    }
+    const player = getPlayer();
+    if (isShadowPlayerMismatch(player)) {
+      return;
+    }
+    if (isAwaitingShadowNavReset(video)) {
+      return;
+    }
+
+    // Mark checked BEFORE allowing any shadow progress writes for this video
+    shadowResumeCheckedForId = pageID;
+    disconnectShadowAdWatcher();
+
+    if (hasExplicitUrlTimestamp() || hasActiveLibraryResume(pageID)) {
+      return;
+    }
+
+    const entry = shinkuShadowResume?.[pageID];
+    if (!entry || typeof entry !== "object") {
+      return;
+    }
+    // Never auto-resume or show the resume toast for a completed video so re-watching starts cleanly at 0:00
+    if (entry.completed === true) {
+      return;
+    }
+
+    const cfg = getShadowResumeSettings();
+    const parsedMinDur = parseFiniteNumber(cfg["shadow-resume-min-duration"]);
+    const minDuration = Number.isFinite(parsedMinDur) ? Math.max(0, parsedMinDur) : 60;
+    const parsedRetention = parseFiniteNumber(cfg["shadow-resume-retention-days"]);
+    const retentionDays = Number.isFinite(parsedRetention) ? Math.min(90, Math.max(1, parsedRetention)) : 7;
+    const { completePercent, completeRemainingSec } = getShadowCompletionConfig(cfg);
+    const savedTime = Number(entry.time);
+    const updatedAt = Number(entry.updatedAt) || 0;
+    const isExpired = updatedAt > 0 && Date.now() - updatedAt > retentionDays * 86400 * 1000;
+
+    if (
+      isExpired ||
+      !Number.isFinite(savedTime) ||
+      savedTime <= SHADOW_MIN_RECORD_SECONDS ||
+      video.duration < minDuration ||
+      isShadowTimeFinished(savedTime, video.duration, completePercent, completeRemainingSec)
+    ) {
+      return;
+    }
+
+    // Only intervene when YouTube started near 0:00 (< 10s)
+    if (!Number.isFinite(video.currentTime) || video.currentTime >= SHADOW_MAX_START_SECONDS) {
+      return;
+    }
+
+    const mode = String(cfg["shadow-resume-mode"] || "auto");
+    if (mode === "prompt") {
+      showShadowResumeToast(pageID, savedTime);
+    } else {
+      seekToTimestamp(savedTime);
+    }
+  }
+
+  function recordShadowProgress(force = false) {
+    if (!isShadowResumeMasterOn() || !isShadowWatchPage() || isAdPlaying()) {
+      return;
+    }
+    // Never overwrite a saved shadow position before we've checked/resumed on load
+    if (!shadowResumeLoaded || shadowResumeCheckedForId !== pageID) {
+      return;
+    }
+    const video = getVideo();
+    if (!video || !pageID || !Number.isFinite(video.currentTime) || !Number.isFinite(video.duration)) {
+      return;
+    }
+    if (isLiveStreamWatchPage()) {
+      return;
+    }
+    const player = getPlayer();
+    if (isShadowPlayerMismatch(player)) {
+      return;
+    }
+    if (isAwaitingShadowNavReset(video)) {
+      return;
+    }
+
+    const cfg = getShadowResumeSettings();
+    const parsedMinDur = parseFiniteNumber(cfg["shadow-resume-min-duration"]);
+    const minDuration = Number.isFinite(parsedMinDur) ? Math.max(0, parsedMinDur) : 60;
+    const duration = Math.floor(video.duration);
+    if (duration < minDuration || duration <= 0) {
+      return;
+    }
+
+    const { completePercent, completeRemainingSec, completedRetentionDays } = getShadowCompletionConfig(cfg);
+    const current = Math.floor(video.currentTime);
+    const isFinished =
+      video.ended || isShadowTimeFinished(current, duration, completePercent, completeRemainingSec);
+    const existing = Object.prototype.hasOwnProperty.call(shinkuShadowResume, pageID)
+      ? shinkuShadowResume[pageID]
+      : null;
+
+    if (isFinished) {
+      removeShadowResumeToast();
+      if (completedRetentionDays <= 0) {
+        if (existing) {
+          delete shinkuShadowResume[pageID];
+          shadowLastRecordedTime = -1;
+          shadowLastRecordedId = pageID;
+          postToBridge("SHINKU__saveShadowResume", { videoId: pageID, remove: true });
+          syncShadowThumbnailOverlays();
+        }
+      } else if (existing && !existing.completed) {
+        const now = Date.now();
+        shinkuShadowResume[pageID] = {
+          videoId: pageID,
+          time: current,
+          duration,
+          updatedAt: now,
+          completed: true,
+          completedAt: now
+        };
+        shadowLastRecordedTime = -1;
+        shadowLastRecordedId = pageID;
+        postToBridge("SHINKU__saveShadowResume", {
+          videoId: pageID,
+          time: current,
+          duration,
+          completed: true
+        });
+        syncShadowThumbnailOverlays();
+      }
+      return;
+    }
+
+    // Pause writes while the prompt toast is still open so letting the video
+    // play past 15s doesn't overwrite the saved timestamp before the user responds.
+    if (isShadowResumeToastOpen()) {
+      return;
+    }
+
+    // Ignore first ~15s so initial load never clobbers a saved position
+    if (current < SHADOW_MIN_RECORD_SECONDS) {
+      return;
+    }
+
+    if (
+      !force &&
+      !existing?.completed &&
+      shadowLastRecordedId === pageID &&
+      Math.abs(current - shadowLastRecordedTime) < 2
+    ) {
+      return;
+    }
+
+    shadowLastRecordedTime = current;
+    shadowLastRecordedId = pageID;
+    const rawTitle = getVideoTitle();
+    const sanitizedTitle =
+      rawTitle && rawTitle !== pageID && rawTitle !== "YouTube Video" && rawTitle !== "YouTube"
+        ? rawTitle.replace(/\s+/g, " ").trim().slice(0, 120)
+        : existing?.title || "";
+    const nextShadowEntry = {
+      videoId: pageID,
+      time: current,
+      duration,
+      updatedAt: Date.now()
+    };
+    if (sanitizedTitle) {
+      nextShadowEntry.title = sanitizedTitle;
+    }
+    shinkuShadowResume[pageID] = nextShadowEntry;
+    postToBridge("SHINKU__saveShadowResume", {
+      videoId: pageID,
+      time: current,
+      duration,
+      ...(sanitizedTitle ? { title: sanitizedTitle } : {})
+    });
+    syncShadowThumbnailOverlays();
+  }
+
+  function stopShadowResumeTracker() {
+    if (shadowTrackerTimerId !== null) {
+      clearTimeout(shadowTrackerTimerId);
+      shadowTrackerTimerId = null;
+    }
+  }
+
+  function scheduleShadowResumeTracker() {
+    stopShadowResumeTracker();
+    if (!isShadowResumeMasterOn() || !isShadowWatchPage()) {
+      return;
+    }
+    shadowTrackerTimerId = setTimeout(() => {
+      shadowTrackerTimerId = null;
+      if (!isShadowResumeMasterOn() || !isShadowWatchPage()) return;
+      if (shadowResumeCheckedForId !== pageID) {
+        applyShadowResume();
+      }
+      recordShadowProgress(false);
+      scheduleShadowResumeTracker();
+    }, SHADOW_TRACKER_INTERVAL_MS);
   }
 
   function isPlayerMasterOn() {
@@ -1753,6 +2257,7 @@
     }
 
     fastResumeAppliedForId = pageID;
+    removeShadowResumeToast();
     if (player && typeof player.seekTo === "function") {
       player.seekTo(savedTime, true);
     } else {
@@ -1791,6 +2296,7 @@
   }
 
   function handleVideoEnded() {
+    recordShadowProgress(true);
     if (toolsEnabled && isWatchPage() && isHoverGuardOn()) {
       syncHoverPreviewGuards();
       clearEndscreenGuardTimer();
@@ -1880,11 +2386,19 @@
     applyDisableNativeAutoplay();
     syncVolumeBoost();
     applyFastResume();
+    if (!isAdPlaying() && !isShadowPlayerMismatch(getPlayer()) && shadowAwaitNavResetForId === pageID) {
+      shadowAwaitNavResetForId = null;
+      shadowAwaitNavPrevVideoEl = null;
+    }
+    applyShadowResume();
     syncProgressBarFrame();
   }
 
   function handleVideoPlay() {
     const didAutoPause = applyAutoPause();
+    if (shadowResumeCheckedForId !== pageID) {
+      applyShadowResume();
+    }
     syncVolumeBoost();
     startProgressBarLoop();
     if (!didAutoPause) {
@@ -1897,6 +2411,9 @@
   }
 
   function handleVideoTimeUpdate() {
+    if (shadowResumeCheckedForId !== pageID) {
+      applyShadowResume();
+    }
     if (rafId === null) {
       syncProgressBarFrame();
     }
@@ -1940,6 +2457,11 @@
     }
   }
 
+  function handleVideoPause() {
+    flushVideoProgress();
+    recordShadowProgress(true);
+  }
+
   function bindVideoElement() {
     const video = getVideo();
     if (!video || video === boundVideoEl) {
@@ -1950,7 +2472,7 @@
     boundVideoEl.addEventListener("ended", handleVideoEnded);
     boundVideoEl.addEventListener("loadedmetadata", handleVideoMetadata);
     boundVideoEl.addEventListener("play", handleVideoPlay);
-    boundVideoEl.addEventListener("pause", flushVideoProgress);
+    boundVideoEl.addEventListener("pause", handleVideoPause);
     boundVideoEl.addEventListener("seeked", handleVideoSeeked);
     boundVideoEl.addEventListener("timeupdate", handleVideoTimeUpdate);
   }
@@ -1960,7 +2482,7 @@
       boundVideoEl.removeEventListener("ended", handleVideoEnded);
       boundVideoEl.removeEventListener("loadedmetadata", handleVideoMetadata);
       boundVideoEl.removeEventListener("play", handleVideoPlay);
-      boundVideoEl.removeEventListener("pause", flushVideoProgress);
+      boundVideoEl.removeEventListener("pause", handleVideoPause);
       boundVideoEl.removeEventListener("seeked", handleVideoSeeked);
       boundVideoEl.removeEventListener("timeupdate", handleVideoTimeUpdate);
       boundVideoEl = null;
@@ -2086,6 +2608,162 @@
     return Number.isFinite(pct) && pct >= 90;
   }
 
+  const CHANNEL_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const VALID_EXEMPT_CATEGORIES = new Set([
+    "all",
+    "live",
+    "streamed",
+    "upcoming",
+    "shorts",
+    "members",
+    "watched",
+    "posts",
+    "mixes",
+    "duration",
+    "keyword"
+  ]);
+
+  function normalizeChannelHandle(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    const match = s.match(/@[A-Za-z0-9._-]+/);
+    return match ? match[0].toLowerCase() : "";
+  }
+
+  function normalizeChannelId(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    const match = s.match(/UC[A-Za-z0-9_-]{10,40}/);
+    return match ? match[0].toLowerCase() : "";
+  }
+
+  function normalizeChannelName(raw) {
+    return String(raw || "").replace(/\s+/g, " ").trim().toLowerCase();
+  }
+
+  function rebuildChannelRulesIndex(rawRules) {
+    const byChannelId = new Map();
+    const byHandle = new Map();
+    const byName = new Map();
+    const sigParts = [];
+
+    const addToMap = (map, key, filters) => {
+      if (!key) return;
+      let set = map.get(key);
+      if (!set) {
+        set = new Set();
+        map.set(key, set);
+      }
+      for (const f of filters) {
+        set.add(f);
+      }
+    };
+
+    if (rawRules && typeof rawRules === "object" && !Array.isArray(rawRules)) {
+      const keys = Object.keys(rawRules).sort();
+      for (const ruleKey of keys) {
+        if (CHANNEL_FORBIDDEN_KEYS.has(ruleKey)) continue;
+        const rule = rawRules[ruleKey];
+        if (!rule || typeof rule !== "object" || Array.isArray(rule)) continue;
+        const rawFilters = Array.isArray(rule.exemptFilters) ? rule.exemptFilters : [];
+        const filters = rawFilters
+          .map((f) => String(f || "").trim().toLowerCase())
+          .filter((f) => VALID_EXEMPT_CATEGORIES.has(f));
+        if (filters.length === 0) continue;
+
+        const cid = normalizeChannelId(rule.channelId || (ruleKey.startsWith("UC") ? ruleKey : ""));
+        const handle = normalizeChannelHandle(rule.handle || (ruleKey.startsWith("@") ? ruleKey : ""));
+        const name = normalizeChannelName(
+          rule.name || (ruleKey.startsWith("name:") ? ruleKey.slice(5) : !cid && !handle ? ruleKey : "")
+        );
+
+        addToMap(byChannelId, cid, filters);
+        addToMap(byHandle, handle, filters);
+        addToMap(byName, name, filters);
+        sigParts.push(`${ruleKey}:${[...new Set(filters)].sort().join(",")}`);
+      }
+    }
+
+    const hasRules = byChannelId.size > 0 || byHandle.size > 0 || byName.size > 0;
+    channelRulesIndex = {
+      byChannelId,
+      byHandle,
+      byName,
+      hasRules,
+      sig: sigParts.join("|")
+    };
+    return channelRulesIndex;
+  }
+
+  function extractFeedCardChannelInfo(el) {
+    let channelId = "";
+    let handle = "";
+    let name = "";
+
+    const linkEls = el.querySelectorAll(
+      'ytd-channel-name a[href], #channel-name a[href], a#avatar-link[href], yt-decorated-avatar-view-model a[href], .yt-lockup-metadata-view-model__avatar a[href], a[href^="/@"], a[href*="/channel/UC"], a[href*="youtube.com/@"], a[href*="youtube.com/channel/UC"]'
+    );
+    for (const a of linkEls) {
+      const href = a.getAttribute("href") || "";
+      if (!handle) {
+        const hMatch = href.match(/\/(@[A-Za-z0-9._-]+)/);
+        if (hMatch) handle = hMatch[1].toLowerCase();
+      }
+      if (!channelId) {
+        const idMatch = href.match(/\/channel\/(UC[A-Za-z0-9_-]{10,40})/);
+        if (idMatch) channelId = idMatch[1].toLowerCase();
+      }
+      if (!name) {
+        const txt = normalizeChannelName(a.textContent);
+        if (txt) name = txt;
+      }
+      if (handle && channelId && name) break;
+    }
+
+    if (!name) {
+      const channelEl = el.querySelector(
+        "#channel-name a, ytd-channel-name a, #channel-name, ytd-channel-name, .yt-content-metadata-view-model__metadata-row:first-child .yt-content-metadata-view-model__metadata-text"
+      );
+      if (channelEl) {
+        name = normalizeChannelName(channelEl.textContent);
+      }
+    }
+    if (!name) {
+      const avatarLink = el.querySelector("a#avatar-link[aria-label], a#avatar-link[title]");
+      const label = avatarLink?.getAttribute("title") || avatarLink?.getAttribute("aria-label") || "";
+      if (label) {
+        name = normalizeChannelName(label.replace(/^go to channel\s+/i, ""));
+      }
+    }
+
+    return { channelId, handle, name };
+  }
+
+  function isChannelExemptFromCategory(channelInfo, category) {
+    if (!channelRulesIndex || !channelRulesIndex.hasRules || !channelInfo || !category) {
+      return false;
+    }
+    const sets = [];
+    if (channelInfo.channelId) {
+      const s = channelRulesIndex.byChannelId.get(channelInfo.channelId);
+      if (s) sets.push(s);
+    }
+    if (channelInfo.handle) {
+      const s = channelRulesIndex.byHandle.get(channelInfo.handle);
+      if (s) sets.push(s);
+    }
+    if (channelInfo.name) {
+      const s = channelRulesIndex.byName.get(channelInfo.name);
+      if (s) sets.push(s);
+    }
+    for (const s of sets) {
+      if (s.has("all") || s.has(category)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function matchesBlockedKeyword(el, keywords) {
     if (!keywords || keywords.length === 0) return false;
     const titleEl = el.querySelector(
@@ -2099,17 +2777,90 @@
     return keywords.some((kw) => combined.includes(kw));
   }
 
-  function classifyFeedItem(el, blockedKeywords = [], enabledCategories = null) {
-    const isCatEnabled = (cat) => !enabledCategories || Boolean(enabledCategories[cat]);
+  function parseDurationBadgeText(text) {
+    if (typeof text !== "string") return null;
+    const trimmed = text.trim();
+    if (!trimmed || !/^\d{1,3}:\d{2}(?::\d{2})?$/.test(trimmed)) {
+      return null;
+    }
+    const parts = trimmed.split(":").map((p) => Number(p));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      const [mins, secs] = parts;
+      if (secs >= 60) return null;
+      return mins * 60 + secs;
+    }
+    if (parts.length === 3) {
+      const [hours, mins, secs] = parts;
+      if (mins >= 60 || secs >= 60) return null;
+      return hours * 3600 + mins * 60 + secs;
+    }
+    return null;
+  }
+
+  function extractCardDurationSeconds(el) {
+    if (!el || SHELF_CONTAINER_TAGS.has(el.tagName)) return null;
+    if (
+      el.hasAttribute("is-shorts") ||
+      Boolean(
+        el.querySelector(
+          '[overlay-style="LIVE"], [overlay-style="UPCOMING"], [overlay-style="SHORTS"], .yt-badge-shape--thumbnail-live, .badge-shape-wiz--thumbnail-live'
+        )
+      ) ||
+      hasThumbnailBadgeText(el, "LIVE") ||
+      hasThumbnailBadgeText(el, "UPCOMING") ||
+      hasThumbnailBadgeText(el, "PREMIERE") ||
+      hasThumbnailBadgeText(el, "SHORTS")
+    ) {
+      return null;
+    }
+    const badgeEls = el.querySelectorAll(
+      "ytd-thumbnail-overlay-time-status-renderer #text, ytd-thumbnail-overlay-time-status-renderer, yt-thumbnail-badge-view-model .badge-shape-wiz__text, yt-thumbnail-badge-view-model .yt-badge-shape__text, yt-thumbnail-badge-view-model badge-shape, yt-thumbnail-overlay-badge-view-model .yt-badge-shape__text, yt-thumbnail-overlay-badge-view-model badge-shape"
+    );
+    for (const badge of badgeEls) {
+      const parsed = parseDurationBadgeText(badge.textContent || "");
+      if (parsed !== null) {
+        return parsed;
+      }
+    }
+    return null;
+  }
+
+  function getDurationFilterConfig(fs) {
+    const enabled = Boolean(fs?.["duration-filter-enable"]);
+    const rawMin = parseFiniteNumber(fs?.["min-duration-sec"]);
+    const rawMax = parseFiniteNumber(fs?.["max-duration-sec"]);
+    const minSec = Number.isFinite(rawMin) && rawMin > 0 ? Math.min(86400, Math.floor(rawMin)) : 0;
+    const maxSec = Number.isFinite(rawMax) && rawMax > 0 ? Math.min(86400, Math.floor(rawMax)) : 0;
+    return { enabled: enabled && (minSec > 0 || maxSec > 0), minSec, maxSec };
+  }
+
+  function classifyFeedItemReasons(
+    el,
+    blockedKeywords = [],
+    enabledCategories = null,
+    channelInfo = null,
+    durationCfg = null
+  ) {
+    const reasons = [];
+    const addReason = (cat) => {
+      if (!reasons.includes(cat)) reasons.push(cat);
+    };
     const tag = el.tagName;
     const isShelfContainer = SHELF_CONTAINER_TAGS.has(tag);
+    const effectiveChannelInfo = isShelfContainer ? null : channelInfo;
+    const isCatEnabled = (cat) =>
+      (!enabledCategories || Boolean(enabledCategories[cat])) &&
+      (!effectiveChannelInfo || !isChannelExemptFromCategory(effectiveChannelInfo, cat));
 
     if (tag === "YTD-BACKSTAGE-POST-THREAD-RENDERER" || tag === "YTD-POST-RENDERER") {
-      return isCatEnabled("posts") ? "posts" : null;
+      if (isCatEnabled("posts")) addReason("posts");
+      return reasons;
     }
 
     if (tag === "YTD-STATEMENT-BANNER-RENDERER") {
-      return isCatEnabled("news-movies") ? "news-movies" : null;
+      if (isCatEnabled("news-movies")) addReason("news-movies");
+      return reasons;
     }
 
     if (isShelfContainer) {
@@ -2119,14 +2870,14 @@
         el.hasAttribute("is-playable") ||
         shelfTitle.includes("playables")
       ) {
-        if (isCatEnabled("playables")) return "playables";
+        if (isCatEnabled("playables")) addReason("playables");
       }
       if (
         tag === "YTD-REEL-SHELF-RENDERER" ||
         el.hasAttribute("is-shorts") ||
         shelfTitle === "shorts"
       ) {
-        if (isCatEnabled("shorts")) return "shorts";
+        if (isCatEnabled("shorts")) addReason("shorts");
       }
       if (
         isCatEnabled("search-filler") &&
@@ -2136,7 +2887,7 @@
           shelfTitle.startsWith("related to your search") ||
           shelfTitle.startsWith("others searched for"))
       ) {
-        return "search-filler";
+        addReason("search-filler");
       }
       if (
         isCatEnabled("news-movies") &&
@@ -2145,9 +2896,9 @@
           shelfTitle.includes("movies & tv") ||
           shelfTitle.includes("primetime movies"))
       ) {
-        return "news-movies";
+        addReason("news-movies");
       }
-      return null;
+      return reasons;
     }
 
     if (
@@ -2156,10 +2907,10 @@
       el.hasAttribute("is-playable") ||
       Boolean(el.querySelector('ytd-mini-game-card-view-model, a[href*="/playables"]'))
     ) {
-      if (isCatEnabled("playables")) return "playables";
+      if (isCatEnabled("playables")) addReason("playables");
     }
 
-    if (
+    const isShortsCard =
       tag === "YTD-REEL-ITEM-RENDERER" ||
       tag === "YTM-SHORTS-LOCKUP-VIEW-MODEL" ||
       tag === "YTM-SHORTS-LOCKUP-VIEW-MODEL-V2" ||
@@ -2168,9 +2919,9 @@
         el.querySelector(
           'a[href*="/shorts/"], [overlay-style="SHORTS"], ytm-shorts-lockup-view-model, ytm-shorts-lockup-view-model-v2, ytd-reel-shelf-renderer'
         )
-      )
-    ) {
-      if (isCatEnabled("shorts")) return "shorts";
+      );
+    if (isShortsCard && isCatEnabled("shorts")) {
+      addReason("shorts");
     }
 
     if (
@@ -2179,7 +2930,7 @@
         Boolean(el.querySelector('ytd-radio-renderer, a[href*="start_radio=1"], a[href*="list=RD"]')) ||
         hasThumbnailBadgeText(el, "MIX"))
     ) {
-      return "mixes";
+      addReason("mixes");
     }
 
     if (
@@ -2191,27 +2942,24 @@
       ) ||
         hasThumbnailBadgeText(el, "MEMBERS ONLY"))
     ) {
-      return "members";
+      addReason("members");
     }
 
-    if (
-      isCatEnabled("live") &&
-      (Boolean(
+    const isLiveCard =
+      Boolean(
         el.querySelector(
           '[overlay-style="LIVE"], .badge-style-type-live-now-alternate, ytd-badge-supported-renderer[aria-label*="LIVE" i], .yt-badge-shape--thumbnail-live, .badge-shape-wiz--thumbnail-live'
         )
-      ) ||
-        hasThumbnailBadgeText(el, "LIVE"))
-    ) {
-      return "live";
+      ) || hasThumbnailBadgeText(el, "LIVE");
+    if (isLiveCard && isCatEnabled("live")) {
+      addReason("live");
     }
 
-    if (
-      isCatEnabled("upcoming") &&
-      (Boolean(el.querySelector('[overlay-style="UPCOMING"], button[aria-label*="Notify me" i]')) ||
-        hasThumbnailBadgeText(el, "UPCOMING"))
-    ) {
-      return "upcoming";
+    const isUpcomingCard =
+      Boolean(el.querySelector('[overlay-style="UPCOMING"], button[aria-label*="Notify me" i]')) ||
+      hasThumbnailBadgeText(el, "UPCOMING");
+    if (isUpcomingCard && isCatEnabled("upcoming")) {
+      addReason("upcoming");
     }
 
     const metaEl = el.querySelector("#metadata-line, yt-content-metadata-view-model");
@@ -2233,24 +2981,159 @@
       }
     }
     if (isCatEnabled("streamed") && metaText.includes("streamed ")) {
-      return "streamed";
+      addReason("streamed");
     }
     if (isCatEnabled("upcoming") && (metaText.includes("premieres") || metaText.includes("upcoming"))) {
-      return "upcoming";
+      addReason("upcoming");
     }
     if (isCatEnabled("members") && metaText.includes("members only")) {
-      return "members";
+      addReason("members");
     }
 
     if (isCatEnabled("watched") && isWatchedProgressHigh(el)) {
-      return "watched";
+      addReason("watched");
+    }
+
+    if (
+      !isShortsCard &&
+      !isLiveCard &&
+      !isUpcomingCard &&
+      isCatEnabled("duration") &&
+      durationCfg &&
+      durationCfg.enabled
+    ) {
+      const durSec = extractCardDurationSeconds(el);
+      if (
+        durSec !== null &&
+        ((durationCfg.minSec > 0 && durSec < durationCfg.minSec) ||
+          (durationCfg.maxSec > 0 && durSec > durationCfg.maxSec))
+      ) {
+        addReason("duration");
+      }
     }
 
     if (isCatEnabled("keyword") && matchesBlockedKeyword(el, blockedKeywords)) {
-      return "keyword";
+      addReason("keyword");
     }
 
-    return null;
+    return reasons;
+  }
+
+  function classifyFeedItem(
+    el,
+    blockedKeywords = [],
+    enabledCategories = null,
+    channelInfo = null,
+    durationCfg = null
+  ) {
+    const reasons = classifyFeedItemReasons(
+      el,
+      blockedKeywords,
+      enabledCategories,
+      channelInfo,
+      durationCfg
+    );
+    return reasons.length > 0 ? reasons[0] : null;
+  }
+
+  const PEEK_HIDDEN_CLASS = "shinku-peek-hidden";
+  const PEEK_BADGE_CLASS = "shinku-peek-reason-badge";
+  const PEEK_STYLE_ID = "shinku-peek-hidden-style";
+
+  function removePeekStyleFromCard(el) {
+    if (!el) return;
+    el.classList.remove(PEEK_HIDDEN_CLASS);
+    const badges = el.querySelectorAll(`:scope > .${PEEK_BADGE_CLASS}`);
+    for (const badge of badges) {
+      badge.remove();
+    }
+    restoreInlineStyleProp(el, "position", "shinkuPeekPrevPosition");
+  }
+
+  function applyPeekStyleToCard(el) {
+    if (!el) return;
+    if (el.dataset && Object.prototype.hasOwnProperty.call(el.dataset, "shinkuPrevDisplay")) {
+      el.style.display = el.dataset.shinkuPrevDisplay;
+    } else {
+      el.style.display = "";
+    }
+    el.classList.add(PEEK_HIDDEN_CLASS);
+    if (typeof window.getComputedStyle === "function") {
+      if (window.getComputedStyle(el).position === "static") {
+        saveInlineStyleProp(el, "position", "shinkuPeekPrevPosition");
+        el.style.position = "relative";
+      }
+    } else if (!el.style.position) {
+      saveInlineStyleProp(el, "position", "shinkuPeekPrevPosition");
+      el.style.position = "relative";
+    }
+    const reasonsStr =
+      el.getAttribute("data-shinku-hidden-reasons") || el.getAttribute("data-shinku-hidden") || "filtered";
+    const labelText = `Hidden: ${reasonsStr.split(",").filter(Boolean).join(", ")}`;
+    let badge = el.querySelector(`:scope > .${PEEK_BADGE_CLASS}`);
+    if (!badge) {
+      badge = document.createElement("span");
+      badge.className = PEEK_BADGE_CLASS;
+      badge.setAttribute("role", "status");
+      el.appendChild(badge);
+    }
+    badge.textContent = labelText;
+  }
+
+  function syncPeekHiddenStyles() {
+    const active = toolsEnabled && isFrameMasterOn() && peekHidden;
+    const existingStyle = document.getElementById(PEEK_STYLE_ID);
+    if (active) {
+      if (!existingStyle) {
+        const styleEl = document.createElement("style");
+        styleEl.id = PEEK_STYLE_ID;
+        styleEl.textContent = `
+.${PEEK_HIDDEN_CLASS} {
+  outline: 1.5px dashed rgba(255, 160, 64, 0.72) !important;
+  outline-offset: -2px !important;
+  opacity: 0.48 !important;
+  border-radius: 8px !important;
+  transition: opacity 0.15s ease !important;
+}
+.${PEEK_HIDDEN_CLASS}:hover {
+  opacity: 0.85 !important;
+}
+.${PEEK_BADGE_CLASS} {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 25;
+  pointer-events: none;
+  background: rgba(20, 20, 24, 0.88);
+  color: #ffb36b;
+  border: 1px solid rgba(255, 179, 107, 0.55);
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  font-family: Roboto, Arial, sans-serif;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}`;
+        (document.head || document.documentElement)?.appendChild(styleEl);
+      }
+      const hiddenEls = document.querySelectorAll("[data-shinku-hidden]");
+      for (const el of hiddenEls) {
+        applyPeekStyleToCard(el);
+      }
+    } else {
+      if (existingStyle) existingStyle.remove();
+      const peekedEls = document.querySelectorAll(`.${PEEK_HIDDEN_CLASS}, [data-shinku-hidden]`);
+      for (const el of peekedEls) {
+        removePeekStyleFromCard(el);
+        if (toolsEnabled && isFrameMasterOn() && el.hasAttribute("data-shinku-hidden")) {
+          el.style.display = "none";
+        }
+      }
+    }
   }
 
   function restoreHiddenItems(category) {
@@ -2263,10 +3146,20 @@
       hiddenCategories.clear();
     }
     const selector = category
-      ? `[data-shinku-hidden="${category}"]`
+      ? `[data-shinku-hidden="${category}"], [data-shinku-hidden-reasons]`
       : "[data-shinku-hidden]";
     const hiddenEls = document.querySelectorAll(selector);
     for (const el of hiddenEls) {
+      if (category) {
+        const primary = el.getAttribute("data-shinku-hidden");
+        const allReasons = (el.getAttribute("data-shinku-hidden-reasons") || primary || "")
+          .split(",")
+          .filter(Boolean);
+        if (primary !== category && !allReasons.includes(category)) {
+          continue;
+        }
+      }
+      removePeekStyleFromCard(el);
       if (el.dataset && Object.prototype.hasOwnProperty.call(el.dataset, "shinkuPrevDisplay")) {
         el.style.display = el.dataset.shinkuPrevDisplay;
         delete el.dataset.shinkuPrevDisplay;
@@ -2274,6 +3167,7 @@
         el.style.display = "";
       }
       el.removeAttribute("data-shinku-hidden");
+      el.removeAttribute("data-shinku-hidden-reasons");
     }
   }
 
@@ -2283,12 +3177,18 @@
 
     if (!isFrameMasterOn()) {
       lastBlockedKeywordsSig = null;
+      lastChannelRulesSig = null;
+      lastDurationFilterSig = null;
       restoreHiddenItems(null);
+      syncPeekHiddenStyles();
       return;
     }
 
     const blockedKeywords = getBlockedKeywordsList(fs);
     const blockedKeywordsSig = blockedKeywords.join("|");
+    const currentChannelRulesSig = channelRulesIndex ? channelRulesIndex.sig : "";
+    const durationCfg = getDurationFilterConfig(fs);
+    const durationFilterSig = `${durationCfg.enabled}:${durationCfg.minSec}:${durationCfg.maxSec}`;
     const enabledCategories = {
       shorts: Boolean(fs["shorts-removal"]),
       live: Boolean(fs["live-removal"]),
@@ -2301,14 +3201,27 @@
       watched: Boolean(fs["watched-removal"]),
       "search-filler": Boolean(fs["search-filler-removal"]),
       "news-movies": Boolean(fs["news-movies-removal"]),
+      duration: durationCfg.enabled,
       keyword: blockedKeywords.length > 0
     };
+
+    // Re-evaluate all items when channel filter-proofing rules change
+    if (lastChannelRulesSig !== null && lastChannelRulesSig !== currentChannelRulesSig) {
+      restoreHiddenItems(null);
+    }
+    lastChannelRulesSig = currentChannelRulesSig;
 
     // Re-evaluate keyword-hidden items only when blocked-keywords actually changed
     if (lastBlockedKeywordsSig !== null && lastBlockedKeywordsSig !== blockedKeywordsSig) {
       restoreHiddenItems("keyword");
     }
     lastBlockedKeywordsSig = blockedKeywordsSig;
+
+    // Re-evaluate duration-hidden items when duration bounds change
+    if (lastDurationFilterSig !== null && lastDurationFilterSig !== durationFilterSig) {
+      restoreHiddenItems("duration");
+    }
+    lastDurationFilterSig = durationFilterSig;
 
     // Restore any categories that were turned off
     for (const [cat, enabled] of Object.entries(enabledCategories)) {
@@ -2317,6 +3230,7 @@
       }
     }
 
+    const hasChannelRules = Boolean(channelRulesIndex && channelRulesIndex.hasRules);
     const items = document.querySelectorAll(FEED_ITEM_SELECTOR);
     for (const el of items) {
       if (el.hasAttribute("data-shinku-hidden")) {
@@ -2325,16 +3239,352 @@
       if (el.parentElement && el.parentElement.closest("[data-shinku-hidden]")) {
         continue;
       }
-      const category = classifyFeedItem(el, blockedKeywords, enabledCategories);
-      if (category && enabledCategories[category]) {
+      const channelInfo =
+        hasChannelRules && !SHELF_CONTAINER_TAGS.has(el.tagName)
+          ? extractFeedCardChannelInfo(el)
+          : null;
+      const reasons = classifyFeedItemReasons(
+        el,
+        blockedKeywords,
+        enabledCategories,
+        channelInfo,
+        durationCfg
+      );
+      const matched = reasons.filter((r) => enabledCategories[r]);
+      if (matched.length > 0) {
+        const primary = matched[0];
         if (el.dataset && !Object.prototype.hasOwnProperty.call(el.dataset, "shinkuPrevDisplay")) {
           el.dataset.shinkuPrevDisplay = el.style.display || "";
         }
-        el.setAttribute("data-shinku-hidden", category);
-        el.style.display = "none";
-        hiddenCategories.add(category);
+        el.setAttribute("data-shinku-hidden", primary);
+        el.setAttribute("data-shinku-hidden-reasons", matched.join(","));
+        for (const r of matched) {
+          hiddenCategories.add(r);
+        }
+        if (peekHidden) {
+          applyPeekStyleToCard(el);
+        } else {
+          el.style.display = "none";
+        }
       }
     }
+    syncPeekHiddenStyles();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Subscribed Channels Reader (/feed/channels + DOM fallback)
+  // ---------------------------------------------------------------------------
+
+  const MAX_SCRAPED_SUBSCRIPTIONS = 2000;
+  const MAX_SUBSCRIPTION_CONTINUATIONS = 10;
+
+  function extractBalancedJsonAfterMarker(text, marker) {
+    if (typeof text !== "string" || !marker) return null;
+    let searchFrom = 0;
+    while (searchFrom < text.length) {
+      const idx = text.indexOf(marker, searchFrom);
+      if (idx === -1) return null;
+      searchFrom = idx + marker.length;
+
+      // Skip whitespace between marker and `{`
+      let start = searchFrom;
+      while (start < text.length && /\s/.test(text[start])) {
+        start++;
+      }
+      if (start >= text.length || text[start] !== "{") {
+        continue;
+      }
+
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (let i = start; i < text.length; i++) {
+        const ch = text[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === "{") {
+          depth++;
+        } else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            try {
+              const parsed = JSON.parse(text.slice(start, i + 1));
+              if (parsed && typeof parsed === "object") {
+                return parsed;
+              }
+            } catch (_err) {
+              console.debug("[Shinku YT] Skipping non-JSON ytInitialData candidate:", _err?.message || _err);
+            }
+            break;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function extractYtInitialDataFromHtml(html) {
+    const markers = [
+      "var ytInitialData =",
+      'window["ytInitialData"] =',
+      "window['ytInitialData'] =",
+      "ytInitialData ="
+    ];
+    for (const marker of markers) {
+      const parsed = extractBalancedJsonAfterMarker(html, marker);
+      if (parsed && typeof parsed === "object") {
+        return parsed;
+      }
+    }
+    // Fallback for JSON.parse('...')-wrapped ytInitialData payloads
+    const jsonParseRe = /ytInitialData\s*=\s*JSON\.parse\(\s*'(.*?)'\s*\)/s;
+    const match = typeof html === "string" ? html.match(jsonParseRe) : null;
+    if (match && match[1]) {
+      try {
+        const unescaped = match[1].replace(/\\x([0-9A-Fa-f]{2})/g, (_m, hex) =>
+          String.fromCharCode(parseInt(hex, 16))
+        );
+        const parsed = JSON.parse(unescaped.replace(/\\'/g, "'").replace(/\\\\/g, "\\"));
+        if (parsed && typeof parsed === "object") {
+          return parsed;
+        }
+      } catch (_err) {
+        console.debug("[Shinku YT] JSON.parse ytInitialData fallback skipped:", _err?.message || _err);
+      }
+    }
+    return null;
+  }
+
+  function addScrapedChannel(outMap, raw) {
+    if (outMap.size >= MAX_SCRAPED_SUBSCRIPTIONS) return;
+    const name = String(raw.name || "").replace(/\s+/g, " ").trim().slice(0, 160);
+    const channelId = String(raw.channelId || "").trim().slice(0, 64);
+    const handle = normalizeChannelHandle(raw.handle || "");
+    if (!name && !handle && !channelId) return;
+    const key = channelId || handle || `name:${name.toLowerCase()}`;
+    if (!key || CHANNEL_FORBIDDEN_KEYS.has(key)) return;
+    const existing = outMap.get(key);
+    outMap.set(key, {
+      key,
+      channelId: channelId || existing?.channelId || "",
+      handle: handle || existing?.handle || "",
+      name: name || existing?.name || handle || channelId,
+      avatar: String(raw.avatar || existing?.avatar || "").slice(0, 256)
+    });
+  }
+
+  function collectChannelRenderersFromData(rootObj, outMap) {
+    if (!rootObj || typeof rootObj !== "object") return [];
+    const tokens = [];
+    const stack = [rootObj];
+    const visited = new Set();
+
+    while (stack.length > 0 && outMap.size < MAX_SCRAPED_SUBSCRIPTIONS) {
+      const node = stack.pop();
+      if (!node || typeof node !== "object" || visited.has(node)) continue;
+      visited.add(node);
+
+      if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i--) {
+          stack.push(node[i]);
+        }
+        continue;
+      }
+
+      const cr = node.channelRenderer || node.gridChannelRenderer || node.compactChannelRenderer;
+      if (cr && typeof cr === "object") {
+        const cid = typeof cr.channelId === "string" ? cr.channelId : "";
+        const titleText =
+          cr.title?.simpleText ||
+          (Array.isArray(cr.title?.runs) ? cr.title.runs.map((r) => r?.text || "").join("") : "");
+        const canonicalBase =
+          cr.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl ||
+          cr.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url ||
+          "";
+        const handleMatch = String(canonicalBase).match(/\/(@[A-Za-z0-9._-]+)/);
+        const thumbs = cr.thumbnail?.thumbnails;
+        let avatar = "";
+        if (Array.isArray(thumbs) && thumbs.length > 0) {
+          const rawThumb = String(thumbs[0]?.url || "");
+          avatar = rawThumb.startsWith("//") ? `https:${rawThumb}` : rawThumb;
+        }
+        addScrapedChannel(outMap, {
+          channelId: cid,
+          handle: handleMatch ? handleMatch[1] : "",
+          name: titleText,
+          avatar
+        });
+      }
+
+      if (node.continuationItemRenderer && typeof node.continuationItemRenderer === "object") {
+        const token =
+          node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token || "";
+        if (typeof token === "string" && token) {
+          tokens.push(token);
+        }
+      }
+
+      for (const val of Object.values(node)) {
+        if (val && typeof val === "object") {
+          stack.push(val);
+        }
+      }
+    }
+    return tokens;
+  }
+
+  function scrapeSubscribedChannelsFromDom(outMap) {
+    // 1. Channel renderers if currently on /feed/channels
+    const channelRenderers = document.querySelectorAll("ytd-channel-renderer");
+    for (const cr of channelRenderers) {
+      const link = cr.querySelector('a#main-link[href], a[href^="/@"], a[href*="/channel/UC"]');
+      const href = link?.getAttribute("href") || "";
+      const hMatch = href.match(/\/(@[A-Za-z0-9._-]+)/);
+      const idMatch = href.match(/\/channel\/(UC[A-Za-z0-9_-]{10,40})/);
+      const nameEl = cr.querySelector("#channel-title ytd-channel-name, #text.ytd-channel-name, #channel-title");
+      const imgEl = cr.querySelector("img#img, img");
+      addScrapedChannel(outMap, {
+        channelId: idMatch ? idMatch[1] : "",
+        handle: hMatch ? hMatch[1] : "",
+        name: nameEl?.textContent || "",
+        avatar: imgEl?.getAttribute("src") || ""
+      });
+    }
+
+    // 2. Subscriptions section in the YouTube left sidebar
+    const sections = document.querySelectorAll("ytd-guide-section-renderer");
+    for (const sec of sections) {
+      const headerLink = sec.querySelector('a[href="/feed/subscriptions"], a[href="/feed/channels"]');
+      const titleText = (sec.querySelector("#guide-section-title")?.textContent || "").trim().toLowerCase();
+      if (!headerLink && !titleText.includes("subscription")) continue;
+      const entries = sec.querySelectorAll("ytd-guide-entry-renderer a#endpoint[href]");
+      for (const a of entries) {
+        const href = a.getAttribute("href") || "";
+        if (href.startsWith("/feed/")) continue;
+        const hMatch = href.match(/\/(@[A-Za-z0-9._-]+)/);
+        const idMatch = href.match(/\/channel\/(UC[A-Za-z0-9_-]{10,40})/);
+        if (!hMatch && !idMatch) continue;
+        const titleEl = a.querySelector("yt-formatted-string.title, .title");
+        const imgEl = a.querySelector("img#img, img");
+        addScrapedChannel(outMap, {
+          channelId: idMatch ? idMatch[1] : "",
+          handle: hMatch ? hMatch[1] : "",
+          name: titleEl?.textContent || a.getAttribute("title") || "",
+          avatar: imgEl?.getAttribute("src") || ""
+        });
+      }
+    }
+  }
+
+  async function scrapeSubscribedChannels() {
+    const outMap = new Map();
+    let source = "dom";
+    const diagnostics = {
+      httpStatus: null,
+      hasInitialData: false,
+      fetchError: null,
+      continuationPages: 0,
+      domFallbackCount: 0
+    };
+
+    // Primary: fetch /feed/channels with logged-in YouTube session
+    if (typeof fetch === "function") {
+      try {
+        const signal =
+          typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(7000)
+            : undefined;
+        const resp = await fetch("/feed/channels", {
+          credentials: "include",
+          ...(signal ? { signal } : {})
+        });
+        diagnostics.httpStatus = resp ? resp.status : null;
+        if (resp && resp.ok) {
+          const html = await resp.text();
+          const initialData = extractYtInitialDataFromHtml(html);
+          diagnostics.hasInitialData = Boolean(initialData);
+          if (initialData) {
+            source = "feed_channels";
+            let tokens = collectChannelRenderersFromData(initialData, outMap);
+
+            // Follow continuation pages if user has >100 subscriptions
+            const apiKey =
+              (typeof window.ytcfg?.get === "function" && window.ytcfg.get("INNERTUBE_API_KEY")) ||
+              (html.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/) || [])[1] ||
+              "";
+            const context =
+              (typeof window.ytcfg?.get === "function" && window.ytcfg.get("INNERTUBE_CONTEXT")) ||
+              null;
+
+            let pages = 0;
+            const seenTokens = new Set();
+            while (
+              tokens.length > 0 &&
+              apiKey &&
+              context &&
+              pages < MAX_SUBSCRIPTION_CONTINUATIONS &&
+              outMap.size < MAX_SCRAPED_SUBSCRIPTIONS
+            ) {
+              const token = tokens.shift();
+              if (!token || seenTokens.has(token)) continue;
+              seenTokens.add(token);
+              pages++;
+              diagnostics.continuationPages = pages;
+              try {
+                const contSignal =
+                  typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+                    ? AbortSignal.timeout(4000)
+                    : undefined;
+                const contResp = await fetch(
+                  `/youtubei/v1/browse?key=${encodeURIComponent(apiKey)}`,
+                  {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ context, continuation: token }),
+                    ...(contSignal ? { signal: contSignal } : {})
+                  }
+                );
+                if (!contResp || !contResp.ok) break;
+                const contData = await contResp.json();
+                const nextTokens = collectChannelRenderersFromData(contData, outMap);
+                tokens.push(...nextTokens);
+              } catch (_contErr) {
+                break;
+              }
+            }
+          }
+        } else if (resp) {
+          diagnostics.fetchError = `HTTP ${resp.status}`;
+        }
+      } catch (_err) {
+        diagnostics.fetchError = _err?.message || String(_err);
+        console.debug("[Shinku YT] /feed/channels fetch skipped:", diagnostics.fetchError);
+      }
+    }
+
+    // Fallback or supplement from visible DOM if fetch yielded nothing
+    if (outMap.size === 0) {
+      source = "dom";
+      scrapeSubscribedChannelsFromDom(outMap);
+      diagnostics.domFallbackCount = outMap.size;
+    }
+
+    return {
+      channels: Array.from(outMap.values()),
+      source,
+      diagnostics
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -3228,6 +4478,409 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Shadow Resume Thumbnail Overlays (Progress Bar & "Done" Badge)
+  // ---------------------------------------------------------------------------
+
+  const SHADOW_THUMB_BAR_CLASS = "shinku-shadow-thumb-bar";
+  const SHADOW_THUMB_FILL_CLASS = "shinku-shadow-thumb-fill";
+  const SHADOW_DONE_BADGE_CLASS = "shinku-shadow-done-badge";
+
+  function isShadowThumbnailOverlaysOn() {
+    if (!isShadowResumeMasterOn()) return false;
+    const cfg = getShadowResumeSettings();
+    return cfg["shadow-resume-thumbnail-overlays"] !== false;
+  }
+
+  function removeShadowOverlayFromHost(host) {
+    if (!host) return;
+    const bars = host.querySelectorAll(`:scope > .${SHADOW_THUMB_BAR_CLASS}`);
+    for (const bar of bars) bar.remove();
+    const badges = host.querySelectorAll(`:scope > .${SHADOW_DONE_BADGE_CLASS}`);
+    for (const badge of badges) badge.remove();
+    if (host.hasAttribute("data-shinku-shadow-thumb-host")) {
+      host.removeAttribute("data-shinku-shadow-thumb-host");
+      if (!host.hasAttribute("data-shinku-bm-host") && !host.hasAttribute("data-shinku-hover-guarded")) {
+        restoreInlineStyleProp(host, "position", "shinkuShadowThumbPrevPosition");
+      } else if (host.dataset && Object.prototype.hasOwnProperty.call(host.dataset, "shinkuShadowThumbPrevPosition")) {
+        delete host.dataset.shinkuShadowThumbPrevPosition;
+      }
+    }
+  }
+
+  function removeAllShadowThumbnailOverlays() {
+    const overlays = document.querySelectorAll(`.${SHADOW_THUMB_BAR_CLASS}, .${SHADOW_DONE_BADGE_CLASS}`);
+    for (const el of overlays) {
+      el.remove();
+    }
+    const hosts = document.querySelectorAll("[data-shinku-shadow-thumb-host]");
+    for (const host of hosts) {
+      removeShadowOverlayFromHost(host);
+    }
+  }
+
+  function extractThumbnailVideoId(container) {
+    const link =
+      container.closest('a[href*="/watch"], a[href*="/shorts/"], a[href*="/live/"]') ||
+      container.querySelector('a[href*="/watch"], a[href*="/shorts/"], a[href*="/live/"]') ||
+      container.closest(CARD_SELECTOR)?.querySelector('a[href*="/watch"], a[href*="/shorts/"], a[href*="/live/"]') ||
+      container.closest("a[href]") ||
+      container.querySelector("a[href]");
+    const href = link?.getAttribute("href") || "";
+    if (!href) return null;
+    try {
+      return extractVideoId(new URL(href, window.location.origin).href);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function syncShadowThumbnailOverlays() {
+    if (!userSetting || !isShadowThumbnailOverlaysOn() || !shadowResumeLoaded) {
+      removeAllShadowThumbnailOverlays();
+      return;
+    }
+    const cfg = getShadowResumeSettings();
+    const parsedRetention = parseFiniteNumber(cfg["shadow-resume-retention-days"]);
+    const retentionDays = Number.isFinite(parsedRetention) ? Math.min(90, Math.max(1, parsedRetention)) : 7;
+    const { completedRetentionDays } = getShadowCompletionConfig(cfg);
+    const now = Date.now();
+    const activeCutoffMs = now - retentionDays * 86400 * 1000;
+    const completedCutoffMs = now - completedRetentionDays * 86400 * 1000;
+
+    const thumbnails = document.querySelectorAll(THUMBNAIL_SELECTOR);
+    for (const thumb of thumbnails) {
+      if (
+        thumb.closest("#movie_player") ||
+        thumb.closest("ytd-reel-video-renderer") ||
+        (thumb.parentElement && thumb.parentElement.closest(THUMBNAIL_SELECTOR))
+      ) {
+        continue;
+      }
+      const videoId = extractThumbnailVideoId(thumb);
+      const entry =
+        videoId && Object.prototype.hasOwnProperty.call(shinkuShadowResume, videoId)
+          ? shinkuShadowResume[videoId]
+          : null;
+
+      if (!entry || typeof entry !== "object") {
+        removeShadowOverlayFromHost(thumb);
+        continue;
+      }
+
+      if (entry.completed === true) {
+        const completedAt =
+          Number.isFinite(Number(entry.completedAt)) && Number(entry.completedAt) > 0
+            ? Number(entry.completedAt)
+            : Number(entry.updatedAt) || 0;
+        if (completedRetentionDays <= 0 || (completedAt > 0 && completedAt < completedCutoffMs)) {
+          removeShadowOverlayFromHost(thumb);
+          continue;
+        }
+        thumb.setAttribute("data-shinku-shadow-thumb-host", "1");
+        if (typeof window.getComputedStyle === "function") {
+          if (window.getComputedStyle(thumb).position === "static") {
+            saveInlineStyleProp(thumb, "position", "shinkuShadowThumbPrevPosition");
+            thumb.style.position = "relative";
+          }
+        } else if (!thumb.style.position) {
+          saveInlineStyleProp(thumb, "position", "shinkuShadowThumbPrevPosition");
+          thumb.style.position = "relative";
+        }
+        const staleBars = thumb.querySelectorAll(`:scope > .${SHADOW_THUMB_BAR_CLASS}`);
+        for (const b of staleBars) b.remove();
+        let badge = thumb.querySelector(`:scope > .${SHADOW_DONE_BADGE_CLASS}`);
+        if (!badge) {
+          badge = document.createElement("span");
+          badge.className = SHADOW_DONE_BADGE_CLASS;
+          badge.textContent = "Done";
+          badge.setAttribute("aria-label", "Watched (Shadow Resume)");
+          Object.assign(badge.style, {
+            position: "absolute",
+            top: "6px",
+            left: "6px",
+            zIndex: "20",
+            pointerEvents: "none",
+            padding: "2px 6px",
+            borderRadius: "4px",
+            background: "rgba(18, 28, 22, 0.86)",
+            color: "#86efac",
+            border: "1px solid rgba(134, 239, 172, 0.45)",
+            fontSize: "11px",
+            fontWeight: "600",
+            lineHeight: "1.2",
+            fontFamily: "Roboto, Arial, sans-serif",
+            letterSpacing: "0.02em"
+          });
+          thumb.appendChild(badge);
+        }
+        badge.dataset.shinkuVideoId = videoId;
+        continue;
+      }
+
+      const time = Number(entry.time);
+      const duration = Number(entry.duration);
+      const updatedAt = Number(entry.updatedAt) || 0;
+      if (
+        !Number.isFinite(time) ||
+        !Number.isFinite(duration) ||
+        time <= 0 ||
+        duration <= 0 ||
+        (updatedAt > 0 && updatedAt < activeCutoffMs)
+      ) {
+        removeShadowOverlayFromHost(thumb);
+        continue;
+      }
+
+      const pct = Math.min(100, Math.max(0, (time / duration) * 100));
+      thumb.setAttribute("data-shinku-shadow-thumb-host", "1");
+      if (typeof window.getComputedStyle === "function") {
+        if (window.getComputedStyle(thumb).position === "static") {
+          saveInlineStyleProp(thumb, "position", "shinkuShadowThumbPrevPosition");
+          thumb.style.position = "relative";
+        }
+      } else if (!thumb.style.position) {
+        saveInlineStyleProp(thumb, "position", "shinkuShadowThumbPrevPosition");
+        thumb.style.position = "relative";
+      }
+      const staleBadges = thumb.querySelectorAll(`:scope > .${SHADOW_DONE_BADGE_CLASS}`);
+      for (const b of staleBadges) b.remove();
+      let bar = thumb.querySelector(`:scope > .${SHADOW_THUMB_BAR_CLASS}`);
+      let fill = bar ? bar.querySelector(`.${SHADOW_THUMB_FILL_CLASS}`) : null;
+      if (!bar) {
+        bar = document.createElement("div");
+        bar.className = SHADOW_THUMB_BAR_CLASS;
+        Object.assign(bar.style, {
+          position: "absolute",
+          left: "0",
+          right: "0",
+          bottom: "0",
+          height: "3px",
+          background: "rgba(0, 0, 0, 0.48)",
+          pointerEvents: "none",
+          zIndex: "20",
+          overflow: "hidden"
+        });
+        fill = document.createElement("div");
+        fill.className = SHADOW_THUMB_FILL_CLASS;
+        Object.assign(fill.style, {
+          height: "100%",
+          background: "#3ea6ff",
+          transition: "width 0.15s ease"
+        });
+        bar.appendChild(fill);
+        thumb.appendChild(bar);
+      }
+      bar.dataset.shinkuVideoId = videoId;
+      if (fill) {
+        fill.style.width = `${pct.toFixed(1)}%`;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // One-Click "Filter-Proof Channel" Button (/watch & Channel Headers)
+  // ---------------------------------------------------------------------------
+
+  const CHANNEL_EXEMPT_BTN_ID = "shinku-channel-filter-proof-btn";
+  const CHANNEL_EXEMPT_BTN_CLASS = "shinku-channel-filter-proof-btn";
+
+  function isChannelHeaderPage() {
+    const p = window.location.pathname || "";
+    return /^\/(@[A-Za-z0-9._-]+|channel\/UC[A-Za-z0-9_-]{10,40})(\/|$)/.test(p);
+  }
+
+  function extractCurrentPageChannelInfo() {
+    let channelId = "";
+    let handle = "";
+    let name = "";
+
+    if (isChannelHeaderPage()) {
+      const p = window.location.pathname || "";
+      const hMatch = p.match(/^\/(@[A-Za-z0-9._-]+)/);
+      const idMatch = p.match(/^\/channel\/(UC[A-Za-z0-9_-]{10,40})/);
+      if (hMatch) handle = hMatch[1].toLowerCase();
+      if (idMatch) channelId = idMatch[1];
+      const nameEl = document.querySelector(
+        "yt-page-header-renderer h1, yt-dynamic-text-view-model h1, #channel-header #channel-name #text, ytd-c4-tabbed-header-renderer #channel-name #text, #channel-name #text"
+      );
+      if (nameEl && nameEl.textContent) {
+        name = nameEl.textContent.replace(/\s+/g, " ").trim().slice(0, 160);
+      }
+      const canonicalLink = document.querySelector('link[rel="canonical"]');
+      const canonicalHref = canonicalLink?.getAttribute("href") || "";
+      if (!channelId) {
+        const cidMatch = canonicalHref.match(/\/channel\/(UC[A-Za-z0-9_-]{10,40})/);
+        if (cidMatch) channelId = cidMatch[1];
+      }
+      if (!handle) {
+        const chMatch = canonicalHref.match(/\/(@[A-Za-z0-9._-]+)/);
+        if (chMatch) handle = chMatch[1].toLowerCase();
+      }
+    } else if (isWatchPage()) {
+      const ownerScope =
+        document.querySelector("ytd-watch-metadata #owner") ||
+        document.querySelector("#owner ytd-video-owner-renderer") ||
+        document.querySelector("ytd-video-owner-renderer") ||
+        document.querySelector("ytd-watch-metadata");
+      if (ownerScope) {
+        const links = ownerScope.querySelectorAll(
+          'ytd-channel-name a[href], #channel-name a[href], a[href^="/@"], a[href*="/channel/UC"]'
+        );
+        for (const a of links) {
+          const href = a.getAttribute("href") || "";
+          if (!handle) {
+            const hMatch = href.match(/\/(@[A-Za-z0-9._-]+)/);
+            if (hMatch) handle = hMatch[1].toLowerCase();
+          }
+          if (!channelId) {
+            const idMatch = href.match(/\/channel\/(UC[A-Za-z0-9_-]{10,40})/);
+            if (idMatch) channelId = idMatch[1];
+          }
+          if (!name && a.textContent) {
+            const txt = a.textContent.replace(/\s+/g, " ").trim().slice(0, 160);
+            if (txt) name = txt;
+          }
+        }
+        if (!name) {
+          const nameEl = ownerScope.querySelector("ytd-channel-name #text, #channel-name");
+          if (nameEl && nameEl.textContent) {
+            name = nameEl.textContent.replace(/\s+/g, " ").trim().slice(0, 160);
+          }
+        }
+      }
+    }
+
+    if (!channelId && !handle && !name) {
+      return null;
+    }
+    return {
+      channelId,
+      handle,
+      name: name || handle || channelId
+    };
+  }
+
+  function isChannelFullyFilterProof(channelInfo) {
+    if (!channelRulesIndex || !channelRulesIndex.hasRules || !channelInfo) {
+      return false;
+    }
+    const sets = [];
+    if (channelInfo.channelId) {
+      const s = channelRulesIndex.byChannelId.get(channelInfo.channelId.toLowerCase());
+      if (s) sets.push(s);
+    }
+    if (channelInfo.handle) {
+      const s = channelRulesIndex.byHandle.get(channelInfo.handle.toLowerCase());
+      if (s) sets.push(s);
+    }
+    if (channelInfo.name) {
+      const s = channelRulesIndex.byName.get(normalizeChannelName(channelInfo.name));
+      if (s) sets.push(s);
+    }
+    return sets.some((s) => s.has("all"));
+  }
+
+  function removeChannelFilterProofButton() {
+    const existing = document.getElementById(CHANNEL_EXEMPT_BTN_ID);
+    if (existing) {
+      existing.remove();
+    }
+  }
+
+  function updateChannelFilterProofButtonVisual(btn, isProtected, channelName) {
+    btn.textContent = isProtected ? "✓ Filter-Proof" : "Filter-Proof";
+    btn.setAttribute("aria-pressed", String(Boolean(isProtected)));
+    const label = isProtected
+      ? `${channelName || "Channel"} is filter-proof (click to remove full exemption)`
+      : `Exempt ${channelName || "this channel"} from all YouTube Tools feed filters`;
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    Object.assign(btn.style, {
+      marginLeft: "8px",
+      padding: "0 12px",
+      height: "32px",
+      borderRadius: "18px",
+      border: isProtected
+        ? "1px solid rgba(62, 166, 255, 0.7)"
+        : "1px solid rgba(255, 255, 255, 0.22)",
+      background: isProtected ? "rgba(62, 166, 255, 0.2)" : "rgba(255, 255, 255, 0.1)",
+      color: isProtected ? "#3ea6ff" : "#f1f1f1",
+      fontSize: "12px",
+      fontWeight: "600",
+      fontFamily: "Roboto, Arial, sans-serif",
+      cursor: "pointer",
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      whiteSpace: "nowrap",
+      flexShrink: "0",
+      verticalAlign: "middle"
+    });
+  }
+
+  function syncChannelFilterProofButton() {
+    if (!toolsEnabled || !userSetting) {
+      removeChannelFilterProofButton();
+      return;
+    }
+    const onWatch = isWatchPage();
+    const onChannel = isChannelHeaderPage();
+    if (!onWatch && !onChannel) {
+      removeChannelFilterProofButton();
+      return;
+    }
+
+    const host = onWatch
+      ? document.querySelector("ytd-watch-metadata #owner") ||
+        document.querySelector("#owner ytd-video-owner-renderer") ||
+        document.querySelector("#top-row #owner") ||
+        document.querySelector("ytd-video-owner-renderer")
+      : document.querySelector("yt-flexible-actions-view-model") ||
+        document.querySelector("ytd-c4-tabbed-header-renderer #buttons") ||
+        document.querySelector("#channel-header #buttons") ||
+        document.querySelector("yt-page-header-renderer");
+
+    if (!host) {
+      return;
+    }
+
+    const info = extractCurrentPageChannelInfo();
+    if (!info) {
+      return;
+    }
+
+    const isProtected = isChannelFullyFilterProof(info);
+    let btn = document.getElementById(CHANNEL_EXEMPT_BTN_ID);
+    if (btn && btn.parentElement !== host) {
+      btn.remove();
+      btn = null;
+    }
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = CHANNEL_EXEMPT_BTN_ID;
+      btn.className = CHANNEL_EXEMPT_BTN_CLASS;
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const latestInfo = extractCurrentPageChannelInfo() || {
+          channelId: btn.dataset.shinkuChannelId || "",
+          handle: btn.dataset.shinkuChannelHandle || "",
+          name: btn.dataset.shinkuChannelName || ""
+        };
+        if (!latestInfo.channelId && !latestInfo.handle && !latestInfo.name) return;
+        postToBridge("SHINKU__toggleChannelFilterProof", latestInfo);
+      });
+      host.appendChild(btn);
+    }
+
+    btn.dataset.shinkuChannelId = info.channelId || "";
+    btn.dataset.shinkuChannelHandle = info.handle || "";
+    btn.dataset.shinkuChannelName = info.name || "";
+    updateChannelFilterProofButtonVisual(btn, isProtected, info.name);
+  }
+
   function syncHoverPreviewGuards() {
     if (!userSetting) return;
     if (!isHoverGuardOn()) {
@@ -3523,6 +5176,8 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
       applyTitleAndThumbnailTransforms();
       syncHoverPreviewGuards();
       syncThumbnailBookmarkButtons();
+      syncShadowThumbnailOverlays();
+      syncChannelFilterProofButton();
     }, 150);
   }
 
@@ -3559,7 +5214,12 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
       if (
         node.classList.contains(HOVER_SHIELD_CLASS) ||
         node.classList.contains("shinku-hover-indicator") ||
-        node.classList.contains(THUMB_BOOKMARK_BTN_CLASS)
+        node.classList.contains(THUMB_BOOKMARK_BTN_CLASS) ||
+        node.classList.contains(SHADOW_THUMB_BAR_CLASS) ||
+        node.classList.contains(SHADOW_THUMB_FILL_CLASS) ||
+        node.classList.contains(SHADOW_DONE_BADGE_CLASS) ||
+        node.classList.contains(PEEK_BADGE_CLASS) ||
+        node.classList.contains(CHANNEL_EXEMPT_BTN_CLASS)
       ) {
         return true;
       }
@@ -3637,6 +5297,8 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     applyTitleAndThumbnailTransforms();
     syncHoverPreviewGuards();
     syncThumbnailBookmarkButtons();
+    syncShadowThumbnailOverlays();
+    syncChannelFilterProofButton();
     syncTabPlaybackChannel();
     syncIdleCheckTimer();
     if (feedObserver) {
@@ -3648,8 +5310,11 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
         (isFrameMasterOn() ||
           isHoverGuardOn() ||
           isThumbnailBookmarkOn() ||
+          isShadowThumbnailOverlaysOn() ||
           isThumbnailMasterOn() ||
-          isDistractionMasterOn()) &&
+          isDistractionMasterOn() ||
+          isWatchPage() ||
+          isChannelHeaderPage()) &&
         isRelevantFeedMutation(mutations)
       ) {
         scheduleContentFilter();
@@ -3665,6 +5330,10 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
   function sessionCleanup() {
     stopProgressBarLoop();
     stopVideoTimeTracker();
+    stopShadowResumeTracker();
+    disconnectShadowAdWatcher();
+    removeShadowResumeToast();
+    removeChannelFilterProofButton();
     cancelPendingAutoNext();
     clearEndscreenGuardTimer();
     clearActiveHoverTimer();
@@ -3693,6 +5362,11 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
 
     endedHandledForId = null;
     fastResumeAppliedForId = null;
+    shadowResumeCheckedForId = null;
+    shadowAwaitNavResetForId = null;
+    shadowAwaitNavPrevVideoEl = null;
+    shadowLastRecordedTime = -1;
+    shadowLastRecordedId = null;
     autoPausedForId = null;
     qualityAppliedForId = null;
     lastAppliedQualityValue = null;
@@ -3733,6 +5407,7 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     ensurePlusButton();
     ensureScreenshotButton();
     ensureLoopButton();
+    syncChannelFilterProofButton();
     syncEndscreenStyle();
     syncPlayerComfortStyle();
     syncCinemaMode();
@@ -3747,8 +5422,10 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
       syncVolumeBoost();
       applyAutoPause();
       applyFastResume();
+      applyShadowResume();
     }
     scheduleVideoTimeTracker();
+    scheduleShadowResumeTracker();
   }
 
   function applySettingsHotReload() {
@@ -3761,6 +5438,8 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     applyTitleAndThumbnailTransforms();
     syncHoverPreviewGuards();
     syncThumbnailBookmarkButtons();
+    syncShadowThumbnailOverlays();
+    syncChannelFilterProofButton();
     syncCodecPreference();
     syncTabPlaybackChannel();
     syncIdleCheckTimer();
@@ -3769,6 +5448,18 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     syncCinemaMode();
     syncStickyMiniPlayer();
     syncVolumeBoost();
+    if (!isShadowResumeMasterOn()) {
+      stopShadowResumeTracker();
+      disconnectShadowAdWatcher();
+      removeShadowResumeToast();
+    } else if (isShadowWatchPage()) {
+      applyShadowResume();
+      scheduleShadowResumeTracker();
+    } else {
+      stopShadowResumeTracker();
+      disconnectShadowAdWatcher();
+      removeShadowResumeToast();
+    }
 
     if (isWatchPage()) {
       ensureProgressBar();
@@ -3801,14 +5492,24 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
 
   function disableToolsState() {
     toolsEnabled = false;
+    peekHidden = false;
+    shadowResumeLoaded = false;
+    shinkuShadowResume = {};
+    removeShadowResumeToast();
+    disconnectShadowAdWatcher();
     document.removeEventListener("DOMContentLoaded", initContentFilter);
     // Reset playback rate before sessionCleanup() clears speedAppliedForId
     applyPlaybackSpeed(true);
     sessionCleanup();
     disconnectFeedObserver();
     lastBlockedKeywordsSig = null;
+    lastChannelRulesSig = null;
+    lastDurationFilterSig = null;
     removeAllHoverGuards();
     removeAllThumbnailBookmarkButtons();
+    removeAllShadowThumbnailOverlays();
+    removeChannelFilterProofButton();
+    syncPeekHiddenStyles();
     applySettingsHotReload();
   }
 
@@ -3824,6 +5525,9 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
           postToBridge("SHINKU__requestSettings");
         }
         postToBridge("SHINKU__requestLibrary");
+        postToBridge("SHINKU__requestChannelFilterRules");
+        postToBridge("SHINKU__requestShadowResume");
+        postToBridge("SHINKU__requestPeekHidden");
         break;
       }
       case "SHINKU__toolsDisabled": {
@@ -3839,6 +5543,9 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
           userSettingSig = JSON.stringify(userSetting);
         }
         postToBridge("SHINKU__requestLibrary");
+        if (!shadowResumeLoaded) {
+          postToBridge("SHINKU__requestShadowResume");
+        }
         updateGlobalListeners();
         initContentFilter();
         applySettingsHotReload();
@@ -3893,6 +5600,9 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
           }
         } else if (wasDisabled) {
           postToBridge("SHINKU__requestLibrary");
+          if (!shadowResumeLoaded) {
+            postToBridge("SHINKU__requestShadowResume");
+          }
           updateGlobalListeners();
           initContentFilter();
           applySettingsHotReload();
@@ -3911,6 +5621,9 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
         updatePlusButtonState();
         updateAllThumbnailBookmarkButtons();
         if (toolsEnabled && isWatchPage()) {
+          if (hasActiveLibraryResume(pageID)) {
+            removeShadowResumeToast();
+          }
           applyFastResume();
         }
         break;
@@ -3926,11 +5639,45 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
         }
         break;
       }
+      case "SHINKU__shadowResume":
+      case "SHINKU__updatingShadowResume": {
+        bridgeConnected = true;
+        shinkuShadowResume =
+          msg.data && typeof msg.data === "object" && !Array.isArray(msg.data) ? msg.data : {};
+        shadowResumeLoaded = true;
+        if (toolsEnabled && isShadowWatchPage()) {
+          applyShadowResume();
+        }
+        if (toolsEnabled && userSetting) {
+          syncShadowThumbnailOverlays();
+        }
+        break;
+      }
+      case "SHINKU__peekHidden": {
+        bridgeConnected = true;
+        peekHidden = Boolean(msg.data?.enabled);
+        if (toolsEnabled && userSetting) {
+          applyContentFilter();
+          syncPeekHiddenStyles();
+        } else {
+          syncPeekHiddenStyles();
+        }
+        break;
+      }
       case "SHINKU__NEW_YOUTUBE_URL": {
+        const prevId = pageID;
         flushVideoProgress();
+        recordShadowProgress(true);
         const nextId = msg.videoId || msg.data?.videoId || extractVideoId(window.location.href);
+        const prevVideo = getVideo();
+        const prevTime = prevVideo && Number.isFinite(prevVideo.currentTime) ? prevVideo.currentTime : -1;
+        const isVideoSwitch = Boolean(prevId && nextId && prevId !== nextId);
         sessionCleanup();
         pageID = nextId;
+        if (isVideoSwitch && prevVideo && prevTime >= SHADOW_MAX_START_SECONDS) {
+          shadowAwaitNavResetForId = nextId;
+          shadowAwaitNavPrevVideoEl = prevVideo;
+        }
         if (toolsEnabled && userSetting) {
           updateGlobalListeners();
           initContentFilter();
@@ -3944,6 +5691,41 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
       }
       case "SHINKU__saveCurrentVideo": {
         bookmarkVideo(msg.data?.saveRequestId || null);
+        break;
+      }
+      case "SHINKU__channelFilterRules":
+      case "SHINKU__updateChannelFilterRules": {
+        bridgeConnected = true;
+        channelFilterRules =
+          msg.data && typeof msg.data === "object" && !Array.isArray(msg.data) ? msg.data : {};
+        rebuildChannelRulesIndex(channelFilterRules);
+        if (toolsEnabled && userSetting) {
+          applyContentFilter();
+          syncChannelFilterProofButton();
+        }
+        break;
+      }
+      case "SHINKU__scrapeSubscriptions": {
+        const syncRequestId = msg.data?.syncRequestId || null;
+        scrapeSubscribedChannels()
+          .then(({ channels, source, diagnostics }) => {
+            postToBridge("SHINKU__subscriptionsScraped", {
+              syncRequestId,
+              success: true,
+              channels,
+              source,
+              diagnostics
+            });
+          })
+          .catch((err) => {
+            postToBridge("SHINKU__subscriptionsScraped", {
+              syncRequestId,
+              success: false,
+              channels: [],
+              stage: "scrape",
+              error: err?.message || "Failed to read subscriptions"
+            });
+          });
         break;
       }
       default:
@@ -3982,8 +5764,14 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     handleBridgeMessage(msg);
   }
 
+  function onNavigateStart() {
+    flushVideoProgress();
+    recordShadowProgress(true);
+  }
+
   function onPageHide(event) {
     flushVideoProgress();
+    recordShadowProgress(true);
     if (event && event.persisted) {
       return;
     }
@@ -4013,6 +5801,7 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
     }
     window.removeEventListener("message", onWindowMessage);
     window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("yt-navigate-start", onNavigateStart);
     try {
       delete window.__shinkuYtContentLoaded;
       delete window.__shinkuYtContentTeardown;
@@ -4025,8 +5814,12 @@ html.${HOVER_GUARD_LOCKED_CLASS} .ytp-modern-videowall-still-preview {
   window.__shinkuYtContentTeardown = teardownAll;
   window.addEventListener("message", onWindowMessage);
   window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("yt-navigate-start", onNavigateStart);
 
-  // Request settings & library in case bridge posted before MAIN script attached
+  // Request settings, library, channel filter rules & shadow resume in case bridge posted before MAIN script attached
   postToBridge("SHINKU__requestSettings");
   postToBridge("SHINKU__requestLibrary");
+  postToBridge("SHINKU__requestChannelFilterRules");
+  postToBridge("SHINKU__requestShadowResume");
+  postToBridge("SHINKU__requestPeekHidden");
 })();

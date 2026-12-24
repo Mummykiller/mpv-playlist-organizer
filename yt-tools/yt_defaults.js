@@ -19,6 +19,9 @@
       "watched-removal": false,
       "search-filler-removal": false,
       "news-movies-removal": false,
+      "duration-filter-enable": false,
+      "min-duration-sec": 0,
+      "max-duration-sec": 0,
       "blocked-keywords": ""
     },
     "distraction-settings": {
@@ -82,6 +85,16 @@
       "auto-next": false,
       "thumbnail-bookmark-btn": true,
       "yt-dominant-on-youtube": false
+    },
+    "shadow-resume-settings": {
+      "shadow-resume-master": true,
+      "shadow-resume-mode": "auto",
+      "shadow-resume-retention-days": 7,
+      "shadow-resume-min-duration": 60,
+      "shadow-resume-complete-percent": 95,
+      "shadow-resume-complete-remaining-sec": 20,
+      "shadow-resume-completed-retention-days": 3,
+      "shadow-resume-thumbnail-overlays": true
     }
   };
 
@@ -117,6 +130,25 @@
     { value: "av1", label: "Prefer AV1" }
   ];
 
+  const SHINKU_YT_SHADOW_RESUME_MODES = [
+    { value: "auto", label: "Auto-resume" },
+    { value: "prompt", label: "Prompt toast" }
+  ];
+
+  const SHINKU_YT_CHANNEL_FILTER_CATEGORIES = [
+    { id: "all", label: "All" },
+    { id: "live", label: "Live" },
+    { id: "streamed", label: "Streamed" },
+    { id: "upcoming", label: "Upcoming" },
+    { id: "shorts", label: "Shorts" },
+    { id: "members", label: "Members" },
+    { id: "watched", label: "Watched" },
+    { id: "posts", label: "Posts" },
+    { id: "mixes", label: "Mixes" },
+    { id: "duration", label: "Duration" },
+    { id: "keyword", label: "Keywords" }
+  ];
+
   const SHINKU_YT_UI_SCHEMA = [
     {
       id: "frame-removal-settings",
@@ -138,6 +170,25 @@
           type: "toggle"
         },
         { key: "news-movies-removal", label: "Hide Breaking News & Movies/TV Shelves", type: "toggle" },
+        { key: "duration-filter-enable", label: "Filter by Video Duration", type: "toggle" },
+        {
+          key: "min-duration-sec",
+          label: "Min Duration (sec, 0 = off)",
+          description: "Hide non-Short videos shorter than this duration",
+          type: "number",
+          min: 0,
+          max: 86400,
+          step: 30
+        },
+        {
+          key: "max-duration-sec",
+          label: "Max Duration (sec, 0 = off)",
+          description: "Hide videos longer than this duration",
+          type: "number",
+          min: 0,
+          max: 86400,
+          step: 60
+        },
         {
           key: "blocked-keywords",
           label: "Blocked Channels / Keywords",
@@ -281,6 +332,71 @@
           mainExtensionOnly: true
         }
       ]
+    },
+    {
+      id: "shadow-resume-settings",
+      title: "Shadow Resume",
+      masterKey: "shadow-resume-master",
+      controls: [
+        {
+          key: "shadow-resume-mode",
+          label: "Resume Mode",
+          description: "Auto-seek when YouTube resets to 0:00, or show a Resume toast",
+          type: "select",
+          options: SHINKU_YT_SHADOW_RESUME_MODES
+        },
+        {
+          key: "shadow-resume-retention-days",
+          label: "Retention Period (days)",
+          description: "Auto-prune entries older than this many days",
+          type: "number",
+          min: 1,
+          max: 90,
+          step: 1
+        },
+        {
+          key: "shadow-resume-min-duration",
+          label: "Minimum Video Length (sec)",
+          description: "Ignore videos shorter than this duration",
+          type: "number",
+          min: 0,
+          max: 3600,
+          step: 10
+        },
+        {
+          key: "shadow-resume-complete-percent",
+          label: "Completion Percentage (%)",
+          description: "Mark video as completed once playback reaches this percentage",
+          type: "number",
+          min: 50,
+          max: 100,
+          step: 1
+        },
+        {
+          key: "shadow-resume-complete-remaining-sec",
+          label: "Completion Remaining Seconds",
+          description: "Mark video as completed within this many seconds of the end (0 disables)",
+          type: "number",
+          min: 0,
+          max: 600,
+          step: 1
+        },
+        {
+          key: "shadow-resume-completed-retention-days",
+          label: "Completed Retention Period (days)",
+          description: "Keep completed videos for this many days before pruning (0 = delete immediately)",
+          type: "number",
+          min: 0,
+          max: 30,
+          step: 1
+        },
+        {
+          key: "shadow-resume-thumbnail-overlays",
+          label: "Show Progress Bar & Done Badge on Thumbnails",
+          description: "Render a shadow progress bar or Done badge on YouTube feed cards",
+          type: "toggle"
+        }
+      ]
     }
   ];
 
@@ -288,5 +404,7 @@
   root.SHINKU_YT_QUALITIES = SHINKU_YT_QUALITIES;
   root.SHINKU_YT_SPEEDS = SHINKU_YT_SPEEDS;
   root.SHINKU_YT_CODECS = SHINKU_YT_CODECS;
+  root.SHINKU_YT_SHADOW_RESUME_MODES = SHINKU_YT_SHADOW_RESUME_MODES;
+  root.SHINKU_YT_CHANNEL_FILTER_CATEGORIES = SHINKU_YT_CHANNEL_FILTER_CATEGORIES;
   root.SHINKU_YT_UI_SCHEMA = SHINKU_YT_UI_SCHEMA;
 })(globalThis);

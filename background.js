@@ -9,6 +9,9 @@ import {
 	setYtToolsEnabled,
 	handleSaveYouTubeLinkToLibrary,
 	handleYtLibraryMutation,
+	handleShadowResumeMutation,
+	handleChannelRuleMutation,
+	handleSyncYouTubeSubscriptions,
 	initYtToolsActionIconSync,
 	YT_LIBRARY_MENU_ID,
 } from "./background/yt_tools_service.js";
@@ -481,6 +484,9 @@ const actionHandlers = {
 		return res;
 	},
 	shinku_yt_library_mutate: handleYtLibraryMutation,
+	shinku_yt_shadow_resume_mutate: handleShadowResumeMutation,
+	shinku_yt_channel_rule_mutate: handleChannelRuleMutation,
+	shinku_yt_sync_subscriptions: (_request, sender) => handleSyncYouTubeSubscriptions(sender),
 };
 
 const POPUP_ONLY_ADMIN_ACTIONS = new Set([
@@ -494,6 +500,7 @@ const POPUP_ONLY_ADMIN_ACTIONS = new Set([
 	"manual_ytdlp_update",
 	"force_refresh_dependencies",
 	"set_yt_tools_enabled",
+	"shinku_yt_sync_subscriptions",
 ]);
 
 // Centralized Python Log Listener

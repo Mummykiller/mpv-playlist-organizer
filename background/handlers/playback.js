@@ -8,6 +8,7 @@ import { broadcastLog, broadcastToTabs } from "../messaging.js";
 import { storage } from "../storage_instance.js";
 import { createHandler } from "../handler_factory.js";
 import { playbackManager } from "../playback_manager.js";
+import { applyShadowResumeHandoffToItem } from "../shadow_resume_handoff.js";
 import {
 	broadcastPlaylistState,
 	broadcastPlaybackState,
@@ -1056,7 +1057,8 @@ export const handlePlayNewInstance = createHandler(async ({ request, folderId })
 
 	const storageData = await storage.get();
 	const globalPrefs = storageData.settings.uiPreferences.global;
-	const enrichedItem = nativeLink._injectItemSettings(urlItem, globalPrefs);
+	const handoffItem = await applyShadowResumeHandoffToItem(urlItem);
+	const enrichedItem = nativeLink._injectItemSettings(handoffItem, globalPrefs);
 
 	const options = {
 		playNewInstance: true,

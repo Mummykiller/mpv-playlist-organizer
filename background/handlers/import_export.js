@@ -6,7 +6,11 @@ import { nativeLink } from "../../utils/nativeLink.js";
 import { createHandler } from "../handler_factory.js";
 import { processPlaylist } from "../../utils/item_processor.js";
 import { UI_ONLY_KEYS } from "./ui_state.js";
-import { setYtToolsEnabled, handleYtLibraryMutation } from "../yt_tools_service.js";
+import {
+	setYtToolsEnabled,
+	handleYtLibraryMutation,
+	handleChannelRuleMutation,
+} from "../yt_tools_service.js";
 import { updateContextMenus } from "../../utils/contextMenu.js";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -319,6 +323,16 @@ async function _importSettingsLogic(importedData, storageInstance) {
 					ytRestored = true;
 				}
 			}
+			const rawChannelRules = ytBackup.channelFilterRules || ytBackup.channel_filter_rules;
+			if (isPlainObject(rawChannelRules)) {
+				const rulesRes = await handleChannelRuleMutation({
+					op: "import",
+					rules: rawChannelRules,
+				});
+				if (rulesRes?.success && (rulesRes.imported || 0) > 0) {
+					ytRestored = true;
+				}
+			}
 			if (ytRestored) {
 				restoredCount++;
 			}
@@ -370,11 +384,13 @@ export const handleExportSettings = createHandler(async ({ data, request }) => {
 				"shinkuYtToolsEnabled",
 				"shinkuExtensionSettings",
 				"shinkuLibrary",
+				"shinkuChannelFilterRules",
 			]);
 			youtubeTools = {
 				enabled: Boolean(ytStored.shinkuYtToolsEnabled),
 				settings: ytStored.shinkuExtensionSettings || {},
 				library: ytStored.shinkuLibrary || {},
+				channelFilterRules: ytStored.shinkuChannelFilterRules || {},
 			};
 		} catch (ytErr) {
 			console.debug("[ImportExport] Failed to read YT Tools data for export:", ytErr?.message || ytErr);

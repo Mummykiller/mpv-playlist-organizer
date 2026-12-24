@@ -19,6 +19,9 @@ const GROUP_CONTAINER_MAP = {
 	playlistManager: "yt-playlist-manager-settings",
 	"playlist-manager": "yt-playlist-manager-settings",
 	"yt-playlist-manager-settings": "yt-playlist-manager-settings",
+	shadowResumeSettings: "yt-shadow-resume-settings",
+	"shadow-resume-settings": "yt-shadow-resume-settings",
+	"yt-shadow-resume-settings": "yt-shadow-resume-settings",
 };
 
 const GROUP_FALLBACK_TITLES = {
@@ -27,11 +30,27 @@ const GROUP_FALLBACK_TITLES = {
 	"yt-video-player-settings": "Video Player & Playback",
 	"yt-thumbnail-title-settings": "Thumbnails, Titles & Links",
 	"yt-playlist-manager-settings": "Watch Later / Library",
+	"yt-shadow-resume-settings": "Shadow Resume",
 };
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ALLOWED_THUMBNAIL_HOSTS = new Set(["i.ytimg.com", "i9.ytimg.com"]);
+const ALLOWED_AVATAR_HOSTS = new Set(["yt3.ggpht.com", "yt3.googleusercontent.com"]);
 const MAX_THUMBNAIL_URL_LEN = 256;
+const DEFAULT_CHANNEL_FILTER_CATEGORIES = [
+	{ id: "all", label: "All" },
+	{ id: "live", label: "Live" },
+	{ id: "streamed", label: "Streamed" },
+	{ id: "upcoming", label: "Upcoming" },
+	{ id: "shorts", label: "Shorts" },
+	{ id: "members", label: "Members" },
+	{ id: "watched", label: "Watched" },
+	{ id: "posts", label: "Posts" },
+	{ id: "mixes", label: "Mixes" },
+	{ id: "duration", label: "Duration" },
+	{ id: "keyword", label: "Keywords" },
+];
+const VALID_CHANNEL_FILTER_IDS = new Set(DEFAULT_CHANNEL_FILTER_CATEGORIES.map((c) => c.id));
 
 function isYouTubeUrl(urlStr) {
 	if (!urlStr || typeof urlStr !== "string") return false;
@@ -66,6 +85,111 @@ function isAllowedYouTubeThumbnailUrl(url) {
 	} catch {
 		return false;
 	}
+}
+
+function isAllowedChannelAvatarUrl(url) {
+	if (typeof url !== "string" || !url || url.length > MAX_THUMBNAIL_URL_LEN) return false;
+	try {
+		const parsed = new URL(url);
+		if (parsed.protocol !== "https:") return false;
+		if (parsed.username || parsed.password || parsed.port) return false;
+		return ALLOWED_AVATAR_HOSTS.has(parsed.hostname.toLowerCase());
+	} catch {
+		return false;
+	}
+}
+
+const MAX_CHANNEL_RULES = 500;
+const MAX_SHADOW_RESUME_ENTRIES = 200;
+const MAX_SHADOW_COMPLETED_ENTRIES = 200;
+const VALID_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function parseFiniteNumber(raw) {
+	if (typeof raw === "number") return Number.isFinite(raw) ? raw : Number.NaN;
+	if (typeof raw === "string" && raw.trim() !== "") {
+		const n = Number(raw);
+		return Number.isFinite(n) ? n : Number.NaN;
+	}
+	return Number.NaN;
+}
+
+function normalizeChannelRulesMap(raw) {
+	const out = {};
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+	let count = 0;
+	for (const [k, rule] of Object.entries(raw)) {
+		if (count >= MAX_CHANNEL_RULES) break;
+		if (FORBIDDEN_KEYS.has(k) || !rule || typeof rule !== "object" || Array.isArray(rule)) continue;
+		const exemptFilters = [
+			...new Set(
+				(Array.isArray(rule.exemptFilters) ? rule.exemptFilters : [])
+					.map((f) => String(f || "").trim().toLowerCase())
+					.filter((f) => VALID_CHANNEL_FILTER_IDS.has(f))
+			),
+		];
+		if (exemptFilters.length === 0) continue;
+		const key = String(rule.key || k).trim().slice(0, 128);
+		if (!key || FORBIDDEN_KEYS.has(key)) continue;
+		out[key] = {
+			key,
+			channelId: typeof rule.channelId === "string" ? rule.channelId.trim().slice(0, 128) : "",
+			handle: typeof rule.handle === "string" ? rule.handle.trim().toLowerCase().slice(0, 128) : "",
+			name: typeof rule.name === "string" ? rule.name.trim().slice(0, 128) : key,
+			exemptFilters,
+			source: rule.source === "subscription" ? "subscription" : "manual",
+			updatedAt: Number(rule.updatedAt) || 0,
+		};
+		count++;
+	}
+	return out;
+}
+
+function normalizeSubscribedData(raw) {
+	if (!raw || typeof raw !== "object") return { syncedAt: 0, channels: [] };
+	const syncedAt = Number(raw.syncedAt) || 0;
+	const rawList = Array.isArray(raw.channels) ? raw.channels : [];
+	const channels = [];
+	const seen = new Set();
+	for (const ch of rawList) {
+		if (!ch || typeof ch !== "object" || Array.isArray(ch)) continue;
+		const channelId = typeof ch.channelId === "string" ? ch.channelId.trim() : "";
+		const handle = typeof ch.handle === "string" ? ch.handle.trim().toLowerCase() : "";
+		const name = typeof ch.name === "string" ? ch.name.trim() : "";
+		const key = String(ch.key || channelId || handle || (name ? `name:${name.toLowerCase()}` : "")).trim();
+		if (!key || FORBIDDEN_KEYS.has(key) || seen.has(key)) continue;
+		seen.add(key);
+		channels.push({
+			key,
+			channelId,
+			handle,
+			name: name || handle || channelId || key,
+			avatar: isAllowedChannelAvatarUrl(ch.avatar) ? ch.avatar : "",
+		});
+	}
+	return { syncedAt, channels };
+}
+
+function parseManualChannelInput(rawInput) {
+	const cleaned = String(rawInput || "").replace(/\s+/g, " ").trim();
+	if (!cleaned) return null;
+	const handleMatch = cleaned.match(/@[A-Za-z0-9._-]+/);
+	const idMatch = cleaned.match(/\bUC[A-Za-z0-9_-]{10,40}\b/);
+	const handle = handleMatch ? handleMatch[0].toLowerCase() : "";
+	const channelId = idMatch ? idMatch[0] : "";
+	const name =
+		handle && cleaned.toLowerCase() === handle
+			? handle
+			: channelId && cleaned === channelId
+				? channelId
+				: cleaned.replace(/^https?:\/\/(www\.)?youtube\.com\/?/i, "").trim() || handle || channelId;
+	const key = channelId || handle || `name:${name.toLowerCase()}`;
+	if (!key || FORBIDDEN_KEYS.has(key)) return null;
+	return {
+		key,
+		channelId,
+		handle,
+		name: name.slice(0, 160),
+	};
 }
 
 function normalizeLibraryEntries(rawLibrary) {
@@ -204,6 +328,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 	const folderView = document.getElementById("folder-management-view");
 
 	const masterEnableCheckbox = document.getElementById("yt-tools-master-enable");
+	const peekHiddenBtn = document.getElementById("yt-peek-hidden-btn");
 	const disabledNotice = document.getElementById("yt-tools-disabled-notice");
 	const subviewButtons = document.querySelectorAll(".yt-subview-btn");
 	const libraryPanel = document.getElementById("yt-tools-library-panel");
@@ -218,12 +343,43 @@ export function createYouTubeToolsManager(ctx = {}) {
 		libraryPanel.appendChild(doneFolderEl);
 	}
 	const settingsPanel = document.getElementById("yt-tools-settings-panel");
+	const channelsPanel = document.getElementById("yt-tools-channels-panel");
+	const channelsTabBtn = document.getElementById("yt-subview-tab-channels");
+	const syncSubsBtn = document.getElementById("yt-sync-subs-btn");
+	const syncSubsMetaEl = document.getElementById("yt-sync-subs-meta");
+	const manualChannelInput = document.getElementById("yt-channel-manual-input");
+	const manualChannelAddBtn = document.getElementById("yt-channel-manual-add-btn");
+	const channelSearchInput = document.getElementById("yt-channel-search-input");
+	const channelFilterPills = document.querySelectorAll(".yt-channel-filter-pill");
+	const channelsListEl = document.getElementById("yt-channels-list");
+	const channelsEmptyEl = document.getElementById("yt-channels-empty");
 
 	let activeExtTab = "mpv";
 	let activeSubview = "library";
 	let currentEnabled = false;
+	let currentPeekHidden = false;
 	let currentSettings = {};
 	let currentLibraryRaw = null;
+	let currentShadowResumeRaw = null;
+	let currentShadowResumeCounts = { active: 0, completed: 0 };
+	let shadowResumeStorageSeq = 0;
+	let shadowResumeCountEl = null;
+	let shadowResumeClearCompletedBtn = null;
+	let shadowResumeClearBtn = null;
+	let recentShadowSummaryEl = null;
+	let recentShadowListEl = null;
+	let currentChannelRules = {};
+	let currentSubscribed = { syncedAt: 0, channels: [] };
+	let channelSearchQuery = "";
+	let channelListFilter = "all";
+	const CHANNELS_PAGE_SIZE = 50;
+	let channelsVisibleLimit = CHANNELS_PAGE_SIZE;
+	let channelRulesWriteQueue = Promise.resolve();
+	const inFlightChannelRulesSigs = new Map();
+	let pendingChannelRulesWrites = 0;
+	let inFlightChannelRulesCleanupTimer = null;
+	let channelRulesWriteSeq = 0;
+	let isSyncingSubscriptions = false;
 	let renderedControls = [];
 	let collapsedUpdaters = [];
 	let doneFolderExpanded = false;
@@ -336,6 +492,16 @@ export function createYouTubeToolsManager(ctx = {}) {
 		if (disabledNotice) {
 			disabledNotice.style.display = currentEnabled ? "none" : "block";
 		}
+		updatePeekHiddenUI();
+	}
+
+	function updatePeekHiddenUI() {
+		if (!peekHiddenBtn) return;
+		const active = Boolean(currentEnabled && currentPeekHidden);
+		peekHiddenBtn.disabled = !currentEnabled;
+		peekHiddenBtn.classList.toggle("active", active);
+		peekHiddenBtn.setAttribute("aria-pressed", String(active));
+		peekHiddenBtn.textContent = active ? "Peek Hidden: ON" : "Peek Hidden";
 	}
 
 	function resetPopupScrollTop() {
@@ -389,7 +555,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 	}
 
 	function switchSubview(subview, { persist = true } = {}) {
-		if (subview !== "library" && subview !== "settings") return;
+		if (subview !== "library" && subview !== "channels" && subview !== "settings") return;
 		activeSubview = subview;
 
 		if (persist && chrome?.storage?.local?.set) {
@@ -406,6 +572,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 		});
 
 		if (libraryPanel) libraryPanel.style.display = subview === "library" ? "block" : "none";
+		if (channelsPanel) channelsPanel.style.display = subview === "channels" ? "flex" : "none";
 		if (settingsPanel) settingsPanel.style.display = subview === "settings" ? "flex" : "none";
 		resetPopupScrollTop();
 	}
@@ -837,6 +1004,389 @@ export function createYouTubeToolsManager(ctx = {}) {
 		renderDoneFolder(doneEntries);
 	}
 
+	function getChannelFilterCategories() {
+		const raw = globalThis.SHINKU_YT_CHANNEL_FILTER_CATEGORIES;
+		if (Array.isArray(raw) && raw.length > 0) {
+			return raw;
+		}
+		return DEFAULT_CHANNEL_FILTER_CATEGORIES;
+	}
+
+	function saveChannelRules(nextRules) {
+		const prevRules = currentChannelRules;
+		const normalized = normalizeChannelRulesMap(nextRules);
+		currentChannelRules = normalized;
+		renderChannelsPanel();
+
+		const mySeq = ++channelRulesWriteSeq;
+		const snapshot =
+			typeof structuredClone === "function"
+				? structuredClone(normalized)
+				: JSON.parse(JSON.stringify(normalized));
+		const sig = JSON.stringify(snapshot);
+		pendingChannelRulesWrites++;
+
+		const nextWrite = channelRulesWriteQueue.then(async () => {
+			if (inFlightChannelRulesCleanupTimer !== null) {
+				clearTimeout(inFlightChannelRulesCleanupTimer);
+				inFlightChannelRulesCleanupTimer = null;
+			}
+			inFlightChannelRulesSigs.set(sig, (inFlightChannelRulesSigs.get(sig) || 0) + 1);
+			try {
+				await chrome.storage.local.set({ shinkuChannelFilterRules: snapshot });
+			} catch (err) {
+				const rem = inFlightChannelRulesSigs.get(sig) || 0;
+				if (rem <= 1) inFlightChannelRulesSigs.delete(sig);
+				else inFlightChannelRulesSigs.set(sig, rem - 1);
+				if (mySeq === channelRulesWriteSeq) {
+					currentChannelRules = prevRules;
+					renderChannelsPanel();
+				}
+				showStatus?.(`Failed to save channel filter rules: ${err.message}`, true);
+			} finally {
+				pendingChannelRulesWrites = Math.max(0, pendingChannelRulesWrites - 1);
+				if (pendingChannelRulesWrites === 0 && inFlightChannelRulesSigs.size > 0) {
+					inFlightChannelRulesCleanupTimer = setTimeout(() => {
+						inFlightChannelRulesCleanupTimer = null;
+						if (pendingChannelRulesWrites === 0) {
+							inFlightChannelRulesSigs.clear();
+						}
+					}, 2000);
+				}
+			}
+		});
+		channelRulesWriteQueue = nextWrite.catch(() => {});
+		return nextWrite;
+	}
+
+	function findMatchingRuleKey(row) {
+		if (Object.prototype.hasOwnProperty.call(currentChannelRules, row.key)) {
+			return row.key;
+		}
+		const lowerId = (row.channelId || "").toLowerCase();
+		const lowerHandle = (row.handle || "").toLowerCase();
+		const lowerName = (row.name || "").toLowerCase();
+		for (const [k, rule] of Object.entries(currentChannelRules)) {
+			if (lowerId && rule.channelId && rule.channelId.toLowerCase() === lowerId) return k;
+			if (lowerHandle && rule.handle && rule.handle.toLowerCase() === lowerHandle) return k;
+			if (lowerName && rule.name && rule.name.toLowerCase() === lowerName) return k;
+		}
+		return null;
+	}
+
+	function getMergedChannelRows() {
+		const rows = [];
+		const matchedRuleKeys = new Set();
+
+		for (const sub of currentSubscribed.channels) {
+			const ruleKey = findMatchingRuleKey(sub);
+			if (ruleKey) matchedRuleKeys.add(ruleKey);
+			rows.push({
+				key: ruleKey || sub.key,
+				channelId: sub.channelId || (ruleKey ? currentChannelRules[ruleKey].channelId : ""),
+				handle: sub.handle || (ruleKey ? currentChannelRules[ruleKey].handle : ""),
+				name: sub.name || (ruleKey ? currentChannelRules[ruleKey].name : sub.key),
+				avatar: sub.avatar || "",
+				isSubscribed: true,
+				rule: ruleKey ? currentChannelRules[ruleKey] : null,
+			});
+		}
+
+		for (const [k, rule] of Object.entries(currentChannelRules)) {
+			if (matchedRuleKeys.has(k)) continue;
+			rows.push({
+				key: k,
+				channelId: rule.channelId || "",
+				handle: rule.handle || "",
+				name: rule.name || rule.handle || rule.channelId || k,
+				avatar: "",
+				isSubscribed: false,
+				rule,
+			});
+		}
+
+		rows.sort((a, b) => {
+			const aProt = a.rule ? 1 : 0;
+			const bProt = b.rule ? 1 : 0;
+			if (aProt !== bProt) return bProt - aProt;
+			return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+		});
+
+		return rows;
+	}
+
+	function setChannelProtection(row, enabled, customFilters = null) {
+		const nextRules = { ...currentChannelRules };
+		const existingKey = findMatchingRuleKey(row) || row.key;
+		if (!enabled) {
+			delete nextRules[existingKey];
+			saveChannelRules(nextRules);
+			return;
+		}
+		const filters =
+			Array.isArray(customFilters) && customFilters.length > 0 ? customFilters : ["all"];
+		nextRules[existingKey] = {
+			key: existingKey,
+			channelId: row.channelId || "",
+			handle: row.handle || "",
+			name: row.name || row.handle || row.channelId || existingKey,
+			exemptFilters: filters,
+			source: row.isSubscribed ? "subscription" : "manual",
+			updatedAt: Date.now(),
+		};
+		saveChannelRules(nextRules);
+	}
+
+	function toggleChannelFilterChip(row, categoryId) {
+		const existingKey = findMatchingRuleKey(row) || row.key;
+		const existingRule = currentChannelRules[existingKey];
+		if (!existingRule) {
+			setChannelProtection(row, true, [categoryId]);
+			return;
+		}
+		const current = Array.isArray(existingRule.exemptFilters) ? existingRule.exemptFilters : ["all"];
+		let nextFilters;
+		if (categoryId === "all") {
+			nextFilters = ["all"];
+		} else if (current.includes("all")) {
+			// Switching from "All" to a specific filter selects that filter to start customizing
+			nextFilters = [categoryId];
+		} else if (current.includes(categoryId)) {
+			nextFilters = current.filter((id) => id !== categoryId);
+			if (nextFilters.length === 0) {
+				setChannelProtection(row, false);
+				return;
+			}
+		} else {
+			nextFilters = [...current, categoryId];
+		}
+		setChannelProtection(row, true, nextFilters);
+	}
+
+	function updateChannelsTabBadge() {
+		const protectedCount = Object.keys(currentChannelRules).length;
+		if (channelsTabBtn) {
+			channelsTabBtn.textContent = protectedCount > 0 ? `Channels (${protectedCount})` : "Channels";
+		}
+		const subCount = currentSubscribed.channels.length;
+		channelFilterPills.forEach((pill) => {
+			const mode = pill.dataset.channelFilter;
+			if (mode === "protected") {
+				pill.textContent = `Protected (${protectedCount})`;
+			} else if (mode === "subscribed") {
+				pill.textContent = `Subscribed (${subCount})`;
+			} else if (mode === "all") {
+				pill.textContent = "All";
+			}
+			pill.classList.toggle("active", mode === channelListFilter);
+		});
+		if (syncSubsMetaEl) {
+			if (currentSubscribed.syncedAt > 0) {
+				const count = currentSubscribed.channels.length;
+				syncSubsMetaEl.textContent = `${count} subscription${count === 1 ? "" : "s"} synced`;
+			} else {
+				syncSubsMetaEl.textContent = "Not synced yet";
+			}
+		}
+	}
+
+	function renderChannelsPanel() {
+		updateChannelsTabBadge();
+		if (!channelsListEl || !channelsEmptyEl) return;
+		channelsListEl.replaceChildren();
+
+		const allRows = getMergedChannelRows();
+		const q = channelSearchQuery.trim().toLowerCase();
+		const filtered = allRows.filter((row) => {
+			if (channelListFilter === "protected" && !row.rule) return false;
+			if (channelListFilter === "subscribed" && !row.isSubscribed) return false;
+			if (q) {
+				const hay = `${row.name} ${row.handle} ${row.channelId}`.toLowerCase();
+				if (!hay.includes(q)) return false;
+			}
+			return true;
+		});
+
+		if (filtered.length === 0) {
+			channelsListEl.style.display = "none";
+			channelsEmptyEl.style.display = "block";
+			if (allRows.length > 0) {
+				channelsEmptyEl.textContent =
+					channelListFilter === "protected"
+						? "No filter-proofed channels yet. Switch to All or Subscribed to protect channels."
+						: "No channels match your search.";
+			} else {
+				channelsEmptyEl.textContent =
+					"No channels yet. Click Sync Subscriptions with a YouTube tab open, or add a @handle or channel name above.";
+			}
+			return;
+		}
+
+		channelsListEl.style.display = "flex";
+		channelsEmptyEl.style.display = "none";
+
+		const categories = getChannelFilterCategories();
+		const visibleRows = filtered.slice(0, channelsVisibleLimit);
+
+		for (const row of visibleRows) {
+			const isProtected = Boolean(row.rule);
+			const card = document.createElement("div");
+			card.className = isProtected ? "yt-channel-card is-protected" : "yt-channel-card";
+
+			const topRow = document.createElement("div");
+			topRow.className = "yt-channel-card-top";
+
+			const info = document.createElement("div");
+			info.className = "yt-channel-info";
+
+			const nameEl = document.createElement("div");
+			nameEl.className = "yt-channel-name";
+			nameEl.textContent = row.name;
+
+			const subMeta = document.createElement("div");
+			subMeta.className = "yt-channel-submeta";
+			const parts = [];
+			if (row.handle && row.handle.toLowerCase() !== row.name.toLowerCase()) {
+				parts.push(row.handle);
+			}
+			parts.push(row.isSubscribed ? "Subscribed" : "Manual");
+			subMeta.textContent = parts.join(" · ");
+
+			info.append(nameEl, subMeta);
+
+			const actions = document.createElement("div");
+			actions.className = "yt-channel-actions";
+
+			const switchLabel = document.createElement("label");
+			switchLabel.className = "yt-toggle-switch yt-channel-toggle";
+			switchLabel.title = isProtected ? "Disable filter-proofing" : "Enable filter-proofing";
+			const toggleInput = document.createElement("input");
+			toggleInput.type = "checkbox";
+			toggleInput.checked = isProtected;
+			toggleInput.setAttribute("aria-label", `Filter-proof ${row.name}`);
+			toggleInput.addEventListener("change", () => {
+				setChannelProtection(row, toggleInput.checked);
+			});
+			const slider = document.createElement("span");
+			slider.className = "yt-toggle-slider";
+			switchLabel.append(toggleInput, slider);
+			actions.appendChild(switchLabel);
+
+			if (!row.isSubscribed) {
+				const removeBtn = document.createElement("button");
+				removeBtn.type = "button";
+				removeBtn.className = "yt-lib-remove-btn";
+				removeBtn.title = "Remove manual channel";
+				removeBtn.setAttribute("aria-label", `Remove ${row.name}`);
+				removeBtn.textContent = "×";
+				removeBtn.addEventListener("click", () => {
+					setChannelProtection(row, false);
+				});
+				actions.appendChild(removeBtn);
+			}
+
+			topRow.append(info, actions);
+			card.appendChild(topRow);
+
+			if (isProtected) {
+				const chipsWrap = document.createElement("div");
+				chipsWrap.className = "yt-channel-chips";
+				const activeSet = new Set(row.rule.exemptFilters || ["all"]);
+				const isAll = activeSet.has("all");
+
+				for (const cat of categories) {
+					const chip = document.createElement("button");
+					chip.type = "button";
+					const isActive = cat.id === "all" ? isAll : !isAll && activeSet.has(cat.id);
+					chip.className = isActive ? "yt-channel-chip active" : "yt-channel-chip";
+					chip.textContent = cat.label;
+					chip.setAttribute("aria-pressed", String(isActive));
+					chip.addEventListener("click", () => {
+						toggleChannelFilterChip(row, cat.id);
+					});
+					chipsWrap.appendChild(chip);
+				}
+				card.appendChild(chipsWrap);
+			}
+
+			channelsListEl.appendChild(card);
+		}
+
+		const remaining = filtered.length - visibleRows.length;
+		if (remaining > 0) {
+			const showMoreBtn = document.createElement("button");
+			showMoreBtn.type = "button";
+			showMoreBtn.className = "yt-done-action-btn yt-library-show-more-btn";
+			showMoreBtn.textContent = `Show more (${remaining} remaining)`;
+			showMoreBtn.addEventListener("click", () => {
+				channelsVisibleLimit += CHANNELS_PAGE_SIZE;
+				renderChannelsPanel();
+			});
+			channelsListEl.appendChild(showMoreBtn);
+		}
+	}
+
+	async function triggerSyncSubscriptions() {
+		if (isSyncingSubscriptions) return;
+		isSyncingSubscriptions = true;
+		if (syncSubsBtn) {
+			syncSubsBtn.disabled = true;
+			syncSubsBtn.textContent = "Syncing...";
+		}
+		try {
+			const resp = await chrome.runtime.sendMessage({
+				action: "shinku_yt_sync_subscriptions",
+			});
+			if (!resp) {
+				showStatus?.(
+					"Sync failed: no response from background service worker (try reloading the extension).",
+					true
+				);
+			} else if (resp.success === false) {
+				const stagePrefix = resp.stage ? `[${resp.stage}] ` : "";
+				showStatus?.(
+					resp.error
+						? `${stagePrefix}${resp.error}`
+						: `${stagePrefix}Failed to sync YouTube subscriptions.`,
+					true
+				);
+			} else if (resp.count === 0) {
+				showStatus?.("No subscriptions found. Make sure you are signed into YouTube.", true);
+			} else {
+				showStatus?.(
+					`Synced ${resp.count} YouTube subscription${resp.count === 1 ? "" : "s"}.`
+				);
+			}
+		} catch (err) {
+			showStatus?.(`Failed to sync subscriptions: ${err?.message || String(err)}`, true);
+		} finally {
+			isSyncingSubscriptions = false;
+			if (syncSubsBtn) {
+				syncSubsBtn.disabled = false;
+				syncSubsBtn.textContent = "Sync Subscriptions";
+			}
+		}
+	}
+
+	function handleAddManualChannel() {
+		if (!manualChannelInput) return;
+		const parsed = parseManualChannelInput(manualChannelInput.value);
+		if (!parsed) {
+			showStatus?.("Enter a @handle or channel name.", true);
+			return;
+		}
+		manualChannelInput.value = "";
+		setChannelProtection(
+			{
+				...parsed,
+				isSubscribed: false,
+			},
+			true,
+			["all"]
+		);
+		showStatus?.(`Filter-proofed ${parsed.name}.`);
+	}
+
 	function saveSetting(groupId, key, value) {
 		const hadPrevious = groupId
 			? Object.prototype.hasOwnProperty.call(currentSettings[groupId] || {}, key)
@@ -852,6 +1402,10 @@ export function createYouTubeToolsManager(ctx = {}) {
 				...currentSettings,
 				[groupId]: { ...prevGroup, [key]: value },
 			};
+			if (groupId === "shadow-resume-settings") {
+				currentShadowResumeCounts = countShadowResumeEntries(currentShadowResumeRaw, currentSettings);
+				updateShadowResumeFooterUI();
+			}
 		} else {
 			currentSettings = { ...currentSettings, [key]: value };
 		}
@@ -913,6 +1467,231 @@ export function createYouTubeToolsManager(ctx = {}) {
 		return nextWrite;
 	}
 
+	function countShadowResumeEntries(raw, settings = currentSettings) {
+		const counts = { active: 0, completed: 0 };
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return counts;
+		const cfg = settings?.["shadow-resume-settings"] || {};
+		const parsedRetention = parseFiniteNumber(cfg["shadow-resume-retention-days"]);
+		const retentionDays = Number.isFinite(parsedRetention) ? Math.min(90, Math.max(1, parsedRetention)) : 7;
+		const parsedCompletedRetention = parseFiniteNumber(cfg["shadow-resume-completed-retention-days"]);
+		const completedRetentionDays = Number.isFinite(parsedCompletedRetention)
+			? Math.min(30, Math.max(0, parsedCompletedRetention))
+			: 3;
+		const now = Date.now();
+		const activeCutoffMs = now - retentionDays * 86400 * 1000;
+		const completedCutoffMs = now - completedRetentionDays * 86400 * 1000;
+
+		for (const [k, item] of Object.entries(raw)) {
+			if (
+				FORBIDDEN_KEYS.has(k) ||
+				!VALID_VIDEO_ID_RE.test(k) ||
+				!item ||
+				typeof item !== "object" ||
+				Array.isArray(item)
+			) {
+				continue;
+			}
+			const time = Number(item.time);
+			const duration = Number(item.duration);
+			const updatedAt = Number(item.updatedAt);
+			if (
+				!Number.isFinite(time) ||
+				time < 0 ||
+				!Number.isFinite(duration) ||
+				duration < 0 ||
+				!Number.isFinite(updatedAt) ||
+				updatedAt <= 0
+			) {
+				continue;
+			}
+			if (item.completed === true) {
+				if (completedRetentionDays <= 0) continue;
+				const completedAt =
+					Number.isFinite(Number(item.completedAt)) && Number(item.completedAt) > 0
+						? Number(item.completedAt)
+						: updatedAt;
+				if (completedAt < completedCutoffMs) continue;
+				counts.completed = Math.min(MAX_SHADOW_COMPLETED_ENTRIES, counts.completed + 1);
+			} else {
+				if (updatedAt < activeCutoffMs) continue;
+				counts.active = Math.min(MAX_SHADOW_RESUME_ENTRIES, counts.active + 1);
+			}
+		}
+		return counts;
+	}
+
+	function getRecentActiveShadowEntries(raw, settings = currentSettings, limit = 10) {
+		const entries = [];
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return entries;
+		const cfg = settings?.["shadow-resume-settings"] || {};
+		const parsedRetention = parseFiniteNumber(cfg["shadow-resume-retention-days"]);
+		const retentionDays = Number.isFinite(parsedRetention) ? Math.min(90, Math.max(1, parsedRetention)) : 7;
+		const activeCutoffMs = Date.now() - retentionDays * 86400 * 1000;
+
+		for (const [k, item] of Object.entries(raw)) {
+			if (
+				FORBIDDEN_KEYS.has(k) ||
+				!VALID_VIDEO_ID_RE.test(k) ||
+				!item ||
+				typeof item !== "object" ||
+				Array.isArray(item) ||
+				item.completed === true
+			) {
+				continue;
+			}
+			const time = Math.floor(Number(item.time));
+			const duration = Math.floor(Number(item.duration));
+			const updatedAt = Number(item.updatedAt);
+			if (
+				!Number.isFinite(time) ||
+				time < 0 ||
+				!Number.isFinite(duration) ||
+				duration <= 0 ||
+				!Number.isFinite(updatedAt) ||
+				updatedAt <= 0 ||
+				updatedAt < activeCutoffMs
+			) {
+				continue;
+			}
+			const videoId = VALID_VIDEO_ID_RE.test(String(item.videoId || "")) ? String(item.videoId) : k;
+			const title =
+				typeof item.title === "string"
+					? item.title.replace(/\s+/g, " ").trim().slice(0, 120)
+					: "";
+			entries.push({ videoId, title, time, duration, updatedAt });
+		}
+
+		entries.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+		return entries.slice(0, limit);
+	}
+
+	function getLibraryEntryById(videoId) {
+		if (!videoId || !currentLibraryRaw) return null;
+		if (Array.isArray(currentLibraryRaw)) {
+			return currentLibraryRaw.find((item) => item && (item.videoId === videoId || item.id === videoId)) || null;
+		}
+		if (typeof currentLibraryRaw === "object" && Object.prototype.hasOwnProperty.call(currentLibraryRaw, videoId)) {
+			const item = currentLibraryRaw[videoId];
+			return item && typeof item === "object" ? item : null;
+		}
+		return null;
+	}
+
+	function renderRecentShadowDrawer() {
+		if (!recentShadowSummaryEl || !recentShadowListEl) return;
+		const recent = getRecentActiveShadowEntries(currentShadowResumeRaw, currentSettings, 10);
+		recentShadowSummaryEl.textContent = `Recent Shadow (${currentShadowResumeCounts.active})`;
+		recentShadowListEl.replaceChildren();
+
+		if (recent.length === 0) {
+			const emptyEl = document.createElement("div");
+			emptyEl.className = "yt-recent-shadow-empty";
+			emptyEl.textContent = "No active shadow resume entries.";
+			recentShadowListEl.appendChild(emptyEl);
+			return;
+		}
+
+		for (const entry of recent) {
+			const row = document.createElement("div");
+			row.className = "yt-recent-shadow-row";
+
+			const meta = document.createElement("div");
+			meta.className = "yt-recent-shadow-meta";
+
+			const titleEl = document.createElement("div");
+			titleEl.className = "yt-recent-shadow-title";
+			const displayTitle = entry.title || entry.videoId;
+			titleEl.textContent = displayTitle;
+			titleEl.title = displayTitle;
+
+			const timeEl = document.createElement("div");
+			timeEl.className = "yt-recent-shadow-time";
+			timeEl.textContent = `${formatTime(entry.time)} / ${formatTime(entry.duration)}`;
+
+			meta.append(titleEl, timeEl);
+
+			const actions = document.createElement("div");
+			actions.className = "yt-recent-shadow-actions";
+
+			const openBtn = document.createElement("button");
+			openBtn.type = "button";
+			openBtn.className = "yt-recent-shadow-btn yt-recent-shadow-open-btn";
+			openBtn.textContent = `Open at ${formatTime(entry.time)}`;
+			openBtn.addEventListener("click", () => {
+				openYouTubeVideo(entry.videoId, entry.time);
+			});
+
+			const existingLib = getLibraryEntryById(entry.videoId);
+			const existingLibTime = Number(existingLib?.currentTime) || 0;
+			const alreadyUpToDateInLib = Boolean(
+				existingLib && (existingLib.done === true || existingLibTime >= entry.time)
+			);
+
+			const promoteBtn = document.createElement("button");
+			promoteBtn.type = "button";
+			promoteBtn.className = "yt-recent-shadow-btn yt-recent-shadow-promote-btn";
+			if (alreadyUpToDateInLib) {
+				promoteBtn.textContent = "In Library";
+				promoteBtn.disabled = true;
+				promoteBtn.title = "Already saved in Library";
+			} else {
+				promoteBtn.textContent = existingLib ? "Update Library" : "Promote to Library";
+			}
+			promoteBtn.addEventListener("click", async () => {
+				promoteBtn.disabled = true;
+				try {
+					const resp = await chrome.runtime.sendMessage({
+						action: "shinku_yt_library_mutate",
+						op: "save",
+						promote: true,
+						videoId: entry.videoId,
+						entry: {
+							id: entry.videoId,
+							videoId: entry.videoId,
+							title: entry.title || `YouTube Video (${entry.videoId})`,
+							url: `https://www.youtube.com/watch?v=${encodeURIComponent(entry.videoId)}`,
+							thumbnail: `https://i.ytimg.com/vi/${encodeURIComponent(entry.videoId)}/mqdefault.jpg`,
+							currentTime: entry.time,
+							duration: entry.duration,
+							done: false,
+							doneAt: null,
+							updatedAt: Date.now(),
+						},
+					});
+					if (!resp || resp.success === false) {
+						showStatus?.(resp?.error || "Failed to promote shadow entry to Library.", true);
+						promoteBtn.disabled = false;
+					} else {
+						promoteBtn.textContent = "In Library";
+						promoteBtn.disabled = true;
+						showStatus?.(existingLib ? "Updated Library timestamp." : "Promoted to Library.");
+					}
+				} catch (err) {
+					showStatus?.(`Failed to promote to Library: ${err.message}`, true);
+					promoteBtn.disabled = false;
+				}
+			});
+
+			actions.append(openBtn, promoteBtn);
+			row.append(meta, actions);
+			recentShadowListEl.appendChild(row);
+		}
+	}
+
+	function updateShadowResumeFooterUI() {
+		if (shadowResumeCountEl) {
+			shadowResumeCountEl.textContent = `In-progress: ${currentShadowResumeCounts.active} · Completed: ${currentShadowResumeCounts.completed}`;
+		}
+		if (shadowResumeClearCompletedBtn) {
+			shadowResumeClearCompletedBtn.disabled = currentShadowResumeCounts.completed === 0;
+		}
+		if (shadowResumeClearBtn) {
+			shadowResumeClearBtn.disabled =
+				currentShadowResumeCounts.active + currentShadowResumeCounts.completed === 0;
+		}
+		renderRecentShadowDrawer();
+	}
+
 	function renderSettings() {
 		const groups = normalizeSchemaGroups(globalThis.SHINKU_YT_UI_SCHEMA);
 		const qualities = normalizeQualities(globalThis.SHINKU_YT_QUALITIES);
@@ -929,6 +1708,7 @@ export function createYouTubeToolsManager(ctx = {}) {
 				"yt-video-player-settings",
 				"yt-thumbnail-title-settings",
 				"yt-playlist-manager-settings",
+				"yt-shadow-resume-settings",
 			]) {
 				const el = document.getElementById(id);
 				if (el) el.replaceChildren();
@@ -1188,6 +1968,111 @@ export function createYouTubeToolsManager(ctx = {}) {
 				childrenContainer.appendChild(row);
 			}
 
+			if (group.groupId === "shadow-resume-settings") {
+				const footerRow = document.createElement("div");
+				footerRow.className = "yt-setting-row yt-shadow-resume-footer";
+
+				const countSpan = document.createElement("span");
+				countSpan.id = "yt-shadow-resume-count";
+				countSpan.className = "yt-shadow-resume-count";
+				shadowResumeCountEl = countSpan;
+
+				const actionsWrap = document.createElement("div");
+				actionsWrap.className = "yt-shadow-resume-actions";
+
+				const clearCompletedBtn = document.createElement("button");
+				clearCompletedBtn.type = "button";
+				clearCompletedBtn.id = "yt-shadow-resume-clear-completed-btn";
+				clearCompletedBtn.className = "yt-done-action-btn yt-shadow-resume-clear-btn";
+				clearCompletedBtn.textContent = "Clear Completed";
+				clearCompletedBtn.addEventListener("click", async () => {
+					clearCompletedBtn.disabled = true;
+					const seqBefore = shadowResumeStorageSeq;
+					try {
+						const resp = await chrome.runtime.sendMessage({
+							action: "shinku_yt_shadow_resume_mutate",
+							op: "clear_completed",
+						});
+						if (!resp || resp.success === false) {
+							showStatus?.(resp?.error || "Failed to clear completed shadow entries.", true);
+						} else {
+							if (shadowResumeStorageSeq === seqBefore) {
+								if (currentShadowResumeRaw && typeof currentShadowResumeRaw === "object") {
+									const nextRaw = {};
+									for (const [k, item] of Object.entries(currentShadowResumeRaw)) {
+										if (item && typeof item === "object" && item.completed !== true) {
+											nextRaw[k] = item;
+										}
+									}
+									currentShadowResumeRaw = nextRaw;
+								}
+								currentShadowResumeCounts = countShadowResumeEntries(currentShadowResumeRaw, currentSettings);
+							}
+							updateShadowResumeFooterUI();
+							showStatus?.("Cleared completed shadow entries.");
+						}
+					} catch (err) {
+						showStatus?.(`Failed to clear completed shadow entries: ${err.message}`, true);
+					} finally {
+						updateShadowResumeFooterUI();
+					}
+				});
+				shadowResumeClearCompletedBtn = clearCompletedBtn;
+
+				const clearBtn = document.createElement("button");
+				clearBtn.type = "button";
+				clearBtn.id = "yt-shadow-resume-clear-btn";
+				clearBtn.className = "yt-done-action-btn yt-shadow-resume-clear-btn";
+				clearBtn.textContent = "Clear Shadow History";
+				clearBtn.addEventListener("click", async () => {
+					clearBtn.disabled = true;
+					const seqBefore = shadowResumeStorageSeq;
+					try {
+						const resp = await chrome.runtime.sendMessage({
+							action: "shinku_yt_shadow_resume_mutate",
+							op: "clear",
+						});
+						if (!resp || resp.success === false) {
+							showStatus?.(resp?.error || "Failed to clear shadow resume history.", true);
+						} else {
+							if (shadowResumeStorageSeq === seqBefore) {
+								currentShadowResumeRaw = {};
+								currentShadowResumeCounts = { active: 0, completed: 0 };
+							}
+							updateShadowResumeFooterUI();
+							showStatus?.("Cleared shadow resume history.");
+						}
+					} catch (err) {
+						showStatus?.(`Failed to clear shadow resume history: ${err.message}`, true);
+					} finally {
+						updateShadowResumeFooterUI();
+					}
+				});
+				shadowResumeClearBtn = clearBtn;
+
+				actionsWrap.append(clearCompletedBtn, clearBtn);
+				footerRow.append(countSpan, actionsWrap);
+				childrenContainer.appendChild(footerRow);
+
+				const drawer = document.createElement("details");
+				drawer.id = "yt-recent-shadow-drawer";
+				drawer.className = "yt-recent-shadow-drawer";
+
+				const summary = document.createElement("summary");
+				summary.id = "yt-recent-shadow-summary";
+				summary.className = "yt-recent-shadow-summary";
+				recentShadowSummaryEl = summary;
+
+				const listEl = document.createElement("div");
+				listEl.id = "yt-recent-shadow-list";
+				listEl.className = "yt-recent-shadow-list";
+				recentShadowListEl = listEl;
+
+				drawer.append(summary, listEl);
+				childrenContainer.appendChild(drawer);
+				updateShadowResumeFooterUI();
+			}
+
 			container.appendChild(childrenContainer);
 			applyGroupVisualState();
 		}
@@ -1212,6 +2097,8 @@ export function createYouTubeToolsManager(ctx = {}) {
 		for (const updateCollapsedState of collapsedUpdaters) {
 			updateCollapsedState();
 		}
+		currentShadowResumeCounts = countShadowResumeEntries(currentShadowResumeRaw, currentSettings);
+		updateShadowResumeFooterUI();
 	}
 
 	async function initialize() {
@@ -1292,13 +2179,91 @@ export function createYouTubeToolsManager(ctx = {}) {
 			});
 		}
 
+		if (syncSubsBtn) {
+			syncSubsBtn.addEventListener("click", () => {
+				triggerSyncSubscriptions();
+			});
+		}
+		if (manualChannelAddBtn) {
+			manualChannelAddBtn.addEventListener("click", () => {
+				handleAddManualChannel();
+			});
+		}
+		if (manualChannelInput) {
+			manualChannelInput.addEventListener("keydown", (e) => {
+				if (e.key === "Enter") {
+					e.preventDefault();
+					handleAddManualChannel();
+				}
+			});
+		}
+		if (channelSearchInput) {
+			channelSearchInput.addEventListener("input", () => {
+				channelSearchQuery = channelSearchInput.value || "";
+				channelsVisibleLimit = CHANNELS_PAGE_SIZE;
+				renderChannelsPanel();
+			});
+		}
+		channelFilterPills.forEach((pill) => {
+			pill.addEventListener("click", () => {
+				const nextFilter = pill.dataset.channelFilter;
+				if (nextFilter === "all" || nextFilter === "protected" || nextFilter === "subscribed") {
+					channelListFilter = nextFilter;
+					channelsVisibleLimit = CHANNELS_PAGE_SIZE;
+					renderChannelsPanel();
+				}
+			});
+		});
+
+		if (peekHiddenBtn) {
+			peekHiddenBtn.addEventListener("click", async () => {
+				if (!currentEnabled) return;
+				const next = !currentPeekHidden;
+				currentPeekHidden = next;
+				updatePeekHiddenUI();
+				try {
+					await chrome.storage.local.set({ shinkuPeekHidden: next });
+				} catch (err) {
+					currentPeekHidden = !next;
+					updatePeekHiddenUI();
+					showStatus?.(`Failed to toggle Peek Hidden: ${err.message}`, true);
+				}
+			});
+		}
+
 		chrome.storage.onChanged.addListener((changes, areaName) => {
 			if (areaName !== "local") return;
 			if (changes.shinkuYtToolsEnabled) {
 				updateEnabledUI(Boolean(changes.shinkuYtToolsEnabled.newValue));
 			}
+			if (changes.shinkuPeekHidden) {
+				currentPeekHidden = Boolean(changes.shinkuPeekHidden.newValue);
+				updatePeekHiddenUI();
+			}
 			if (changes.shinkuLibrary) {
 				renderLibrary(changes.shinkuLibrary.newValue);
+				renderRecentShadowDrawer();
+			}
+			if (changes.shinkuShadowResume) {
+				shadowResumeStorageSeq++;
+				currentShadowResumeRaw = changes.shinkuShadowResume.newValue;
+				currentShadowResumeCounts = countShadowResumeEntries(currentShadowResumeRaw, currentSettings);
+				updateShadowResumeFooterUI();
+			}
+			if (changes.shinkuSubscribedChannels) {
+				currentSubscribed = normalizeSubscribedData(changes.shinkuSubscribedChannels.newValue);
+				renderChannelsPanel();
+			}
+			if (changes.shinkuChannelFilterRules) {
+				const incomingSig = JSON.stringify(changes.shinkuChannelFilterRules.newValue);
+				const count = inFlightChannelRulesSigs.get(incomingSig) || 0;
+				if (count > 0) {
+					if (count === 1) inFlightChannelRulesSigs.delete(incomingSig);
+					else inFlightChannelRulesSigs.set(incomingSig, count - 1);
+				} else {
+					currentChannelRules = normalizeChannelRulesMap(changes.shinkuChannelFilterRules.newValue);
+					renderChannelsPanel();
+				}
 			}
 			if (changes.shinkuExtensionSettings) {
 				const incomingSig = JSON.stringify(changes.shinkuExtensionSettings.newValue);
@@ -1306,26 +2271,40 @@ export function createYouTubeToolsManager(ctx = {}) {
 				if (count > 0) {
 					if (count === 1) inFlightSettingsSigs.delete(incomingSig);
 					else inFlightSettingsSigs.set(incomingSig, count - 1);
-					return;
+				} else {
+					currentSettings = getMergedSettings(changes.shinkuExtensionSettings.newValue);
+					syncSettingsUI();
 				}
-				currentSettings = getMergedSettings(changes.shinkuExtensionSettings.newValue);
-				syncSettingsUI();
 			}
 		});
 
 		try {
 			const stored = await chrome.storage.local.get([
 				"shinkuYtToolsEnabled",
+				"shinkuPeekHidden",
 				"shinkuExtensionSettings",
 				"shinkuLibrary",
+				"shinkuShadowResume",
+				"shinkuChannelFilterRules",
+				"shinkuSubscribedChannels",
 				"popupActiveExtTab",
 				"popupYtSubview",
 			]);
+			currentPeekHidden = Boolean(stored.shinkuPeekHidden);
 			updateEnabledUI(Boolean(stored.shinkuYtToolsEnabled));
 			currentSettings = getMergedSettings(stored.shinkuExtensionSettings);
+			currentShadowResumeRaw = stored.shinkuShadowResume;
+			currentShadowResumeCounts = countShadowResumeEntries(currentShadowResumeRaw, currentSettings);
+			currentChannelRules = normalizeChannelRulesMap(stored.shinkuChannelFilterRules);
+			currentSubscribed = normalizeSubscribedData(stored.shinkuSubscribedChannels);
 			renderLibrary(stored.shinkuLibrary);
+			renderChannelsPanel();
 			renderSettings();
-			if (stored.popupYtSubview === "library" || stored.popupYtSubview === "settings") {
+			if (
+				stored.popupYtSubview === "library" ||
+				stored.popupYtSubview === "channels" ||
+				stored.popupYtSubview === "settings"
+			) {
 				switchSubview(stored.popupYtSubview, { persist: false });
 			}
 

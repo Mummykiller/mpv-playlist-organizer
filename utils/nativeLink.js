@@ -6,6 +6,10 @@
 
 import { callNativeHost } from "./nativeConnection.module.js";
 import { storage } from "../background/storage_instance.js";
+import {
+	applyShadowResumeHandoffToItem,
+	applyShadowResumeHandoffToItems,
+} from "../background/shadow_resume_handoff.js";
 
 class NativeLink {
 	/**
@@ -57,19 +61,20 @@ class NativeLink {
 	async play(item, folderId, options = {}) {
 		const data = await storage.get();
 		const globalPrefs = data.settings.uiPreferences.global;
+		const handoffItem = item ? await applyShadowResumeHandoffToItem(item) : item;
 
 		const isPlayNew = options.playNewInstance || false;
 		const action = isPlayNew ? "play_new_instance" : "play";
 
 		const payload = {
 			action,
-			urlItem: this._injectItemSettings(item, globalPrefs),
+			urlItem: this._injectItemSettings(handoffItem, globalPrefs),
 			folderId,
 			playlistStartId: options.playlistStartId,
 			...buildPlaybackSettingsPayload(globalPrefs, options),
 		};
 
-		if (isPlayNew && item) {
+		if (isPlayNew && handoffItem) {
 			payload.playlist = [payload.urlItem];
 		}
 
@@ -82,20 +87,27 @@ class NativeLink {
 	async playM3U(m3uData, folderId, options = {}) {
 		const data = await storage.get();
 		const globalPrefs = data.settings.uiPreferences.global;
+		const resolvedM3uData =
+			m3uData && m3uData.type === "items" && Array.isArray(m3uData.value)
+				? {
+						...m3uData,
+						value: await applyShadowResumeHandoffToItems(m3uData.value),
+					}
+				: m3uData;
 
 		const isPlayNew = options.playNewInstance || false;
 		const action = isPlayNew ? "play_new_instance" : "play_m3u";
 
 		const payload = {
 			action,
-			m3uData: m3uData,
+			m3uData: resolvedM3uData,
 			folderId,
 			playlistStartId: options.playlistStartId,
 			...buildPlaybackSettingsPayload(globalPrefs, options),
 		};
 
-		if (isPlayNew && m3uData.type === "items") {
-			payload.playlist = m3uData.value.map((item) =>
+		if (isPlayNew && resolvedM3uData?.type === "items") {
+			payload.playlist = resolvedM3uData.value.map((item) =>
 				this._injectItemSettings(item, globalPrefs),
 			);
 		}
@@ -111,7 +123,8 @@ class NativeLink {
 		const globalPrefs = data.settings.uiPreferences.global;
 
 		const itemList = Array.isArray(items) ? items : [items];
-		const processedItems = itemList.map((item) =>
+		const handoffItems = await applyShadowResumeHandoffToItems(itemList);
+		const processedItems = handoffItems.map((item) =>
 			this._injectItemSettings(item, globalPrefs),
 		);
 

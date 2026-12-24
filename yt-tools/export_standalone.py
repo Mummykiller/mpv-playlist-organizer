@@ -72,6 +72,9 @@ STANDALONE_BACKGROUND_JS = """import {
 	setYtToolsEnabled,
 	handleSaveYouTubeLinkToLibrary,
 	handleYtLibraryMutation,
+	handleShadowResumeMutation,
+	handleChannelRuleMutation,
+	handleSyncYouTubeSubscriptions,
 	YT_LIBRARY_MENU_ID,
 } from "./background/yt_tools_service.js";
 
@@ -160,6 +163,27 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 		return true;
 	}
 
+	if (request.action === "shinku_yt_shadow_resume_mutate") {
+		handleShadowResumeMutation(request, sender)
+			.then((res) => sendResponse(res))
+			.catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+		return true;
+	}
+
+	if (request.action === "shinku_yt_channel_rule_mutate") {
+		handleChannelRuleMutation(request, sender)
+			.then((res) => sendResponse(res))
+			.catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+		return true;
+	}
+
+	if (request.action === "shinku_yt_sync_subscriptions") {
+		handleSyncYouTubeSubscriptions(sender)
+			.then((res) => sendResponse(res))
+			.catch((err) => sendResponse({ success: false, error: err?.message || String(err) }));
+		return true;
+	}
+
 	return false;
 });
 
@@ -192,16 +216,20 @@ STANDALONE_POPUP_HTML = """<!DOCTYPE html>
 <body>
 	<div id="youtube-tools-view">
 		<div class="yt-tools-header">
-			<label class="yt-master-toggle-label" for="yt-tools-master-enable">
-				<span class="yt-toggle-switch">
-					<input type="checkbox" id="yt-tools-master-enable">
-					<span class="yt-toggle-slider"></span>
-				</span>
-				<span>Enable YouTube Tools</span>
-			</label>
+			<div class="yt-tools-header-top">
+				<label class="yt-master-toggle-label" for="yt-tools-master-enable">
+					<span class="yt-toggle-switch">
+						<input type="checkbox" id="yt-tools-master-enable">
+						<span class="yt-toggle-slider"></span>
+					</span>
+					<span>Enable YouTube Tools</span>
+				</label>
+				<button type="button" id="yt-peek-hidden-btn" class="yt-peek-hidden-btn" aria-pressed="false" title="Temporarily reveal filtered YouTube cards with their matched filter reasons">Peek Hidden</button>
+			</div>
 			<div class="yt-subview-tabs" role="tablist" aria-label="YouTube Tools Views">
-				<button type="button" class="yt-subview-btn active" data-yt-subview="library" role="tab" aria-selected="true">Library</button>
-				<button type="button" class="yt-subview-btn" data-yt-subview="settings" role="tab" aria-selected="false">Settings</button>
+				<button type="button" id="yt-subview-tab-library" class="yt-subview-btn active" data-yt-subview="library" role="tab" aria-selected="true" aria-controls="yt-tools-library-panel">Library</button>
+				<button type="button" id="yt-subview-tab-channels" class="yt-subview-btn" data-yt-subview="channels" role="tab" aria-selected="false" aria-controls="yt-tools-channels-panel">Channels</button>
+				<button type="button" id="yt-subview-tab-settings" class="yt-subview-btn" data-yt-subview="settings" role="tab" aria-selected="false" aria-controls="yt-tools-settings-panel">Settings</button>
 			</div>
 		</div>
 
@@ -209,7 +237,7 @@ STANDALONE_POPUP_HTML = """<!DOCTYPE html>
 			YouTube Tools is currently disabled. Toggle the switch above to enable playback enhancements and feed filtering on YouTube.
 		</div>
 
-		<div id="yt-tools-library-panel" class="yt-tools-panel">
+		<div id="yt-tools-library-panel" class="yt-tools-panel" role="tabpanel" aria-labelledby="yt-subview-tab-library">
 			<div id="yt-library-list" class="yt-library-list"></div>
 			<div id="yt-library-empty" class="yt-library-empty" style="display: none;">
 				No saved YouTube videos yet.<br>
@@ -218,12 +246,36 @@ STANDALONE_POPUP_HTML = """<!DOCTYPE html>
 			<div id="yt-library-done-folder" class="yt-done-folder" style="display: none;"></div>
 		</div>
 
-		<div id="yt-tools-settings-panel" class="yt-tools-panel" style="display: none;">
+		<div id="yt-tools-channels-panel" class="yt-tools-panel" role="tabpanel" aria-labelledby="yt-subview-tab-channels" style="display: none;">
+			<div class="yt-channels-toolbar">
+				<button type="button" id="yt-sync-subs-btn" class="yt-channels-sync-btn">Sync Subscriptions</button>
+				<span id="yt-sync-subs-meta" class="yt-channels-sync-meta">Not synced yet</span>
+			</div>
+			<div class="yt-channels-manual-row">
+				<input type="text" id="yt-channel-manual-input" class="yt-channels-input" placeholder="Add @handle or channel name...">
+				<button type="button" id="yt-channel-manual-add-btn" class="yt-channels-add-btn">Add</button>
+			</div>
+			<div class="yt-channels-filter-bar">
+				<input type="text" id="yt-channel-search-input" class="yt-channels-input" placeholder="Search channels...">
+				<div class="yt-channels-filter-pills" role="group" aria-label="Filter channel list">
+					<button type="button" class="yt-channel-filter-pill active" data-channel-filter="all">All</button>
+					<button type="button" class="yt-channel-filter-pill" data-channel-filter="protected">Protected</button>
+					<button type="button" class="yt-channel-filter-pill" data-channel-filter="subscribed">Subscribed</button>
+				</div>
+			</div>
+			<div id="yt-channels-list" class="yt-channels-list"></div>
+			<div id="yt-channels-empty" class="yt-library-empty" style="display: none;">
+				No channels yet. Click <strong>Sync Subscriptions</strong> with a YouTube tab open, or add a <code>@handle</code> / channel name above to filter-proof specific YouTubers.
+			</div>
+		</div>
+
+		<div id="yt-tools-settings-panel" class="yt-tools-panel" role="tabpanel" aria-labelledby="yt-subview-tab-settings" style="display: none;">
 			<div id="yt-frame-removal-settings" class="yt-settings-group"></div>
 			<div id="yt-distraction-settings" class="yt-settings-group"></div>
 			<div id="yt-video-player-settings" class="yt-settings-group"></div>
 			<div id="yt-thumbnail-title-settings" class="yt-settings-group"></div>
 			<div id="yt-playlist-manager-settings" class="yt-settings-group"></div>
+			<div id="yt-shadow-resume-settings" class="yt-settings-group"></div>
 		</div>
 	</div>
 
