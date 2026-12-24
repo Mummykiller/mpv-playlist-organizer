@@ -859,13 +859,11 @@ def _check_yt_tools_standalone_drift() -> dict[str, Any]:
             if rel_path not in expected_files:
                 diffs.append({"file": rel_path, "status": "extra"})
 
-    return {
-        "present": True,
-        "drifted": len(diffs) > 0,
-        "checked_files": checked,
-        "diffs": diffs[:30],
-        "truncated": len(diffs) > 30,
-    }
+    main_manifest, _ = _read_json_safe(os.path.join(REPO_ROOT, "manifest.json"))
+    if isinstance(main_manifest, dict) and main_manifest.get("version") != mod.MANIFEST.get("version"):
+        diffs.append({"file": "manifest.json", "status": "version_mismatch"})
+
+    return {"present": True, "drifted": len(diffs) > 0, "checked_files": checked, "diffs": diffs[:30], "truncated": len(diffs) > 30}
 
 
 _DRIFT_SUBPROCESS_SCRIPT = r"""

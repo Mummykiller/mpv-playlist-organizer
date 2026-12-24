@@ -179,7 +179,9 @@ async function testManifestAndFiles() {
 	assert.ok(fs.existsSync(manifestPath), "manifest.json exists");
 	const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 
+	const mainManifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
 	assert.strictEqual(manifest.manifest_version, 3, "Manifest V3");
+	assert.strictEqual(manifest.version, mainManifest.version, "Standalone manifest version must match main manifest.json");
 	assert.strictEqual(manifest.background?.service_worker, "background.js");
 	assert.strictEqual(manifest.action?.default_popup, "popup.html");
 
