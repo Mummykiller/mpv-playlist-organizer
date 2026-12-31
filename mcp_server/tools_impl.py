@@ -669,88 +669,94 @@ def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bo
     if mode not in allowed:
         return {"ok": False, "error": f"Invalid mode '{mode}'. Allowed: {sorted(allowed)}"}
 
-    if mode == "build":
-        return _run_build(sync_contract=sync_contract)
+    try:
+        if mode == "build":
+            return _run_build(sync_contract=sync_contract)
 
-    if mode == "fix":
-        return _run_fix()
+        if mode == "fix":
+            return _run_fix()
 
-    if mode == "lint":
-        linters: dict[str, Any] = {
-            "ruff": _lint_ruff(),
-            "biome": _lint_biome(),
-            "pyright": _lint_pyright(),
-            "python_ast": _lint_python_ast(),
-            "js_syntax": _lint_js_syntax_and_catches(),
-            **_lint_lua(),
-            "shellcheck": _lint_shellcheck(),
-            "file_size_budget": _lint_file_size_budget(),
-        }
-        all_ok = all(v.get("ok", False) for v in linters.values())
-        return {"ok": all_ok, "mode": "lint", "linters": linters}
-
-    if mode == "targeted":
-        if not target or not SAFE_TARGET_RE.match(target) or ".." in target:
-            return {"ok": False, "mode": "targeted", "error": "target must be a test filename matching test_*.py or test_*.js"}
-        script_path = os.path.join(TESTING_TOOLS_DIR, "scripts", target)
-        if not os.path.isfile(script_path):
-            return {"ok": False, "mode": "targeted", "error": f"Test file not found: testing_tools/scripts/{target}"}
-        if target.endswith(".py"):
-            rc, out, err = _run_cmd([_python_bin(), "-B", os.path.join(TESTING_TOOLS_DIR, "run_suite.py"), "--worker", target])
-            worker_info: dict[str, Any] = {}
-            cleaned_lines: list[str] = []
-            for line in out.splitlines():
-                if line.startswith("__WORKER_RESULT__:"):
-                    try:
-                        worker_info = json.loads(line[len("__WORKER_RESULT__:") :])
-                    except json.JSONDecodeError as exc:
-                        logger.debug("worker json parse error: %s", exc)
-                elif line.strip():
-                    cleaned_lines.append(line)
-            passed = int(worker_info.get("passed", 0))
-            total = int(worker_info.get("total", 0))
-            ok = rc == 0 and bool(worker_info.get("ok", rc == 0))
-            res: dict[str, Any] = {
-                "ok": ok,
-                "mode": "targeted",
-                "target": target,
-                "passed": passed,
-                "failed": max(0, total - passed),
-                "total": total,
+        if mode == "lint":
+            linters: dict[str, Any] = {
+                "ruff": _lint_ruff(),
+                "biome": _lint_biome(),
+                "pyright": _lint_pyright(),
+                "python_ast": _lint_python_ast(),
+                "js_syntax": _lint_js_syntax_and_catches(),
+                **_lint_lua(),
+                "shellcheck": _lint_shellcheck(),
+                "file_size_budget": _lint_file_size_budget(),
             }
-            if not ok:
-                tail, trunc, _ = _trim_lines(_combine_output("\n".join(cleaned_lines), err), 40)
+            all_ok = all(v.get("ok", False) for v in linters.values())
+            return {"ok": all_ok, "mode": "lint", "linters": linters}
+
+        if mode == "targeted":
+            if not target or not SAFE_TARGET_RE.match(target) or ".." in target:
+                return {"ok": False, "mode": "targeted", "error": "target must be a test filename matching test_*.py or test_*.js"}
+            script_path = os.path.join(TESTING_TOOLS_DIR, "scripts", target)
+            if not os.path.isfile(script_path):
+                return {"ok": False, "mode": "targeted", "error": f"Test file not found: testing_tools/scripts/{target}"}
+            if target.endswith(".py"):
+                rc, out, err = _run_cmd([_python_bin(), "-B", os.path.join(TESTING_TOOLS_DIR, "run_suite.py"), "--worker", target])
+                worker_info: dict[str, Any] = {}
+                cleaned_lines: list[str] = []
+                for line in out.splitlines():
+                    if line.startswith("__WORKER_RESULT__:"):
+                        try:
+                            worker_info = json.loads(line[len("__WORKER_RESULT__:") :])
+                        except json.JSONDecodeError as exc:
+                            logger.debug("worker json parse error: %s", exc)
+                    elif line.strip():
+                        cleaned_lines.append(line)
+                passed = int(worker_info.get("passed", 0))
+                total = int(worker_info.get("total", 0))
+                ok = rc == 0 and bool(worker_info.get("ok", rc == 0))
+                res: dict[str, Any] = {
+                    "ok": ok,
+                    "mode": "targeted",
+                    "target": target,
+                    "passed": passed,
+                    "failed": max(0, total - passed),
+                    "total": total,
+                }
+                if not ok:
+                    tail, trunc, _ = _trim_lines(_combine_output("\n".join(cleaned_lines), err), 40)
+                    res["failure_lines"] = tail
+                    res["truncated"] = trunc
+                return res
+
+            node_bin = shutil.which("node")
+            if not node_bin:
+                return {"ok": False, "mode": "targeted", "error": "node executable not found"}
+            rc, out, err = _run_cmd([node_bin, script_path])
+            res = {"ok": rc == 0, "mode": "targeted", "target": target}
+            if rc != 0:
+                tail, trunc, _ = _trim_lines(_combine_output(out, err), 40)
                 res["failure_lines"] = tail
                 res["truncated"] = trunc
             return res
 
-        node_bin = shutil.which("node")
-        if not node_bin:
-            return {"ok": False, "mode": "targeted", "error": "node executable not found"}
-        rc, out, err = _run_cmd([node_bin, script_path])
-        res = {"ok": rc == 0, "mode": "targeted", "target": target}
+        script = (
+            os.path.join(REPO_ROOT, "verify_changes.py")
+            if mode == "full"
+            else os.path.join(TESTING_TOOLS_DIR, "run_suite.py")
+        )
+        rc, out, err = _run_cmd([_python_bin(), "-B", script], timeout=180)
+        combined = _combine_output(out, err)
+        summary = _parse_suite_summary(combined)
+        result: dict[str, Any] = {"ok": rc == 0, "mode": mode, "summary": summary}
+        if mode == "full":
+            result["file_size_budget"] = _lint_file_size_budget()
         if rc != 0:
-            tail, trunc, _ = _trim_lines(_combine_output(out, err), 40)
-            res["failure_lines"] = tail
-            res["truncated"] = trunc
-        return res
+            fail_lines, trunc, _ = _trim_lines(combined, 40)
+            result["failure_lines"] = fail_lines
+            result["truncated"] = trunc
+        return result
+    finally:
+        _ensure_repo_on_path()
+        import verify_changes
 
-    script = (
-        os.path.join(REPO_ROOT, "verify_changes.py")
-        if mode == "full"
-        else os.path.join(TESTING_TOOLS_DIR, "run_suite.py")
-    )
-    rc, out, err = _run_cmd([_python_bin(), "-B", script], timeout=180)
-    combined = _combine_output(out, err)
-    summary = _parse_suite_summary(combined)
-    result: dict[str, Any] = {"ok": rc == 0, "mode": mode, "summary": summary}
-    if mode == "full":
-        result["file_size_budget"] = _lint_file_size_budget()
-    if rc != 0:
-        fail_lines, trunc, _ = _trim_lines(combined, 40)
-        result["failure_lines"] = fail_lines
-        result["truncated"] = trunc
-    return result
+        verify_changes.cleanup_repo_pycache(REPO_ROOT)
 
 
 # ---------------------------------------------------------------------------
@@ -1007,20 +1013,12 @@ def check_repo_drift(include_pycache: bool = True) -> dict[str, Any]:
             if has_content_diff or not source_modified:
                 generated_edits.append(modified_paths[tgt])
 
-    skip_dirs = {
-        ".git",
-        "node_modules",
-        ".venv",
-        "mpv-playlist-organizer-release",
-        "yt-tools-legacy",
-        "yt-tools-standalone",
-    }
     pycache_items: list[str] = []
     if include_pycache:
         for root_dir, dirs, files in os.walk(REPO_ROOT):
             if "__pycache__" in dirs:
                 pycache_items.append(os.path.relpath(os.path.join(root_dir, "__pycache__"), REPO_ROOT))
-            dirs[:] = [d for d in dirs if d not in skip_dirs and d != "__pycache__"]
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
             for fname in files:
                 if fname.endswith((".pyc", ".pyo")):
                     pycache_items.append(os.path.relpath(os.path.join(root_dir, fname), REPO_ROOT))
