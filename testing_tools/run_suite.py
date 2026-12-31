@@ -1,17 +1,14 @@
-import ast
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
-import unittest
-import subprocess
 import time
-import re
-import shutil
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 sys.dont_write_bytecode = True
 
 # ANSI Color Codes
@@ -22,30 +19,28 @@ CYAN = "\033[96m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
-SKIP_DIRS = {
-    ".git",
-    "__pycache__",
-    "node_modules",
-    ".venv",
-    "yt-tools-legacy",
-    "yt-tools-standalone",
-    "mpv-playlist-organizer-release",
-}
-
 TESTING_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(TESTING_TOOLS_DIR)
-sys.path.insert(0, TESTING_TOOLS_DIR)
+if TESTING_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TESTING_TOOLS_DIR)
+
+import file_size_budget  # noqa: E402
+import linters  # noqa: E402
+
+SKIP_DIRS = linters.SKIP_DIRS
+_is_silent_pass = linters._is_silent_pass
 
 CONTRACT_SYNC_TIMEOUT = 30
 JS_TEST_TIMEOUT = 60
-JS_SYNTAX_TIMEOUT = 30
-LINTER_TIMEOUT = 60
-PYRIGHT_TIMEOUT = 120
+JS_SYNTAX_TIMEOUT = linters.JS_SYNTAX_TIMEOUT
+LINTER_TIMEOUT = linters.LINTER_TIMEOUT
+PYRIGHT_TIMEOUT = linters.PYRIGHT_TIMEOUT
 PY_WORKER_TIMEOUT = 120
 
 
 class ConciseTestResult(unittest.TestResult):
     """Quiet on success, immediately verbose on any failure or error."""
+
     def __init__(self, verbose=False):
         super().__init__()
         self.verbose = verbose
@@ -83,7 +78,7 @@ class ConciseTestResult(unittest.TestResult):
         if self.verbose:
             doc = test.shortDescription()
             desc = f" - {doc}" if doc else ""
-            method_name = getattr(test, '_testMethodName', str(test))
+            method_name = getattr(test, "_testMethodName", str(test))
             class_name = test.__class__.__name__
             print(f"    {GREEN}✅ {class_name}.{method_name}{RESET}{desc}")
 
@@ -110,11 +105,14 @@ class ConciseTestResult(unittest.TestResult):
         print(f"{YELLOW}{self.errors[-1][1]}{RESET}")
 
 
-def run_python_batch(name, pattern, verbose=False):
+def run_python_batch(name, pattern, verbose=False, test_filter=None):
     """Runs a subset of Python tests quietly on success, showing immediate tracebacks on failure."""
     t0 = time.time()
     loader = unittest.TestLoader()
-    start_dir = os.path.join(TESTING_TOOLS_DIR, 'scripts')
+    if test_filter:
+        pat = test_filter if "*" in test_filter else f"*{test_filter}*"
+        loader.testNamePatterns = [pat]
+    start_dir = os.path.join(TESTING_TOOLS_DIR, "scripts")
 
     if isinstance(pattern, list):
         suite = unittest.TestSuite()
@@ -136,10 +134,9 @@ def run_python_batch(name, pattern, verbose=False):
         if verbose:
             print(f"  {GREEN}✅ {name}: {result.passed}/{total} passed ({elapsed:.1f}s){RESET}")
         return True, result.passed, total
-    else:
-        failed = len(result.failures) + len(result.errors)
-        print(f"\n  {RED}{BOLD}❌ {name}: {result.passed}/{total} passed, {failed} failed ({elapsed:.1f}s){RESET}")
-        return False, result.passed, total
+    failed = len(result.failures) + len(result.errors)
+    print(f"\n  {RED}{BOLD}❌ {name}: {result.passed}/{total} passed, {failed} failed ({elapsed:.1f}s){RESET}")
+    return False, result.passed, total
 
 
 def _sync_bridge_contract():
@@ -161,427 +158,131 @@ def _sync_bridge_contract():
         return False
 
 
-def _is_silent_pass(handler_node):
-    """Returns True when an ExceptHandler body only swallows the exception without raising or calling anything."""
-    has_raise = any(isinstance(n, ast.Raise) for stmt in handler_node.body for n in ast.walk(stmt))
-    has_call = any(isinstance(n, ast.Call) for stmt in handler_node.body for n in ast.walk(stmt))
-    if has_raise or has_call:
-        return False
-    for stmt in handler_node.body:
-        if isinstance(stmt, ast.Pass):
-            continue
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
-            continue
-        return False
-    return True
-
-
 def run_js_batch(verbose=False, sync_contract=True):
-    """Runs contract sync, JS unit tests, JS syntax checks, and Python static checks."""
-    all_success = True
-    total_passed = 0
-    total_checks = 0
-
-    # 0. Sync the Communication Contract (skipped when run_all_tests already synced before spawning workers)
+    """Runs contract sync (optional) and JS unit tests in parallel."""
     if sync_contract and not _sync_bridge_contract():
-        return False, 0, 1, 0, 0, 0, 0
+        return False, 0, 1
 
-    # Check if node is installed (required for JS unit tests & syntax checks)
-    node_available = True
     try:
         subprocess.run(["node", "--version"], capture_output=True, check=True, timeout=15)
     except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
-        print(f"  {RED}{BOLD}❌ Required tool 'node' is not installed; cannot run JS tests or syntax checks.{RESET}")
-        all_success = False
-        node_available = False
+        print(f"  {RED}{BOLD}❌ Required tool 'node' is not installed; cannot run JS tests.{RESET}")
+        return False, 0, 0
 
-    # 1. JS Unit Tests (parallel)
-    scripts_dir = os.path.join(TESTING_TOOLS_DIR, 'scripts')
+    scripts_dir = os.path.join(TESTING_TOOLS_DIR, "scripts")
     js_tests = sorted(f for f in os.listdir(scripts_dir) if f.startswith("test_") and f.endswith(".js"))
+
+    def _run_one_js_test(test_file):
+        js_test_path = os.path.join(scripts_dir, test_file)
+        try:
+            res = subprocess.run(
+                ["node", js_test_path],
+                capture_output=True,
+                text=True,
+                timeout=JS_TEST_TIMEOUT,
+            )
+            return test_file, res, None
+        except subprocess.TimeoutExpired:
+            return test_file, None, f"Timed out after {JS_TEST_TIMEOUT}s"
+
+    max_js_workers = min(len(js_tests), os.cpu_count() or 4) if js_tests else 1
+    with ThreadPoolExecutor(max_workers=max_js_workers) as pool:
+        js_results = list(pool.map(_run_one_js_test, js_tests))
+
+    all_ok = True
     js_passed = 0
-
-    if node_available:
-        def _run_one_js_test(test_file):
-            js_test_path = os.path.join(scripts_dir, test_file)
-            try:
-                res = subprocess.run(
-                    ["node", js_test_path],
-                    capture_output=True,
-                    text=True,
-                    timeout=JS_TEST_TIMEOUT,
-                )
-                return test_file, res, None
-            except subprocess.TimeoutExpired:
-                return test_file, None, f"Timed out after {JS_TEST_TIMEOUT}s"
-
-        max_js_workers = min(len(js_tests), os.cpu_count() or 4) if js_tests else 1
-        with ThreadPoolExecutor(max_workers=max_js_workers) as pool:
-            js_results = list(pool.map(_run_one_js_test, js_tests))
-
-        for test_file, result, timeout_err in js_results:
-            if timeout_err is not None:
-                print(f"\n  {RED}{BOLD}❌ JS Test TIMED OUT: {test_file} ({timeout_err}){RESET}")
-                all_success = False
-            elif result.returncode == 0:
-                js_passed += 1
-                if verbose:
-                    print(f"    {GREEN}✅ {test_file}{RESET}")
-                    if result.stdout.strip():
-                        for line in result.stdout.strip().splitlines():
-                            if line.strip():
-                                print(f"       {CYAN}•{RESET} {line.strip()}")
-            else:
-                print(f"\n  {RED}{BOLD}❌ JS Test FAILED: {test_file}{RESET}")
-                if result.stdout:
-                    print(f"{RED}{result.stdout.strip()}{RESET}")
-                if result.stderr:
-                    print(f"{RED}{result.stderr.strip()}{RESET}")
-                all_success = False
-
-        if js_passed != len(js_tests) or verbose:
-            status_icon = f"{GREEN}✅" if js_passed == len(js_tests) else f"{RED}{BOLD}❌"
-            print(f"  {status_icon} JS Unit Tests: {js_passed}/{len(js_tests)} passed{RESET}")
-    total_passed += js_passed
-    total_checks += len(js_tests)
-
-    # 2. All JS & Module JS Syntax and Empty Catch Block Check (parallel)
-    js_files = []
-    for root_dir, dirs, files in os.walk(PROJECT_ROOT):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for f in sorted(files):
-            if f.endswith('.js'):
-                js_files.append(os.path.join(root_dir, f))
-
-    syntax_ok = 0
-    if node_available:
-        js_empty_catch_regex = re.compile(
-            r'catch\s*(?:\([^)]*\))?\s*\{(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*\}'
-        )
-
-        def _check_one_js_file(js_file):
-            rel_name = os.path.relpath(js_file, PROJECT_ROOT)
-            try:
-                check = subprocess.run(
-                    ["node", "--check", js_file],
-                    capture_output=True,
-                    text=True,
-                    timeout=JS_SYNTAX_TIMEOUT,
-                )
-            except subprocess.TimeoutExpired:
-                check = None
-            empty_catches = []
-            read_err = None
-            try:
-                with open(js_file, "r", encoding="utf-8") as fh:
-                    js_content = fh.read()
-                empty_catches = [
-                    js_content.count('\n', 0, m.start()) + 1
-                    for m in js_empty_catch_regex.finditer(js_content)
-                ]
-            except Exception as e:
-                read_err = str(e)
-            return rel_name, check, empty_catches, read_err
-
-        max_syntax_workers = min(len(js_files), max(4, os.cpu_count() or 4)) if js_files else 1
-        with ThreadPoolExecutor(max_workers=max_syntax_workers) as pool:
-            syntax_results = list(pool.map(_check_one_js_file, js_files))
-
-        for rel_name, check, empty_catches, read_err in syntax_results:
-            file_ok = True
-            if check is None:
-                print(f"\n  {RED}{BOLD}❌ JS SYNTAX CHECK TIMED OUT in {rel_name} (after {JS_SYNTAX_TIMEOUT}s){RESET}")
-                all_success = False
-                file_ok = False
-            elif check.returncode != 0:
-                print(f"\n  {RED}{BOLD}❌ JS SYNTAX ERROR in {rel_name}:{RESET}")
-                print(f"{RED}{check.stderr.strip()}{RESET}")
-                all_success = False
-                file_ok = False
-
-            if read_err is not None:
-                print(f"\n  {RED}{BOLD}❌ Could not read {rel_name}: {read_err}{RESET}")
-                all_success = False
-                file_ok = False
-            elif empty_catches:
-                print(f"\n  {RED}{BOLD}❌ JS AST Gate: Silent empty/comment-only catch block found in {rel_name} at line(s) {empty_catches}{RESET}")
-                all_success = False
-                file_ok = False
-
-            if file_ok:
-                syntax_ok += 1
-
-        if syntax_ok != len(js_files) or verbose:
-            status_icon = f"{GREEN}✅" if syntax_ok == len(js_files) else f"{RED}{BOLD}❌"
-            print(f"  {status_icon} JS Syntax & AST Gate: {syntax_ok}/{len(js_files)} files OK{RESET}")
-
-    # 3. Python Static Analysis (Hardened AST Syntax + Bare Except + Silent Pass Check)
-    py_files = []
-    for root_dir, dirs, files in os.walk(PROJECT_ROOT):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for f in sorted(files):
-            if f.endswith('.py'):
-                py_files.append(os.path.join(root_dir, f))
-
-    py_ok = 0
-    for py_file in py_files:
-        rel_name = os.path.relpath(py_file, PROJECT_ROOT)
-        try:
-            with open(py_file, "r", encoding="utf-8") as fh:
-                source = fh.read()
-            tree = ast.parse(source, filename=rel_name)
-            ast_errors = []
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ExceptHandler):
-                    if node.type is None:
-                        ast_errors.append(f"Bare 'except:' found at line {node.lineno}")
-                    elif _is_silent_pass(node):
-                        exc_type = ast.unparse(node.type) if hasattr(ast, "unparse") else "Exception"
-                        ast_errors.append(f"Silent 'except {exc_type}: pass' without logging/raise at line {node.lineno}")
-
-            if ast_errors:
-                for err in ast_errors:
-                    print(f"\n  {RED}{BOLD}❌ Python AST Gate: {err} in {rel_name}{RESET}")
-                all_success = False
-            else:
-                py_ok += 1
-        except SyntaxError as e:
-            print(f"\n  {RED}{BOLD}❌ PYTHON SYNTAX ERROR in {rel_name}:{e.lineno}: {e.msg}{RESET}")
-            all_success = False
-
-    if py_ok != len(py_files) or verbose:
-        status_icon = f"{GREEN}✅" if py_ok == len(py_files) else f"{RED}{BOLD}❌"
-        print(f"  {status_icon} Python AST Gate: {py_ok}/{len(py_files)} files OK{RESET}")
-
-    # 4. Non-Interactive Static Linters (Required core linters fail if missing)
-    ruff_bin = shutil.which("ruff")
-    if ruff_bin:
-        ruff_cmd = [ruff_bin, "check", "--no-fix"]
-        ruff_cfg = os.path.join(TESTING_TOOLS_DIR, "pyproject.toml")
-        if os.path.isfile(ruff_cfg):
-            ruff_cmd.extend(["--config", ruff_cfg])
-        ruff_cmd.append(".")
-        try:
-            ruff_res = subprocess.run(
-                ruff_cmd,
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-                timeout=LINTER_TIMEOUT,
-            )
-            if ruff_res.returncode == 0:
-                if verbose:
-                    print(f"  {GREEN}✅ Ruff Linter: Clean{RESET}")
-            else:
-                print(f"\n  {RED}{BOLD}❌ Ruff Linter violations detected:{RESET}")
-                if ruff_res.stdout:
-                    print(f"{RED}{ruff_res.stdout.strip()}{RESET}")
-                if ruff_res.stderr:
-                    print(f"{RED}{ruff_res.stderr.strip()}{RESET}")
-                all_success = False
-        except subprocess.TimeoutExpired:
-            print(f"\n  {RED}{BOLD}❌ Ruff Linter TIMED OUT after {LINTER_TIMEOUT}s.{RESET}")
-            all_success = False
-    else:
-        print(f"  {RED}{BOLD}❌ Required linter 'ruff' is not installed.{RESET}")
-        all_success = False
-
-    biome_bin = shutil.which("biome")
-    if not biome_bin:
-        for candidate_root in (PROJECT_ROOT, TESTING_TOOLS_DIR):
-            candidate = os.path.join(candidate_root, "node_modules", ".bin", "biome")
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                biome_bin = candidate
-                break
-    biome_cmd = None
-    if biome_bin:
-        biome_cmd = [biome_bin, "check", "--diagnostic-level=error", "--max-diagnostics=50"]
-        biome_cfg = os.path.join(TESTING_TOOLS_DIR, "biome.json")
-        if os.path.isfile(biome_cfg):
-            biome_cmd.extend(["--config-path", biome_cfg])
-        biome_cmd.append(".")
-
-    if biome_cmd:
-        try:
-            biome_res = subprocess.run(
-                biome_cmd,
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-                timeout=LINTER_TIMEOUT,
-            )
-            if biome_res.returncode == 0:
-                if verbose:
-                    print(f"  {GREEN}✅ Biome Linter: Clean{RESET}")
-            else:
-                print(f"\n  {RED}{BOLD}❌ Biome Linter violations detected:{RESET}")
-                if biome_res.stdout:
-                    print(f"{RED}{biome_res.stdout.strip()}{RESET}")
-                if biome_res.stderr:
-                    print(f"{RED}{biome_res.stderr.strip()}{RESET}")
-                all_success = False
-        except subprocess.TimeoutExpired:
-            print(f"\n  {RED}{BOLD}❌ Biome Linter TIMED OUT after {LINTER_TIMEOUT}s.{RESET}")
-            all_success = False
-    else:
-        print(f"  {RED}{BOLD}❌ Required linter 'biome' is not installed.{RESET}")
-        all_success = False
-
-    # 5. Lua Syntax Check (mpv_scripts/*.lua via luac -p when available)
-    luac_bin = shutil.which("luac")
-    lua_dir = os.path.join(PROJECT_ROOT, "mpv_scripts")
-    lua_files = sorted(
-        os.path.join(lua_dir, f)
-        for f in os.listdir(lua_dir)
-        if f.endswith(".lua")
-    ) if os.path.isdir(lua_dir) else []
-    if luac_bin and lua_files:
-        lua_ok = 0
-        for lua_file in lua_files:
-            rel_lua = os.path.relpath(lua_file, PROJECT_ROOT)
-            try:
-                lua_res = subprocess.run(
-                    [luac_bin, "-p", lua_file],
-                    cwd=PROJECT_ROOT,
-                    capture_output=True,
-                    text=True,
-                    timeout=LINTER_TIMEOUT,
-                )
-            except subprocess.TimeoutExpired:
-                print(f"\n  {RED}{BOLD}❌ Lua Syntax Check (luac -p) TIMED OUT on {rel_lua} after {LINTER_TIMEOUT}s.{RESET}")
-                all_success = False
-                continue
-            if lua_res.returncode == 0:
-                lua_ok += 1
-            else:
-                print(f"\n  {RED}{BOLD}❌ Lua Syntax Error in {rel_lua}:{RESET}")
-                if lua_res.stdout:
-                    print(f"{RED}{lua_res.stdout.strip()}{RESET}")
-                if lua_res.stderr:
-                    print(f"{RED}{lua_res.stderr.strip()}{RESET}")
-                all_success = False
-        if lua_ok != len(lua_files) or verbose:
-            status_icon = f"{GREEN}✅" if lua_ok == len(lua_files) else f"{RED}{BOLD}❌"
-            print(f"  {status_icon} Lua Syntax Check (luac -p): {lua_ok}/{len(lua_files)} files OK{RESET}")
-    elif lua_files and not luac_bin:
-        print(f"  {YELLOW}{BOLD}⚠️  WARNING: luac not found (skipped Lua syntax check).{RESET}")
-
-    # 6. Luacheck (mpv_scripts/*.lua via testing_tools/.luacheckrc when available)
-    luacheck_bin = shutil.which("luacheck")
-    if luacheck_bin and lua_files:
-        luacheck_cmd = [luacheck_bin]
-        luacheck_cfg = os.path.join(TESTING_TOOLS_DIR, ".luacheckrc")
-        if os.path.isfile(luacheck_cfg):
-            luacheck_cmd.extend(["--config", luacheck_cfg])
-        luacheck_cmd.extend(lua_files)
-        try:
-            lc_res = subprocess.run(
-                luacheck_cmd,
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-                timeout=LINTER_TIMEOUT,
-            )
-            if lc_res.returncode == 0:
-                if verbose:
-                    print(f"  {GREEN}✅ Luacheck: Clean ({len(lua_files)}/{len(lua_files)} files){RESET}")
-            else:
-                print(f"\n  {RED}{BOLD}❌ Luacheck violations detected:{RESET}")
-                if lc_res.stdout:
-                    print(f"{RED}{lc_res.stdout.strip()}{RESET}")
-                if lc_res.stderr:
-                    print(f"{RED}{lc_res.stderr.strip()}{RESET}")
-                all_success = False
-        except subprocess.TimeoutExpired:
-            print(f"\n  {RED}{BOLD}❌ Luacheck TIMED OUT after {LINTER_TIMEOUT}s.{RESET}")
-            all_success = False
-    elif lua_files and not luacheck_bin:
-        print(f"  {YELLOW}{BOLD}⚠️  WARNING: luacheck not found (skipped).{RESET}")
-
-    # 7. ShellCheck (*.sh scripts when available)
-    shellcheck_bin = shutil.which("shellcheck")
-    sh_files = []
-    for root_dir, dirs, files in os.walk(PROJECT_ROOT):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for f in sorted(files):
-            if f.endswith('.sh'):
-                sh_files.append(os.path.join(root_dir, f))
-    if shellcheck_bin and sh_files:
-        try:
-            sc_res = subprocess.run(
-                [shellcheck_bin, *sh_files],
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-                timeout=LINTER_TIMEOUT,
-            )
-            if sc_res.returncode == 0:
-                if verbose:
-                    print(f"  {GREEN}✅ ShellCheck: Clean ({len(sh_files)}/{len(sh_files)} files){RESET}")
-            else:
-                print(f"\n  {RED}{BOLD}❌ ShellCheck violations detected:{RESET}")
-                if sc_res.stdout:
-                    print(f"{RED}{sc_res.stdout.strip()}{RESET}")
-                if sc_res.stderr:
-                    print(f"{RED}{sc_res.stderr.strip()}{RESET}")
-                all_success = False
-        except subprocess.TimeoutExpired:
-            print(f"\n  {RED}{BOLD}❌ ShellCheck TIMED OUT after {LINTER_TIMEOUT}s.{RESET}")
-            all_success = False
-    elif sh_files and not shellcheck_bin:
-        print(f"  {YELLOW}{BOLD}⚠️  WARNING: shellcheck not found (skipped).{RESET}")
-
-    # 8. Pyright (Python type checker via testing_tools/pyrightconfig.json; required)
-    pyright_bin = shutil.which("pyright")
-    if pyright_bin:
-        pyright_cmd = [pyright_bin]
-        pyright_cfg = os.path.join(TESTING_TOOLS_DIR, "pyrightconfig.json")
-        if os.path.isfile(pyright_cfg):
-            pyright_cmd.extend(["-p", pyright_cfg])
+    for test_file, result, timeout_err in js_results:
+        if timeout_err is not None:
+            print(f"\n  {RED}{BOLD}❌ JS Test TIMED OUT: {test_file} ({timeout_err}){RESET}")
+            all_ok = False
+        elif result.returncode == 0:
+            js_passed += 1
+            if verbose:
+                print(f"    {GREEN}✅ {test_file}{RESET}")
+                if result.stdout.strip():
+                    for line in result.stdout.strip().splitlines():
+                        if line.strip():
+                            print(f"       {CYAN}•{RESET} {line.strip()}")
         else:
-            pyright_cmd.append(".")
-        try:
-            pr_res = subprocess.run(
-                pyright_cmd,
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-                timeout=PYRIGHT_TIMEOUT,
-            )
-            if pr_res.returncode == 0:
-                if verbose:
-                    print(f"  {GREEN}✅ Pyright Type Check: Clean{RESET}")
-            else:
-                print(f"\n  {RED}{BOLD}❌ Pyright violations detected:{RESET}")
-                if pr_res.stdout:
-                    print(f"{RED}{pr_res.stdout.strip()}{RESET}")
-                if pr_res.stderr:
-                    print(f"{RED}{pr_res.stderr.strip()}{RESET}")
-                all_success = False
-        except subprocess.TimeoutExpired:
-            print(f"\n  {RED}{BOLD}❌ Pyright Type Check TIMED OUT after {PYRIGHT_TIMEOUT}s.{RESET}")
-            all_success = False
-    else:
-        print(f"  {RED}{BOLD}❌ Required linter 'pyright' is not installed.{RESET}")
-        all_success = False
+            print(f"\n  {RED}{BOLD}❌ JS Test FAILED: {test_file}{RESET}")
+            if result.stdout:
+                print(f"{RED}{result.stdout.strip()}{RESET}")
+            if result.stderr:
+                print(f"{RED}{result.stderr.strip()}{RESET}")
+            all_ok = False
 
-    # 9. File-size budget guardrail (3-tier scale + ratchet allowlist)
-    import file_size_budget
-    budget_res = file_size_budget.evaluate_file_size_budget(PROJECT_ROOT)
-    if not budget_res["ok"]:
-        print(f"\n  {RED}{BOLD}❌ File-size budget violations detected:{RESET}")
-        print(f"{RED}{file_size_budget.format_report(budget_res)}{RESET}")
-        all_success = False
-    else:
-        if budget_res["hints"]:
-            print(f"  {YELLOW}💡 File-size allowlist hints:{RESET}")
-            for hint in budget_res["hints"]:
-                print(f"    {YELLOW}- {hint['message']}{RESET}")
-        if verbose:
-            w_cnt = len(budget_res["warned"])
-            a_cnt = len(budget_res["allowlisted"])
-            print(f"  {GREEN}✅ File-size budget: Clean ({budget_res['checked']} files, {w_cnt} warn, {a_cnt} allowlisted){RESET}")
+    if js_passed != len(js_tests) or verbose:
+        status_icon = f"{GREEN}✅" if js_passed == len(js_tests) else f"{RED}{BOLD}❌"
+        print(f"  {status_icon} JS Unit Tests: {js_passed}/{len(js_tests)} passed{RESET}")
 
-    return all_success, total_passed, total_checks, syntax_ok, len(js_files), py_ok, len(py_files)
+    return all_ok, js_passed, len(js_tests)
+
+
+def _format_diag_line(diag):
+    parts = []
+    if diag.get("file"):
+        loc = f"{diag['file']}:{diag['line']}" if diag.get("line") else diag["file"]
+        parts.append(loc)
+    if diag.get("rule"):
+        parts.append(f"[{diag['rule']}]")
+    if diag.get("message"):
+        parts.append(str(diag["message"]))
+    return " ".join(parts) or str(diag)
+
+
+def _print_linter_results(lint_res, verbose=False):
+    labels = {
+        "js_syntax": "JS Syntax & AST Gate",
+        "python_ast": "Python AST Gate",
+        "ruff": "Ruff Linter",
+        "biome": "Biome Linter",
+        "luac": "Lua Syntax Check (luac -p)",
+        "luacheck": "Luacheck",
+        "shellcheck": "ShellCheck",
+        "pyright": "Pyright Type Check",
+    }
+    linter_map = lint_res.get("linters", {})
+    for key in ("js_syntax", "python_ast", "ruff", "biome", "luac", "luacheck", "shellcheck", "pyright"):
+        res = linter_map.get(key)
+        if not isinstance(res, dict):
+            continue
+        label = labels[key]
+        if res.get("skipped"):
+            if verbose:
+                print(f"  {YELLOW}⚠️  {label}: skipped ({res.get('reason', 'unavailable')}){RESET}")
+            continue
+        if res.get("ok"):
+            if verbose:
+                checked = res.get("files_checked")
+                detail = f" ({checked}/{checked} files)" if checked is not None else ""
+                print(f"  {GREEN}✅ {label}: Clean{detail}{RESET}")
+            continue
+        if res.get("missing"):
+            print(f"  {RED}{BOLD}❌ {res.get('error', f'{label} is not installed')}{RESET}")
+            continue
+        print(f"\n  {RED}{BOLD}❌ {label} violations detected:{RESET}")
+        for diag in res.get("diagnostics", []):
+            print(f"{RED}    {_format_diag_line(diag)}{RESET}")
+        if res.get("truncated"):
+            print(f"{RED}    ... (truncated; {res.get('errors')} total errors){RESET}")
+
+    budget_res = linter_map.get("file_size_budget")
+    if isinstance(budget_res, dict):
+        if not budget_res.get("ok"):
+            print(f"\n  {RED}{BOLD}❌ File-size budget violations detected:{RESET}")
+            print(f"{RED}{file_size_budget.format_report(budget_res)}{RESET}")
+        else:
+            if budget_res.get("hints"):
+                print(f"  {YELLOW}💡 File-size allowlist hints:{RESET}")
+                for hint in budget_res["hints"]:
+                    print(f"    {YELLOW}- {hint['message']}{RESET}")
+            if verbose:
+                w_cnt = len(budget_res.get("warned", []))
+                a_cnt = len(budget_res.get("allowlisted", []))
+                print(
+                    f"  {GREEN}✅ File-size budget: Clean "
+                    f"({budget_res.get('checked', 0)} files, {w_cnt} warn, {a_cnt} allowlisted){RESET}"
+                )
 
 
 def discover_python_test_files():
@@ -589,10 +290,7 @@ def discover_python_test_files():
     scripts_dir = os.path.join(TESTING_TOOLS_DIR, "scripts")
     if not os.path.isdir(scripts_dir):
         return []
-    return sorted(
-        f for f in os.listdir(scripts_dir)
-        if f.startswith("test_") and f.endswith(".py")
-    )
+    return sorted(f for f in os.listdir(scripts_dir) if f.startswith("test_") and f.endswith(".py"))
 
 
 _WORKER_RESULT_PREFIX = "__WORKER_RESULT__:"
@@ -653,7 +351,7 @@ def _run_python_worker(test_file, verbose=False):
     for line in proc.stdout.splitlines():
         if line.startswith(_WORKER_RESULT_PREFIX):
             try:
-                payload = json.loads(line[len(_WORKER_RESULT_PREFIX):])
+                payload = json.loads(line[len(_WORKER_RESULT_PREFIX) :])
                 ok = ok and bool(payload.get("ok", False))
                 passed = int(payload.get("passed", 0))
                 total = int(payload.get("total", 0))
@@ -667,27 +365,27 @@ def _run_python_worker(test_file, verbose=False):
 
 
 def run_all_tests(verbose=False):
-    """Main entry point running all test batches concurrently."""
+    """Main entry point running Python tests, JS tests, and all linters concurrently."""
     t_start = time.time()
 
-    # Sync bridge_contract.js before spawning concurrent workers to avoid write/read races
+    # Sync bridge_contract.js before spawning concurrent workers & linters to avoid write/read races
     if not _sync_bridge_contract():
         elapsed = time.time() - t_start
         print(f"\n{RED}{BOLD}🛑 Suite failed (contract sync failed) in {elapsed:.1f}s{RESET}")
         return False
 
     python_test_files = discover_python_test_files()
-    max_py_workers = max(1, min(len(python_test_files), os.cpu_count() or 4))
-    with ThreadPoolExecutor(max_workers=max_py_workers) as pool:
+    max_workers = max(6, min(len(python_test_files) + 10, (os.cpu_count() or 4) * 2))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
         py_futures = [pool.submit(_run_python_worker, tf, verbose) for tf in python_test_files]
+        js_future = pool.submit(run_js_batch, verbose, False)
+        linter_futures = linters.submit_all_linters(pool, PROJECT_ROOT, TESTING_TOOLS_DIR, include_budget=True)
 
-        # Run JS tests, syntax checks, AST gates, and linters concurrently with Python workers
-        b2_ok, b2_pass, b2_total, syntax_ok, js_total_files, py_ok, py_total_files = run_js_batch(
-            verbose=verbose,
-            sync_contract=False,
-        )
-
+        js_ok, js_pass, js_total = js_future.result()
+        lint_res = linters.collect_linter_futures(linter_futures)
         py_results = [f.result() for f in py_futures]
+
+    _print_linter_results(lint_res, verbose=verbose)
 
     py_all_ok = True
     py_pass = 0
@@ -702,13 +400,19 @@ def run_all_tests(verbose=False):
         if stderr_text and not ok:
             print(stderr_text, file=sys.stderr)
 
-    total_pass = py_pass + b2_pass
-    total_tests = py_total + b2_total
+    syntax_ok = int(lint_res["linters"].get("js_syntax", {}).get("files_ok", 0))
+    py_ok = int(lint_res["linters"].get("python_ast", {}).get("files_ok", 0))
+    total_pass = py_pass + js_pass
+    total_tests = py_total + js_total
     elapsed = time.time() - t_start
-    all_ok = py_all_ok and b2_ok
+    all_ok = py_all_ok and js_ok and lint_res["ok"]
 
     if all_ok:
-        print(f"{GREEN}{BOLD}✨ Ran all tests and all passed ({total_pass}/{total_tests} tests, {syntax_ok} JS syntax OK, {py_ok} Python static OK) in {elapsed:.1f}s{RESET}")
+        print(
+            f"{GREEN}{BOLD}✨ Ran all tests and all passed "
+            f"({total_pass}/{total_tests} tests, {syntax_ok} JS syntax OK, {py_ok} Python static OK) "
+            f"in {elapsed:.1f}s{RESET}"
+        )
     else:
         print(f"\n{RED}{BOLD}🛑 Suite failed ({total_pass}/{total_tests} tests passed) in {elapsed:.1f}s{RESET}")
 
@@ -718,8 +422,8 @@ def run_all_tests(verbose=False):
 def start_watch_mode():
     """Monitors files and re-runs tests on change."""
     try:
-        from watchdog.observers import Observer  # type: ignore[import-not-found]
         from watchdog.events import FileSystemEventHandler  # type: ignore[import-not-found]
+        from watchdog.observers import Observer  # type: ignore[import-not-found]
     except ImportError:
         print(f"{RED}❌ Error: 'watchdog' package required for watch mode.{RESET}")
         print("   Install it with: pip install watchdog")
@@ -729,13 +433,10 @@ def start_watch_mode():
 
     generated_ignore_paths = {
         os.path.normpath(os.path.join(TESTING_TOOLS_DIR, "scripts", "bridge_contract.js")),
-        *(
-            os.path.normpath(os.path.join(PROJECT_ROOT, cfg["target"]))
-            for cfg in generate_js.CONFIG
-        ),
+        *(os.path.normpath(os.path.join(PROJECT_ROOT, cfg["target"])) for cfg in generate_js.CONFIG),
     }
 
-    watched_exts = ('.py', '.js', '.lua', '.sh', '.html', '.css', '.json')
+    watched_exts = (".py", ".js", ".lua", ".sh", ".html", ".css", ".json")
 
     class TestWatchHandler(FileSystemEventHandler):
         def __init__(self):
@@ -779,19 +480,16 @@ def start_watch_mode():
             self.last_run = time.time()
 
         def on_modified(self, event):
-            if event.is_directory:
-                return
-            self._handle_path(event.src_path)
+            if not event.is_directory:
+                self._handle_path(event.src_path)
 
         def on_created(self, event):
-            if event.is_directory:
-                return
-            self._handle_path(event.src_path)
+            if not event.is_directory:
+                self._handle_path(event.src_path)
 
         def on_moved(self, event):
-            if event.is_directory:
-                return
-            self._handle_path(event.dest_path)
+            if not event.is_directory:
+                self._handle_path(event.dest_path)
 
     event_handler = TestWatchHandler()
     observer = Observer()
@@ -817,7 +515,14 @@ if __name__ == "__main__":
             print("Missing test file argument for --worker", file=sys.stderr)
             sys.exit(2)
         target_file = sys.argv[idx + 1]
-        ok, passed, total = run_python_batch(target_file, target_file, verbose=verbose)
+        test_filter = None
+        for flag in ("--filter", "-k"):
+            if flag in sys.argv:
+                f_idx = sys.argv.index(flag)
+                if f_idx + 1 < len(sys.argv):
+                    test_filter = sys.argv[f_idx + 1]
+                break
+        ok, passed, total = run_python_batch(target_file, target_file, verbose=verbose, test_filter=test_filter)
         print(f"{_WORKER_RESULT_PREFIX}{json.dumps({'ok': ok, 'passed': passed, 'total': total})}")
         sys.exit(0 if ok else 1)
     elif "--watch" in sys.argv:

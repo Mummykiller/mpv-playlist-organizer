@@ -10,8 +10,11 @@ for path_entry in (PROJECT_ROOT, MCP_DIR):
     if path_entry not in sys.path:
         sys.path.insert(0, path_entry)
 
+import common  # noqa: E402
+import drift_tools  # noqa: E402
 import tools_impl  # noqa: E402
 import verify_changes  # noqa: E402
+import verify_tools  # noqa: E402
 
 
 class TestPycacheCleanup(unittest.TestCase):
@@ -74,20 +77,20 @@ class TestPycacheCleanup(unittest.TestCase):
 
     def test_verify_repo_runs_cleanup_in_finally_on_success_and_error(self):
         with (
-            patch.object(tools_impl, "_run_build", return_value={"ok": True, "mode": "build"}),
+            patch.object(verify_tools, "_run_build", return_value={"ok": True, "mode": "build"}),
             patch.object(verify_changes, "cleanup_repo_pycache") as mock_cleanup,
         ):
             res = tools_impl.verify_repo(mode="build")
             self.assertTrue(res["ok"])
-            mock_cleanup.assert_called_once_with(tools_impl.REPO_ROOT)
+            mock_cleanup.assert_called_once_with(common.REPO_ROOT)
 
         with (
-            patch.object(tools_impl, "_run_build", side_effect=RuntimeError("boom")),
+            patch.object(verify_tools, "_run_build", side_effect=RuntimeError("boom")),
             patch.object(verify_changes, "cleanup_repo_pycache") as mock_cleanup,
         ):
             with self.assertRaises(RuntimeError):
                 tools_impl.verify_repo(mode="build")
-            mock_cleanup.assert_called_once_with(tools_impl.REPO_ROOT)
+            mock_cleanup.assert_called_once_with(common.REPO_ROOT)
 
     def test_check_repo_drift_remains_readonly_for_pycache(self):
         with tempfile.TemporaryDirectory(prefix="mpv_drift_ro_") as tmp_dir:
@@ -105,10 +108,10 @@ class TestPycacheCleanup(unittest.TestCase):
             fake_yt = {"present": False, "drifted": False}
 
             with (
-                patch.object(tools_impl, "REPO_ROOT", tmp_dir),
-                patch.object(tools_impl, "_compute_generated_drift", return_value=fake_computed),
-                patch.object(tools_impl, "_run_cmd", return_value=(0, "", "")),
-                patch.object(tools_impl, "_check_yt_tools_standalone_drift", return_value=fake_yt),
+                patch.object(common, "REPO_ROOT", tmp_dir),
+                patch.object(drift_tools, "_compute_generated_drift", return_value=fake_computed),
+                patch.object(common, "_run_cmd", return_value=(0, "", "")),
+                patch.object(drift_tools, "_check_yt_tools_standalone_drift", return_value=fake_yt),
             ):
                 res = tools_impl.check_repo_drift(include_pycache=True)
 

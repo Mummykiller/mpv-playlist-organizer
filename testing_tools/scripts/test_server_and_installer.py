@@ -382,18 +382,33 @@ class TestServerAndInstaller(BaseTestCase):
 
         def fake_js_batch(verbose=False, sync_contract=True):
             events.append(f"js_batch:sync={sync_contract}")
-            return True, 1, 1, 1, 1, 1, 1
+            return True, 1, 1
+
+        def fake_submit_linters(_pool, _root, _tools_dir, include_budget=True):
+            events.append(f"linters:budget={include_budget}")
+            return {}
+
+        fake_lint_res = {
+            "ok": True,
+            "linters": {
+                "js_syntax": {"ok": True, "files_ok": 1, "files_checked": 1},
+                "python_ast": {"ok": True, "files_ok": 1, "files_checked": 1},
+            },
+        }
 
         with patch.object(run_suite, "_sync_bridge_contract", side_effect=fake_sync), \
              patch.object(run_suite, "discover_python_test_files", return_value=["test_one.py"]), \
              patch.object(run_suite, "_run_python_worker", side_effect=fake_worker), \
              patch.object(run_suite, "run_js_batch", side_effect=fake_js_batch), \
+             patch.object(run_suite.linters, "submit_all_linters", side_effect=fake_submit_linters), \
+             patch.object(run_suite.linters, "collect_linter_futures", return_value=fake_lint_res), \
              patch("sys.stdout", new_callable=io.StringIO):
             ok = run_suite.run_all_tests(verbose=False)
 
         self.assertTrue(ok)
         self.assertEqual(events[0], "sync")
         self.assertIn("js_batch:sync=False", events)
+        self.assertIn("linters:budget=True", events)
 
     def test_generate_js_fails_fast_on_unmapped_imports_and_no_stale_messaging_dep(self):
         """generate_js raises ValueError on unmapped imports and omits stale ../background/messaging.js."""

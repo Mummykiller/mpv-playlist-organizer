@@ -20,9 +20,16 @@ mcp = MCPServer("mpv-playlist-organizer")
 
 
 @mcp.tool(structured_output=False)
-def verify_repo(mode: str = "full", target: str | None = None, sync_contract: bool = False) -> str:
-    """Run build, lint, test, targeted test, fix (build+contract+ruff fix+verify), or full verification."""
-    return tools_impl.compact_json(tools_impl.verify_repo(mode=mode, target=target, sync_contract=sync_contract))
+def verify_repo(
+    mode: str = "full",
+    target: str | None = None,
+    sync_contract: bool = False,
+    test_filter: str | None = None,
+) -> str:
+    """Run build, lint, test, targeted test (comma-separated targets + optional -k test_filter), fix, or full verification."""
+    return tools_impl.compact_json(
+        tools_impl.verify_repo(mode=mode, target=target, sync_contract=sync_contract, test_filter=test_filter)
+    )
 
 
 @mcp.tool(structured_output=False)

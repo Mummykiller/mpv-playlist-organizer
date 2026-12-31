@@ -25,15 +25,13 @@ description: >-
 ## 2. Unified Verification Pipeline (`verify_changes.py` & `testing_tools/run_suite.py`)
 Run via `verify_repo(mode="build"|"lint"|"test"|"targeted"|"fix"|"full")` or `PYTHONDONTWRITEBYTECODE=1 python3 -B verify_changes.py` (skip for docs-only, `.gitignore`, or read-only tasks):
 1. **JS Transpilation (`testing_tools/generate_js.py`):** Rebuilds all transpiled `utils/*.js` targets with `0o644` permissions.
-2. **Concurrent Suite (`testing_tools/run_suite.py`):**
-   - **Parallel Python Pool (`discover_python_test_files`):** Auto-discovers and runs all `testing_tools/scripts/test_*.py` modules (including `test_mcp_server.py`) concurrently via `ThreadPoolExecutor` with isolated `XDG_DATA_HOME`/`HOME`/`APPDATA`/`TMPDIR` env vars.
-   - **Concurrent `run_js_batch()`:**
-     - Syncs `testing_tools/scripts/bridge_contract.js` via `testing_tools/generate_bridge_contract.py`.
-     - Auto-discovers and runs `testing_tools/scripts/test_*.js` in Node.
-     - Runs `node --check`, the JS empty/comment-only `catch {}` gate (`js_empty_catch_regex`), and the Python AST gate (forbidding bare `except:` and silent `except ...: pass` via `_is_silent_pass` walking `handler_node.body`).
-     - Executes all installed linters below (excluding `yt-tools-legacy`, `yt-tools-standalone`, `mpv-playlist-organizer-release`, `.venv`, and `mcp_server/.venv`).
-     - Enforces the 3-tier file-size budget and ratchet allowlist (`testing_tools/file_size_budget.py:evaluate_file_size_budget` + `testing_tools/file_size_allowlist.json`; Production JS/Py Warn `> 400` / Fail `> 700`, `testing_tools/scripts/` Warn `> 600` / Fail `> 1,000`, CSS/HTML Warn `> 500` / Fail `> 1,000`).
-3. **MCP Verification Parity (`mcp_server/tools_impl.py:verify_repo`):** `mode="lint"` fails closed (`ok: False`) if required linters (`ruff`, `biome`, `pyright`) are missing and includes the Python AST silent-except gate, JS `node --check` + empty-catch gate, and `file_size_budget` check (also surfaced in `mode="full"`); `mode="targeted"` requires `^test_.*\.(py|js)$`. `_resolve_data_dir()` computes `DATA_DIR` purely from environment/platform without importing `file_io` or calling `os.makedirs`. Both `verify_changes.py:main` and `mcp_server/tools_impl.py:verify_repo` automatically run `verify_changes.py:cleanup_repo_pycache` in a `finally` block while `check_repo_drift` remains read-only.
+2. **Concurrent Suite (`testing_tools/run_suite.py` & `testing_tools/linters.py`):**
+   - Syncs `testing_tools/scripts/bridge_contract.js` via `testing_tools/generate_bridge_contract.py` first to avoid write/read races.
+   - Dispatches all three workloads concurrently on one `ThreadPoolExecutor`:
+     - **Parallel Python Pool (`discover_python_test_files`):** Auto-discovers and runs all `testing_tools/scripts/test_*.py` modules (including `test_mcp_server.py`) with isolated `XDG_DATA_HOME`/`HOME`/`APPDATA`/`TMPDIR` env vars (`_build_worker_env`), plus optional `--filter`/`-k` support for `--worker`.
+     - **Parallel JS Unit Tests (`run_js_batch`):** Auto-discovers and runs `testing_tools/scripts/test_*.js` in Node.
+     - **Shared Concurrent Linters (`testing_tools/linters.py:submit_all_linters`):** Runs `node --check` + JS empty/comment-only `catch {}` gate (`JS_EMPTY_CATCH_RE`), Python AST gate (forbidding bare `except:` and silent `except ...: pass` via `_is_silent_pass` walking `handler_node.body`), all installed linters below (excluding `yt-tools-legacy`, `yt-tools-standalone`, `mpv-playlist-organizer-release`, `.venv`, and `mcp_server/.venv`), and the 3-tier file-size budget and ratchet allowlist (`testing_tools/file_size_budget.py:evaluate_file_size_budget` + `testing_tools/file_size_allowlist.json`; Production JS/Py Warn `> 400` / Fail `> 700`, `testing_tools/scripts/` Warn `> 600` / Fail `> 1,000`, CSS/HTML Warn `> 500` / Fail `> 1,000`).
+3. **MCP Verification Parity (`mcp_server/verify_tools.py:verify_repo`):** MCP tool implementations are split by domain (`common.py`, `verify_tools.py`, `drift_tools.py`, `ipc_tools.py`, `runtime_tools.py`, `native_sim_tools.py`, `pipeline_tools.py`) behind `mcp_server/tools_impl.py` as a thin re-export facade. `mode="lint"` runs all linters concurrently via `testing_tools/linters.py:run_all_linters` and fails closed (`ok: False`) if required linters (`ruff`, `biome`, `pyright`, `node`) are missing; `mode="full"` delegates to `verify_changes.py` without re-running `file_size_budget`; `mode="targeted"` accepts comma-separated targets matching `^test_.*\.(py|js)$`, optional `test_filter` (`-k`), and isolates `.py` workers with `run_suite._build_worker_env`. `mcp_server/common.py:_resolve_data_dir()` computes `DATA_DIR` purely from environment/platform without importing `file_io` or calling `os.makedirs`. Both `verify_changes.py:main` and `mcp_server/verify_tools.py:verify_repo` automatically run `verify_changes.py:cleanup_repo_pycache` in a `finally` block while `mcp_server/drift_tools.py:check_repo_drift` remains read-only.
 
 ---
 
@@ -43,9 +41,9 @@ Run via `verify_repo(mode="build"|"lint"|"test"|"targeted"|"fix"|"full")` or `PY
 | :--- | :--- | :--- | :--- |
 | **Python Lint** | `ruff` | `testing_tools/pyproject.toml` | `E, F, W, B`. Ignores `E402` (`sys.dont_write_bytecode = True` before local imports), `E501`, `E701`; `yt-tools/*.py` allows tab indent (`W191`). |
 | **Python Types** | `pyright` | `testing_tools/pyrightconfig.json` | Errors on missing imports, undefined vars, incompatible overrides, operator issues. Covers `mcp_server/` (excluding root `.venv` and `mcp_server/.venv`). Optional deps (`watchdog`, `mcp`) use `# type: ignore[import-not-found]`. |
-| **JS / CSS** | `biome` | `testing_tools/biome.json` | Runs with `--diagnostic-level=error --max-diagnostics=50` (filtered to `severity == "error"` in `_lint_biome`). Excludes generated `utils/*.js`, `bridge_contract.js`, `.venv`, `.md`, `.html`. Formatter/assist disabled (correctness-only). |
+| **JS / CSS** | `biome` | `testing_tools/biome.json` | Runs with `--diagnostic-level=error --max-diagnostics=50` (filtered to `severity == "error"` in `testing_tools/linters.py:lint_biome`). Excludes generated `utils/*.js`, `bridge_contract.js`, `.venv`, `.md`, `.html`. Formatter/assist disabled (correctness-only). |
 | **Lua** | `luac -p` + `luacheck` | `testing_tools/.luacheckrc` | Covers `mpv_scripts/*.lua`. Declares MPV's `mp` global; catches accidental globals (use `local function`) and unused callback args (prefix `_`). |
-| **Shell** | `shellcheck` | *(CLI in `run_suite.py`)* | Covers all `.sh` files outside excluded build/venv folders. |
+| **Shell** | `shellcheck` | *(CLI in `testing_tools/linters.py`)* | Covers all `.sh` files outside excluded build/venv folders. |
 
 ---
 

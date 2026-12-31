@@ -9,11 +9,18 @@ from unittest.mock import patch
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MCP_DIR = os.path.join(PROJECT_ROOT, "mcp_server")
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 if MCP_DIR not in sys.path:
     sys.path.insert(0, MCP_DIR)
 
 import bug_store  # noqa: E402
+import common  # noqa: E402
+import drift_tools  # noqa: E402
+import ipc_tools  # noqa: E402
 import tools_impl  # noqa: E402
+import verify_tools  # noqa: E402
+from testing_tools import linters  # noqa: E402
 
 
 class TestMcpServer(unittest.TestCase):
@@ -44,13 +51,13 @@ class TestMcpServer(unittest.TestCase):
         """verify_repo(mode='fix') runs build, bridge contract, ruff --fix, and full verify."""
         calls = []
 
-        def fake_run_cmd(cmd, timeout=120):
+        def fake_run_cmd(cmd, timeout=120, env=None):
             calls.append(cmd)
             return 0, "(10/10 tests, 5 JS syntax OK, 5 Python static OK)", ""
 
         with (
-            patch.object(tools_impl, "_run_cmd", side_effect=fake_run_cmd),
-            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/ruff"),
+            patch.object(common, "_run_cmd", side_effect=fake_run_cmd),
+            patch.object(verify_tools.shutil, "which", return_value="/usr/bin/ruff"),
         ):
             res = tools_impl.verify_repo(mode="fix")
 
@@ -242,10 +249,10 @@ class TestMcpServer(unittest.TestCase):
         # Case 1: Both source and rebuilt target modified in git, content_diff=False -> ok=True
         git_both = " M utils/domUtils.module.js\n M utils/domUtils.js\n"
         with (
-            patch.object(tools_impl, "_compute_generated_drift", return_value=fake_computed),
-            patch.object(tools_impl, "_run_cmd", return_value=(0, git_both, "")),
-            patch.object(tools_impl, "_check_yt_tools_standalone_drift", return_value=fake_standalone),
-            patch.object(tools_impl.os, "walk", return_value=[]),
+            patch.object(drift_tools, "_compute_generated_drift", return_value=fake_computed),
+            patch.object(common, "_run_cmd", return_value=(0, git_both, "")),
+            patch.object(drift_tools, "_check_yt_tools_standalone_drift", return_value=fake_standalone),
+            patch.object(drift_tools.os, "walk", return_value=[]),
         ):
             res_ok = tools_impl.check_repo_drift()
         self.assertTrue(res_ok["ok"], res_ok)
@@ -254,10 +261,10 @@ class TestMcpServer(unittest.TestCase):
         # Case 2: Only generated target modified in git (source unmodified) -> flagged
         git_target_only = " M utils/domUtils.js\n"
         with (
-            patch.object(tools_impl, "_compute_generated_drift", return_value=fake_computed),
-            patch.object(tools_impl, "_run_cmd", return_value=(0, git_target_only, "")),
-            patch.object(tools_impl, "_check_yt_tools_standalone_drift", return_value=fake_standalone),
-            patch.object(tools_impl.os, "walk", return_value=[]),
+            patch.object(drift_tools, "_compute_generated_drift", return_value=fake_computed),
+            patch.object(common, "_run_cmd", return_value=(0, git_target_only, "")),
+            patch.object(drift_tools, "_check_yt_tools_standalone_drift", return_value=fake_standalone),
+            patch.object(drift_tools.os, "walk", return_value=[]),
         ):
             res_bad = tools_impl.check_repo_drift()
         self.assertFalse(res_bad["ok"], res_bad)
@@ -266,11 +273,11 @@ class TestMcpServer(unittest.TestCase):
         # Case 3: _compute_generated_drift uses python3 -B subprocess
         seen_cmds = []
 
-        def fake_sub(cmd, timeout=30):
+        def fake_sub(cmd, timeout=30, env=None):
             seen_cmds.append(cmd)
             return 0, json.dumps(fake_computed), ""
 
-        with patch.object(tools_impl, "_run_cmd", side_effect=fake_sub):
+        with patch.object(common, "_run_cmd", side_effect=fake_sub):
             out = tools_impl._compute_generated_drift(PROJECT_ROOT)
         self.assertEqual(out["js_drift"], [])
         self.assertIn("-B", seen_cmds[0])
@@ -323,7 +330,7 @@ class TestMcpServer(unittest.TestCase):
                 with open(os.path.join(standalone, rel), "w", encoding="utf-8") as fh:
                     fh.write(content)
 
-            with patch.object(tools_impl, "REPO_ROOT", tmp_root):
+            with patch.object(common, "REPO_ROOT", tmp_root):
                 res = tools_impl._check_yt_tools_standalone_drift()
 
             self.assertTrue(res["present"])
@@ -333,8 +340,8 @@ class TestMcpServer(unittest.TestCase):
     def test_linters_stderr_and_empty_filename_guards(self):
         """Verifies _lint_ruff surfaces stderr when stdout is empty and empty filenames do not crash relpath."""
         with (
-            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/ruff"),
-            patch.object(tools_impl, "_run_cmd", return_value=(2, "", "ruff failed: invalid pyproject.toml")),
+            patch.object(linters.shutil, "which", return_value="/usr/bin/ruff"),
+            patch.object(linters, "_run_cmd", return_value=(2, "", "ruff failed: invalid pyproject.toml")),
         ):
             r_err = tools_impl._lint_ruff()
         self.assertFalse(r_err["ok"])
@@ -343,24 +350,24 @@ class TestMcpServer(unittest.TestCase):
 
         ruff_empty_file = json.dumps([{"filename": "", "code": "E999", "message": "boom", "location": {"row": 1}}])
         with (
-            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/ruff"),
-            patch.object(tools_impl, "_run_cmd", return_value=(1, ruff_empty_file, "")),
+            patch.object(linters.shutil, "which", return_value="/usr/bin/ruff"),
+            patch.object(linters, "_run_cmd", return_value=(1, ruff_empty_file, "")),
         ):
             r_empty = tools_impl._lint_ruff()
         self.assertEqual(r_empty["diagnostics"][0]["file"], "")
 
         pyright_empty = json.dumps({"generalDiagnostics": [{"severity": "error", "file": "", "message": "err"}]})
         with (
-            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/pyright"),
-            patch.object(tools_impl, "_run_cmd", return_value=(1, pyright_empty, "")),
+            patch.object(linters.shutil, "which", return_value="/usr/bin/pyright"),
+            patch.object(linters, "_run_cmd", return_value=(1, pyright_empty, "")),
         ):
             p_empty = tools_impl._lint_pyright()
         self.assertEqual(p_empty["diagnostics"][0]["file"], "")
 
         sc_empty = json.dumps([{"file": "", "line": 1, "code": 2086, "message": "quote"}])
         with (
-            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/shellcheck"),
-            patch.object(tools_impl, "_run_cmd", return_value=(1, sc_empty, "")),
+            patch.object(linters.shutil, "which", return_value="/usr/bin/shellcheck"),
+            patch.object(linters, "_run_cmd", return_value=(1, sc_empty, "")),
         ):
             s_empty = tools_impl._lint_shellcheck()
         self.assertEqual(s_empty["diagnostics"][0]["file"], "")
@@ -474,10 +481,10 @@ class TestMcpServer(unittest.TestCase):
                 return {"alive": True, "is_mpv": pid == 22222}
 
             with (
-                patch.object(tools_impl, "_get_ipc_dir", return_value=tmp_dir),
-                patch.object(tools_impl.stat, "S_ISSOCK", return_value=True),
-                patch.object(tools_impl, "_query_mpv_properties", return_value={"values": {"pid": 22222}, "errors": {}}),
-                patch.object(tools_impl, "_verify_mpv_pid", side_effect=fake_verify),
+                patch.object(ipc_tools, "_get_ipc_dir", return_value=tmp_dir),
+                patch.object(ipc_tools.stat, "S_ISSOCK", return_value=True),
+                patch.object(ipc_tools, "_query_mpv_properties", return_value={"values": {"pid": 22222}, "errors": {}}),
+                patch.object(ipc_tools, "_verify_mpv_pid", side_effect=fake_verify),
             ):
                 res = tools_impl._list_ipc_sockets()
 
@@ -496,7 +503,7 @@ class TestMcpServer(unittest.TestCase):
             with open(log_path, "w", encoding="utf-8") as fh:
                 for i in range(10):
                     fh.write(f"2026-01-01 - INFO - line {i} MPV_PLAYLIST_TOKEN=secret{i}\n")
-            with patch.object(tools_impl, "_mask_text", wraps=tools_impl._mask_text) as spy_mask:
+            with patch.object(common, "_mask_text", wraps=common._mask_text) as spy_mask:
                 tailed = tools_impl._tail_one_log(log_path, tmp_dir, max_lines=3, grep=None, level="INFO")
             self.assertEqual(spy_mask.call_count, 3)
             self.assertTrue(tailed["exists"])
@@ -512,7 +519,7 @@ class TestMcpServer(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="mpv_data_dir_ro_") as tmp_root:
             nonexistent_xdg = os.path.join(tmp_root, "never_created_xdg")
             with (
-                patch.object(tools_impl.platform, "system", return_value="Linux"),
+                patch.object(common.platform, "system", return_value="Linux"),
                 patch.dict(os.environ, {"XDG_DATA_HOME": nonexistent_xdg}, clear=False),
             ):
                 resolved_linux = tools_impl._resolve_data_dir()
@@ -522,7 +529,7 @@ class TestMcpServer(unittest.TestCase):
 
             nonexistent_appdata = os.path.join(tmp_root, "never_created_appdata")
             with (
-                patch.object(tools_impl.platform, "system", return_value="Windows"),
+                patch.object(common.platform, "system", return_value="Windows"),
                 patch.dict(os.environ, {"APPDATA": nonexistent_appdata}, clear=False),
             ):
                 resolved_win = tools_impl._resolve_data_dir()
@@ -530,7 +537,7 @@ class TestMcpServer(unittest.TestCase):
             self.assertFalse(os.path.exists(nonexistent_appdata))
 
             with (
-                patch.object(tools_impl.platform, "system", return_value="Darwin"),
+                patch.object(common.platform, "system", return_value="Darwin"),
                 patch.dict(os.environ, {"HOME": tmp_root}, clear=False),
             ):
                 resolved_mac = tools_impl._resolve_data_dir()
@@ -585,9 +592,9 @@ class TestMcpServer(unittest.TestCase):
 
         # JS targeted failure combines both stdout and stderr
         with (
-            patch.object(tools_impl.os.path, "isfile", return_value=True),
-            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/node"),
-            patch.object(tools_impl, "_run_cmd", return_value=(1, "ASSERT stdout detail", "ERR stderr detail")),
+            patch.object(verify_tools.os.path, "isfile", return_value=True),
+            patch.object(verify_tools.shutil, "which", return_value="/usr/bin/node"),
+            patch.object(common, "_run_cmd", return_value=(1, "ASSERT stdout detail", "ERR stderr detail")),
         ):
             js_fail = tools_impl.verify_repo(mode="targeted", target="test_dummy.js")
         self.assertFalse(js_fail["ok"])
@@ -595,13 +602,44 @@ class TestMcpServer(unittest.TestCase):
         self.assertIn("ASSERT stdout detail", joined)
         self.assertIn("ERR stderr detail", joined)
 
+        # Comma-separated targeted runs support test_filter (-k) and pass isolated worker env for .py
+        seen_targeted = []
+
+        def fake_targeted_cmd(cmd, timeout=120, env=None):
+            seen_targeted.append((cmd, env))
+            if any(str(part).endswith(".py") for part in cmd):
+                return 0, '__WORKER_RESULT__:{"ok":true,"passed":2,"total":2}\n', ""
+            return 0, "ok", ""
+
+        with (
+            patch.object(verify_tools.os.path, "isfile", return_value=True),
+            patch.object(verify_tools.shutil, "which", return_value="/usr/bin/node"),
+            patch.object(common, "_run_cmd", side_effect=fake_targeted_cmd),
+        ):
+            multi_res = tools_impl.verify_repo(
+                mode="targeted",
+                target="test_alpha.py, test_beta.js",
+                test_filter="test_specific",
+            )
+        self.assertTrue(multi_res["ok"], multi_res)
+        self.assertEqual(multi_res["targets"], ["test_alpha.py", "test_beta.js"])
+        self.assertEqual(multi_res["test_filter"], "test_specific")
+        py_calls = [(c, e) for c, e in seen_targeted if "run_suite.py" in " ".join(c)]
+        self.assertEqual(len(py_calls), 1)
+        self.assertIn("--filter", py_calls[0][0])
+        self.assertIn("test_specific", py_calls[0][0])
+        self.assertIsNotNone(py_calls[0][1])
+        self.assertIn("mpv_pytarget_", py_calls[0][1].get("XDG_DATA_HOME", ""))
+
         # Required linters (ruff, biome, pyright, node) fail closed when missing
         with (
-            patch.object(tools_impl.shutil, "which", return_value=None),
-            patch.object(tools_impl.os.path, "isfile", return_value=False),
-            patch.object(tools_impl, "_lint_python_ast", return_value={"ok": True, "errors": 0, "files_checked": 1}),
-            patch.object(tools_impl, "_lint_lua", return_value={"luac": {"ok": True, "skipped": True}}),
-            patch.object(tools_impl, "_lint_shellcheck", return_value={"ok": True, "skipped": True}),
+            patch.object(linters.shutil, "which", return_value=None),
+            patch.object(linters.os.path, "isfile", return_value=False),
+            patch.object(linters, "lint_python_ast", return_value={"ok": True, "errors": 0, "files_checked": 1}),
+            patch.object(linters, "lint_luac", return_value={"ok": True, "skipped": True}),
+            patch.object(linters, "lint_luacheck", return_value={"ok": True, "skipped": True}),
+            patch.object(linters, "lint_shellcheck", return_value={"ok": True, "skipped": True}),
+            patch.object(linters, "lint_file_size_budget", return_value={"ok": True, "checked": 1}),
         ):
             lint_missing = tools_impl.verify_repo(mode="lint")
         self.assertFalse(lint_missing["ok"], lint_missing)
@@ -634,13 +672,13 @@ class TestMcpServer(unittest.TestCase):
             }
         )
 
-        def fake_run(cmd, timeout=120):
+        def fake_run(cmd, cwd=None, timeout=120):
             seen_cmds.append(cmd)
             return 1, biome_payload, ""
 
         with (
-            patch.object(tools_impl.shutil, "which", return_value="/usr/bin/biome"),
-            patch.object(tools_impl, "_run_cmd", side_effect=fake_run),
+            patch.object(linters.shutil, "which", return_value="/usr/bin/biome"),
+            patch.object(linters, "_run_cmd", side_effect=fake_run),
         ):
             res = tools_impl._lint_biome()
 
