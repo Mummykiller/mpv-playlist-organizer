@@ -28,7 +28,7 @@ if SCRIPT_DIR not in sys.path:
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 sys.dont_write_bytecode = True
 
-HOST_VERSION = "3.4.0"
+HOST_VERSION = "3.4.1"
 
 CONTROL_ACTIONS = frozenset({
     "ping",

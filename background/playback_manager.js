@@ -15,7 +15,6 @@ export class PlaybackSession {
 		this.folderId = folderId;
 		this.isPlaying = false;
 		this.completedItemIds = new Set();
-		this.watchedItemIds = new Set();
 		this.pendingClear = null; // { folderId, playedIds, sessionIds, scope, titles, isQuitting }
 		this._onChange = onChange;
 	}
@@ -36,13 +35,11 @@ export class PlaybackManager {
 			const serialized = {};
 			for (const [folderId, session] of this.sessions.entries()) {
 				const hasCompleted = session.completedItemIds?.size > 0;
-				const hasWatched = session.watchedItemIds?.size > 0;
 				const hasPendingClear = Boolean(session.pendingClear);
-				if (hasCompleted || hasWatched || hasPendingClear || session.isPlaying) {
+				if (hasCompleted || hasPendingClear || session.isPlaying) {
 					serialized[folderId] = {
 						folderId: session.folderId,
 						completedItemIds: Array.from(session.completedItemIds || []),
-						watchedItemIds: Array.from(session.watchedItemIds || []),
 						pendingClear: session.pendingClear || null,
 						isPlaying: Boolean(session.isPlaying),
 					};
@@ -102,11 +99,6 @@ export class PlaybackManager {
 					if (Array.isArray(saved.completedItemIds)) {
 						for (const id of saved.completedItemIds) {
 							session.completedItemIds.add(id);
-						}
-					}
-					if (Array.isArray(saved.watchedItemIds)) {
-						for (const id of saved.watchedItemIds) {
-							session.watchedItemIds.add(id);
 						}
 					}
 					if (!session.pendingClear && saved.pendingClear) {

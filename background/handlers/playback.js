@@ -58,9 +58,10 @@ function resolveItemTitles(playlist, ids) {
 }
 
 /**
- * Directional clear helper: finds target finished IDs and preceding watched items.
+ * Directional clear helper: finds target finished IDs and preceding manually marked items.
+ * Items only flagged `watched` via the 30s threshold are preserved until EOF or manual mark/removal.
  */
-function getDirectionalFinishedIds(playlist, finishedIds, sessionWatchedIds = null) {
+function getDirectionalFinishedIds(playlist, finishedIds) {
 	const finishedIdSet = new Set(Array.isArray(finishedIds) ? finishedIds : [finishedIds]);
 	let maxFinishedIndex = -1;
 	playlist.forEach((item, idx) => {
@@ -70,10 +71,8 @@ function getDirectionalFinishedIds(playlist, finishedIds, sessionWatchedIds = nu
 	return playlist
 		.filter((item, idx) => {
 			const isFinished = finishedIdSet.has(item.id);
-			const isPreviousWatched = idx < maxFinishedIndex && (
-				item.watched || item.markedAsWatched || (sessionWatchedIds && sessionWatchedIds.has(item.id))
-			);
-			return isFinished || isPreviousWatched;
+			const isPreviousMarked = idx < maxFinishedIndex && Boolean(item.markedAsWatched);
+			return isFinished || isPreviousMarked;
 		})
 		.map(i => i.id);
 }
@@ -224,7 +223,7 @@ export async function handleItemNaturalCompletion(data) {
 				folderId: actualFolderId
 			});
 			
-			const allToClearRaw = getDirectionalFinishedIds(folder.playlist, itemId, session.watchedItemIds);
+			const allToClearRaw = getDirectionalFinishedIds(folder.playlist, itemId);
 			const allToClear = await filterActiveItem(actualFolderId, allToClearRaw, itemId);
 
 			await clearFolderPlaylist(actualFolderId, {
@@ -233,7 +232,6 @@ export async function handleItemNaturalCompletion(data) {
 			});
 			// Still remove from session set just in case
 			session.completedItemIds.delete(itemId);
-			session.watchedItemIds.delete(itemId);
 			playbackManager.persistSessions();
 			playbackManager.clearEarlyClear(actualFolderId);
 		} else if (clearMode === "confirm") {
@@ -249,7 +247,7 @@ export async function handleItemNaturalCompletion(data) {
 			await broadcastPlaylistState(actualFolderId);
 
 			// 2. Trigger/update the stacked confirmation
-			const targetIdsRaw = getDirectionalFinishedIds(folder.playlist, Array.from(session.completedItemIds), session.watchedItemIds);
+			const targetIdsRaw = getDirectionalFinishedIds(folder.playlist, Array.from(session.completedItemIds));
 			const targetList = await filterActiveItem(actualFolderId, targetIdsRaw, itemId);
 
 			await promptClearConfirmation(actualFolderId, targetList, folder, "played", false);
@@ -260,7 +258,7 @@ export async function handleItemNaturalCompletion(data) {
 export async function handleMpvQuitting(data) {
 	await playbackManager.initPromise;
 	await flushPendingResumeUpdates();
-	const { folderId, isNaturalCompletion, playedIds, watchedIds, sessionIds } = data;
+	const { folderId, isNaturalCompletion, playedIds, sessionIds } = data;
 	const storageData = folderId ? await storage.get() : null;
 	const actualFolderId = folderId ? getCanonicalFolderId(storageData, folderId) : folderId;
 
@@ -278,16 +276,14 @@ export async function handleMpvQuitting(data) {
 		
 		if (!folder || !folder.playlist) return;
 
-		// THE DECIDER: Use items that actually passed the threshold OR are already marked in storage
-		const watchedSet = new Set(watchedIds || playedIds || []);
+		// Only treat items as finished when they completed via EOF in this session
+		// or were explicitly markedAsWatched (never 30s-threshold `watched` flags).
 		const sessionFinishedIds = new Set(playedIds || []);
 		
-		// If everything currently in the folder is marked as "watched" (either now or previously), we clear all.
-		// But only if we actually finished at least one item in THIS session, to prevent clearing on accidental loads.
 		const isFullFolderComplete = folder.playlist.length > 0 && 
 			sessionFinishedIds.size > 0 && 
 			folder.playlist.every(item => 
-				item.watched || item.markedAsWatched || watchedSet.has(item.id)
+				Boolean(item.markedAsWatched) || sessionFinishedIds.has(item.id)
 			);
 		
 		const globalPrefs = storageData.settings.uiPreferences.global;
@@ -302,7 +298,7 @@ export async function handleMpvQuitting(data) {
 			});
 			playbackManager.markEarlyClear(actualFolderId);
 
-			const finishedIds = getDirectionalFinishedIds(folder.playlist, playedIds || [], watchedSet);
+			const finishedIds = getDirectionalFinishedIds(folder.playlist, playedIds || []);
 
 			if (clearMode === "yes") {
 				const mergedPlayedIds = await filterActiveItem(actualFolderId, finishedIds);
@@ -388,11 +384,14 @@ export async function handleMpvExited(data) {
 		if (isNaturalCompletion && folder && folder.playlist) {
 			const clearMode = globalPrefs.clearOnCompletion || "no";
 			
-			const watchedSet = new Set(data.watchedIds || data.playedIds || []);
-			const isFullFolderComplete = folder.playlist.length > 0 && folder.playlist.every(item => 
-				item.watched || item.markedAsWatched || watchedSet.has(item.id)
-			);
+			const sessionFinishedIds = new Set(playedIds || []);
+			const isFullFolderComplete = folder.playlist.length > 0 &&
+				sessionFinishedIds.size > 0 &&
+				folder.playlist.every(item =>
+					Boolean(item.markedAsWatched) || sessionFinishedIds.has(item.id)
+				);
 			const clearScope = isFullFolderComplete ? "all" : (globalPrefs.clearScope || "session");
+			const finishedIds = getDirectionalFinishedIds(folder.playlist, playedIds || []);
 
 			if (clearMode === "yes") {
 				broadcastLog({
@@ -400,9 +399,7 @@ export async function handleMpvExited(data) {
 					type: "info",
 				});
 
-				const watchedInStorage = folder.playlist.filter(i => i.watched || i.markedAsWatched).map(i => i.id);
-				const rawMergedPlayedIds = Array.from(new Set([...(playedIds || []), ...watchedInStorage]));
-				const mergedPlayedIds = await filterActiveItem(actualFolderId, rawMergedPlayedIds);
+				const mergedPlayedIds = await filterActiveItem(actualFolderId, finishedIds);
 
 				await clearFolderPlaylist(actualFolderId, {
 					playedIds: mergedPlayedIds,
@@ -416,12 +413,10 @@ export async function handleMpvExited(data) {
 				});
 
 				const existingIds = new Set(folder.playlist.map(i => i.id));
-				const watchedInStorage = folder.playlist.filter(i => i.watched || i.markedAsWatched).map(i => i.id);
-				const mergedPlayedIds = Array.from(new Set([...(playedIds || []), ...watchedInStorage]));
 
 				const rawTargetIds = clearScope === "all" 
 					? folder.playlist.map(i => i.id) 
-					: (clearScope === "session" ? sessionIds : mergedPlayedIds);
+					: (clearScope === "session" ? sessionIds : finishedIds);
 				
 				const filteredTargetIds = (rawTargetIds || []).filter(id => existingIds.has(id));
 				const targetIds = await filterActiveItem(actualFolderId, filteredTargetIds);
@@ -977,12 +972,6 @@ export async function handlePlaybackStatusChanged(data) {
 	};
 
 	await playbackManager.setPlaybackCache(cacheData);
-
-	const session = playbackManager.getSession(actualFolderId);
-	if (watchedIds && Array.isArray(watchedIds)) {
-		watchedIds.forEach(id => session.watchedItemIds.add(id));
-		playbackManager.persistSessions();
-	}
 
 	if (isPaused === true) {
 		await flushPendingResumeUpdates();

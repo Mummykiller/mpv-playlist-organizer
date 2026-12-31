@@ -1,4 +1,3 @@
-import math
 import os
 import sys
 
@@ -6,43 +5,22 @@ import sys
 sys.dont_write_bytecode = True
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 
-WATCHED_COMPLETION_RATIO = 0.80
-
-
-def _is_valid_number(value):
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
-
-
-def has_met_completion_threshold(watched_time, duration, ratio=WATCHED_COMPLETION_RATIO):
-    """Returns True when actual monotonic watched_time reaches >= ratio of media duration."""
-    if not _is_valid_number(duration) or duration <= 0:
-        return False
-    if not _is_valid_number(watched_time) or watched_time < 0:
-        return False
-    return watched_time >= (duration * ratio)
-
 
 def evaluate_track_transition(
     old_id,
     new_id,
-    old_watched_time,
-    old_duration,
     playlist_ids,
     old_already_completed=False,
-    ratio=WATCHED_COMPLETION_RATIO,
 ):
     """
     Decides how to handle a track transition from old_id -> new_id for Smart Resume.
 
-    - If the user watched >= 80% of old_id (or old_id already finished via EOF) and moved
-      forward to new_id, clear old_id's resume_time/watched_time and immediately promote
-      new_id as last_played_id.
-    - Otherwise (partial watch < 80% or navigating backwards), preserve old_id's exact
-      resume_time/watched_time and let the normal 2s confirmation promote new_id.
+    - Only treat old_id as finished when it actually completed via EOF
+      (old_already_completed=True). In that case, promote new_id immediately when moving
+      forward.
+    - Otherwise (any manual skip/switch before EOF, regardless of watched percentage),
+      preserve old_id's exact resume_time/watched_time and let the normal 2s confirmation
+      promote new_id.
     """
     old_idx = None
     new_idx = None
@@ -54,23 +32,11 @@ def evaluate_track_transition(
                 new_idx = idx
 
     is_forward = old_idx is not None and new_idx is not None and new_idx > old_idx
-    reached_threshold = has_met_completion_threshold(
-        old_watched_time, old_duration, ratio=ratio
-    )
-    should_clear_old_resume = bool(
-        (not old_already_completed) and reached_threshold and is_forward
-    )
-    should_save_old_resume = bool(
-        (not old_already_completed) and not should_clear_old_resume
-    )
-    promote_new_immediately = bool(
-        is_forward and (old_already_completed or reached_threshold)
-    )
+    should_save_old_resume = bool(not old_already_completed)
+    promote_new_immediately = bool(is_forward and old_already_completed)
 
     return {
         "is_forward": is_forward,
-        "reached_threshold": reached_threshold,
-        "should_clear_old_resume": should_clear_old_resume,
         "should_save_old_resume": should_save_old_resume,
         "promote_new_immediately": promote_new_immediately,
     }

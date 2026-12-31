@@ -23,12 +23,11 @@ class PlaylistTracker:
         self.played_item_ids = set()
         self.threshold_met_ids = set() # Items watched > 30s
         self.watched_this_session = set() # Track items already marked as watched this session (30s sync)
-        self.completed_this_session = set() # Track items completed via EOF or >=80% forward transition
+        self.completed_this_session = set() # Track items completed via EOF
         self.session_item_ids = [] # Persistent history of all items in this session
 
         # New: Track playback duration in the current session
         self.current_session_duration = 0
-        self.current_duration = None
         self.item_watched_time = {} # Map of item_id -> accumulated monotonic watched seconds
         self.last_time_pos = None
         self.last_disk_save_time = time.time() # Throttle for disk writes
@@ -94,7 +93,7 @@ class PlaylistTracker:
             self.is_tracking = False
             self._stop_event.set()
 
-            played_ids = list(self.played_item_ids)
+            played_ids = list(self.completed_this_session)
             watched_ids = list(self.threshold_met_ids)
             session_ids = list(self.session_item_ids)
 
@@ -191,7 +190,6 @@ class PlaylistTracker:
         # Added: observe pause and idle state for proactive UI updates
         self.ipc_manager.send({"command": ["observe_property", 4, "pause"]})
         self.ipc_manager.send({"command": ["observe_property", 5, "idle-active"]})
-        self.ipc_manager.send({"command": ["observe_property", 6, "duration"]})
 
         # Immediate Heartbeat to register Python presence
         self.ipc_manager.send({"command": ["script-message", "tracker_heartbeat"]})
@@ -261,7 +259,6 @@ class PlaylistTracker:
                             id_changed = (new_id != old_id)
                             old_already_completed = (old_id in self.completed_this_session) if id_changed else False
                             old_watched_time = self.item_watched_time.get(old_id, 0.0) if (id_changed and old_id) else 0.0
-                            old_duration = self.current_duration if id_changed else None
                             playlist_ids = [item.get('id') for item in self.playlist if item.get('id')] if id_changed else []
 
                         logging.debug(f"[PY][Tracker] property-change 'user-data/id' detected. Old: {old_id}, New: {new_id}")
@@ -272,31 +269,15 @@ class PlaylistTracker:
                                 transition = smart_resume.evaluate_track_transition(
                                     old_id,
                                     new_id,
-                                    old_watched_time,
-                                    old_duration,
                                     playlist_ids,
                                     old_already_completed=old_already_completed,
                                 )
 
-                                # 1. Handle old item state based on >=80% forward transition vs partial/backwards
-                                if transition["should_clear_old_resume"]:
-                                    logging.info(
-                                        f"[PY][Tracker] Old item {old_id} reached >=80% watched time "
-                                        f"({int(old_watched_time)}s/{int(old_duration or 0)}s) before advancing to {new_id}. "
-                                        f"Clearing resume_time and promoting {new_id}."
-                                    )
-                                    with self.lock:
-                                        self.completed_this_session.add(old_id)
-                                        self.played_item_ids.add(old_id)
-                                        self.item_watched_time[old_id] = 0.0
-                                        if self.folder_id:
-                                            self.watched_time_cache[old_id] = 0
-                                    self._update_resume_time(old_id, 0)
-                                elif transition["should_save_old_resume"] and current_time > 1:
+                                # 1. Handle old item state: preserve resume_time unless it already completed via EOF
+                                if transition["should_save_old_resume"] and current_time > 1:
                                     logging.info(f"[PY][Tracker] Saving final position for old item {old_id}: {int(current_time)}s")
                                     self._update_resume_time(old_id, current_time)
                                     with self.lock:
-                                        self.played_item_ids.add(old_id)
                                         if self.folder_id:
                                             self.watched_time_cache[old_id] = int(old_watched_time)
                                 else:
@@ -314,7 +295,6 @@ class PlaylistTracker:
                                 self.last_played_id = new_id
                                 self.pending_last_played_id = None if promote_immediately else new_id
                                 self.current_session_duration = 0
-                                self.current_duration = None
                                 self.last_time_pos = None # CRITICAL: Reset last_time_pos to ignore the first jump
                                 self._last_resume_save_bucket = None
 
@@ -340,7 +320,7 @@ class PlaylistTracker:
                             # 3. Notify the MPV terminal that we are tracking this new video
                             self._remote_log(f"AdaptiveHeaders: Tracking: {display_name}{status_info}")
 
-                            # 4. Commit immediately if promoted via >=80% / EOF forward transition, else stage pending
+                            # 4. Commit immediately if promoted via EOF forward transition, else stage pending
                             if promote_immediately:
                                 logging.info(f"[PY][Tracker] Promoting next episode {new_id} as last_played_id immediately.")
                                 self._update_last_played(new_id)
@@ -356,11 +336,6 @@ class PlaylistTracker:
                                 })
                             # Also update general status
                             self._update_playback_status()
-
-                    elif prop_name == 'duration':
-                        if isinstance(data, (int, float)) and not isinstance(data, bool) and data > 0:
-                            with self.lock:
-                                self.current_duration = float(data)
 
                     elif prop_name == 'pause' or prop_name == 'idle-active':
                         logging.debug(f"[PY][Tracker] property-change '{prop_name}' detected: {data}")
@@ -399,10 +374,13 @@ class PlaylistTracker:
                             target_id_for_eof = prev_id
 
                         if target_id_for_eof:
-                            # We mark as played and reset resume, but we NO LONGER force mark-as-watched here.
-                            # Lua will send the explicit 'item_natural_completion_by_id' signal.
+                            # We mark as played/completed and reset resume, but we NO LONGER force mark-as-watched here.
+                            # Lua will send the explicit 'item_natural_completion_by_id' signal when playback >= 5s.
                             with self.lock:
                                 self.played_item_ids.add(target_id_for_eof)
+                                self.completed_this_session.add(target_id_for_eof)
+                            if target_id_for_eof == cur_id:
+                                current_time = 0
                             self._update_resume_time(target_id_for_eof, 0)
 
                             # --- Early Clear Hint Logic ---
@@ -670,7 +648,7 @@ class PlaylistTracker:
             self._quitting_notified = True
         self._commit_to_disk()
         with self.lock:
-            played_ids = list(self.played_item_ids)
+            played_ids = list(self.completed_this_session)
             watched_ids = list(self.threshold_met_ids)
             session_ids = list(self.session_item_ids)
             is_natural = self.is_naturally_completed

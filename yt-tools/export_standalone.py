@@ -71,7 +71,7 @@ ICON_FILES = (
 MANIFEST = {
 	"manifest_version": 3,
 	"name": "Shinku's YouTube Tools",
-	"version": "3.4.0",
+	"version": "3.4.1",
 	"description": "Standalone YouTube playback enhancements, feed clutter removal, hover-preview guard, and Watch Later library.",
 	"permissions": ["storage", "unlimitedStorage", "scripting", "contextMenus"],
 	"host_permissions": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtube.com/*"],

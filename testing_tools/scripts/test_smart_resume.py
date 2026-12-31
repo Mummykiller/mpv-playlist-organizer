@@ -83,54 +83,37 @@ class _InMemoryFileIO:
 
 
 class TestSmartResumeHelpers(unittest.TestCase):
-    def test_completion_threshold_bounds(self):
-        self.assertTrue(smart_resume.has_met_completion_threshold(80, 100))
-        self.assertTrue(smart_resume.has_met_completion_threshold(95.5, 100))
-        self.assertFalse(smart_resume.has_met_completion_threshold(79.9, 100))
-        self.assertFalse(smart_resume.has_met_completion_threshold(80, 0))
-        self.assertFalse(smart_resume.has_met_completion_threshold(80, None))
-        self.assertFalse(smart_resume.has_met_completion_threshold(True, 100))
-        self.assertFalse(smart_resume.has_met_completion_threshold(float("nan"), 100))
-
-    def test_evaluate_track_transition_forward_over_80(self):
+    def test_evaluate_track_transition_forward_without_eof_preserves_resume(self):
         res = smart_resume.evaluate_track_transition(
             old_id="ep1",
             new_id="ep2",
-            old_watched_time=82.0,
-            old_duration=100.0,
             playlist_ids=["ep1", "ep2", "ep3"],
+            old_already_completed=False,
         )
         self.assertTrue(res["is_forward"])
-        self.assertTrue(res["reached_threshold"])
-        self.assertTrue(res["should_clear_old_resume"])
-        self.assertFalse(res["should_save_old_resume"])
-        self.assertTrue(res["promote_new_immediately"])
-
-    def test_evaluate_track_transition_forward_under_80(self):
-        res = smart_resume.evaluate_track_transition(
-            old_id="ep1",
-            new_id="ep2",
-            old_watched_time=45.0,
-            old_duration=100.0,
-            playlist_ids=["ep1", "ep2", "ep3"],
-        )
-        self.assertTrue(res["is_forward"])
-        self.assertFalse(res["reached_threshold"])
-        self.assertFalse(res["should_clear_old_resume"])
         self.assertTrue(res["should_save_old_resume"])
         self.assertFalse(res["promote_new_immediately"])
+
+    def test_evaluate_track_transition_forward_after_eof_promotes_immediately(self):
+        res = smart_resume.evaluate_track_transition(
+            old_id="ep1",
+            new_id="ep2",
+            playlist_ids=["ep1", "ep2", "ep3"],
+            old_already_completed=True,
+        )
+        self.assertTrue(res["is_forward"])
+        self.assertFalse(res["should_save_old_resume"])
+        self.assertTrue(res["promote_new_immediately"])
 
     def test_evaluate_track_transition_backward_does_not_promote(self):
         res = smart_resume.evaluate_track_transition(
             old_id="ep2",
             new_id="ep1",
-            old_watched_time=90.0,
-            old_duration=100.0,
             playlist_ids=["ep1", "ep2", "ep3"],
+            old_already_completed=True,
         )
         self.assertFalse(res["is_forward"])
-        self.assertFalse(res["should_clear_old_resume"])
-        self.assertTrue(res["should_save_old_resume"])
+        self.assertFalse(res["should_save_old_resume"])
         self.assertFalse(res["promote_new_immediately"])
 
     def test_resolve_smart_resume_case_insensitive_index_and_unwatched_fallback(self):
@@ -201,16 +184,22 @@ class TestPlaylistTrackerSmartResume(unittest.TestCase):
             {"event": "shutdown"},
         ]
 
-        _tracker, fio, _msgs = self._drive_tracker(items, events)
+        _tracker, fio, msgs = self._drive_tracker(items, events)
         by_id = {i["id"]: i for i in fio.playlist}
 
-        self.assertEqual(by_id["ep1"].get("resume_time"), 0)
-        self.assertEqual(by_id["ep1"].get("watched_time"), 0)
-        self.assertEqual(by_id["ep2"].get("resume_time"), 0)
-        self.assertEqual(by_id["ep2"].get("watched_time"), 0)
+        # Skipped episodes before EOF must keep their resume_time and watched_time
+        self.assertEqual(by_id["ep1"].get("resume_time"), 85)
+        self.assertGreaterEqual(by_id["ep1"].get("watched_time", 0), 80)
+        self.assertEqual(by_id["ep2"].get("resume_time"), 85)
+        self.assertGreaterEqual(by_id["ep2"].get("watched_time", 0), 80)
         self.assertEqual(by_id["ep3"].get("resume_time"), 45)
         self.assertGreaterEqual(by_id["ep3"].get("watched_time", 0), 40)
         self.assertEqual(fio.index["test"].get("last_played_id"), "ep3")
+
+        # Shutdown played_ids must only contain EOF-completed items (none here)
+        quit_msgs = [m for m in msgs if m.get("action") == "mpv_quitting"]
+        self.assertEqual(len(quit_msgs), 1)
+        self.assertEqual(quit_msgs[0].get("played_ids"), [])
 
         # Simulate MPV exit clearing currently_playing flags before next Play
         for item in fio.playlist:
@@ -221,7 +210,7 @@ class TestPlaylistTrackerSmartResume(unittest.TestCase):
         )
         self.assertEqual((idx, target, reason), (2, "ep3", "last_played_id"))
 
-    def test_skip_ending_and_close_immediately_promotes_next_episode(self):
+    def test_skip_ending_and_close_immediately_keeps_previous_last_played_until_eof(self):
         items = [
             {"id": "ep1", "url": "https://example.com/1.mp4", "title": "Ep 1"},
             {"id": "ep2", "url": "https://example.com/2.mp4", "title": "Ep 2"},
@@ -236,7 +225,51 @@ class TestPlaylistTrackerSmartResume(unittest.TestCase):
         ]
 
         _tracker, fio, _msgs = self._drive_tracker(items, events)
+        by_id = {i["id"]: i for i in fio.playlist}
+        self.assertEqual(fio.index["test"].get("last_played_id"), "ep1")
+        self.assertEqual(by_id["ep1"].get("resume_time"), 85)
+
+    def test_eof_then_advance_promotes_next_episode_immediately(self):
+        """end-file (eof) followed immediately by user-data/id promotes ep2 even before Lua's script-message."""
+        items = [
+            {"id": "ep1", "url": "https://example.com/1.mp4", "title": "Ep 1"},
+            {"id": "ep2", "url": "https://example.com/2.mp4", "title": "Ep 2"},
+        ]
+        events = [
+            {"event": "property-change", "name": "user-data/id", "data": "ep1"},
+            *self._time_events(0, 95),
+            {"event": "end-file", "reason": "eof"},
+            {"event": "property-change", "name": "user-data/id", "data": "ep2"},
+            {"event": "shutdown"},
+        ]
+
+        _tracker, fio, msgs = self._drive_tracker(items, events)
+        by_id = {i["id"]: i for i in fio.playlist}
+        self.assertEqual(by_id["ep1"].get("resume_time"), 0)
         self.assertEqual(fio.index["test"].get("last_played_id"), "ep2")
+        quit_msgs = [m for m in msgs if m.get("action") == "mpv_quitting"]
+        self.assertEqual(quit_msgs[0].get("played_ids"), ["ep1"])
+
+    def test_short_tail_resume_eof_under_5s_keeps_resume_zero_and_promotes_next(self):
+        """Resuming <5s before EOF (where Lua suppresses item_natural_completion*) must not overwrite resume_time."""
+        items = [
+            {"id": "ep1", "url": "https://example.com/1.mp4", "title": "Ep 1", "resume_time": 97},
+            {"id": "ep2", "url": "https://example.com/2.mp4", "title": "Ep 2"},
+        ]
+        events = [
+            {"event": "property-change", "name": "user-data/id", "data": "ep1"},
+            *self._time_events(97, 100),
+            {"event": "end-file", "reason": "eof"},
+            {"event": "property-change", "name": "user-data/id", "data": "ep2"},
+            {"event": "shutdown"},
+        ]
+
+        _tracker, fio, msgs = self._drive_tracker(items, events)
+        by_id = {i["id"]: i for i in fio.playlist}
+        self.assertEqual(by_id["ep1"].get("resume_time"), 0)
+        self.assertEqual(fio.index["test"].get("last_played_id"), "ep2")
+        quit_msgs = [m for m in msgs if m.get("action") == "mpv_quitting"]
+        self.assertEqual(quit_msgs[0].get("played_ids"), ["ep1"])
 
     def test_30s_watched_mark_does_not_skip_final_resume_save_on_partial_switch(self):
         items = [
@@ -245,8 +278,7 @@ class TestPlaylistTrackerSmartResume(unittest.TestCase):
         ]
         events = [
             {"event": "property-change", "name": "user-data/id", "data": "ep1"},
-            {"event": "property-change", "name": "duration", "data": 100.0},
-            # 42s triggers 30s local watched mark, but is < 80% completion
+            # 42s triggers 30s local watched mark, but without EOF ep1 must still save resume_time
             *self._time_events(0, 42),
             {"event": "property-change", "name": "user-data/id", "data": "ep2"},
             {"event": "shutdown"},
@@ -257,7 +289,7 @@ class TestPlaylistTrackerSmartResume(unittest.TestCase):
         self.assertTrue(by_id["ep1"].get("watched"))
         self.assertEqual(by_id["ep1"].get("resume_time"), 42)
 
-    def test_cross_session_watched_time_accumulates_to_80_percent(self):
+    def test_cross_session_watched_time_still_preserves_resume_on_skip(self):
         items = [
             {"id": "ep1", "url": "https://example.com/1.mp4", "title": "Ep 1", "watched_time": 50},
             {"id": "ep2", "url": "https://example.com/2.mp4", "title": "Ep 2"},
@@ -265,14 +297,16 @@ class TestPlaylistTrackerSmartResume(unittest.TestCase):
         events = [
             {"event": "property-change", "name": "user-data/id", "data": "ep1"},
             {"event": "property-change", "name": "duration", "data": 100.0},
-            # 35s more + 50s persisted = 85s >= 80%
+            # 35s more + 50s persisted = 85s, but still no EOF so ep1 keeps its resume_time
             *self._time_events(50, 85),
             {"event": "property-change", "name": "user-data/id", "data": "ep2"},
             {"event": "shutdown"},
         ]
 
         _tracker, fio, _msgs = self._drive_tracker(items, events)
-        self.assertEqual(fio.index["test"].get("last_played_id"), "ep2")
+        by_id = {i["id"]: i for i in fio.playlist}
+        self.assertEqual(by_id["ep1"].get("resume_time"), 85)
+        self.assertEqual(fio.index["test"].get("last_played_id"), "ep1")
 
 
 class TestFileIOSmartResumePersistence(unittest.TestCase):

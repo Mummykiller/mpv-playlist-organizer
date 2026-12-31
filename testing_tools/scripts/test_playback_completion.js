@@ -87,6 +87,8 @@ async function runTests() {
 	const {
 		handleItemNaturalCompletion,
 		handleClearPlaylistConfirmation,
+		handleMpvQuitting,
+		handleMpvExited,
 	} = await import(pathToFileURL(path.join(ROOT, "background/handlers/playback.js")).href);
 
 	await playbackManager.initPromise;
@@ -120,8 +122,8 @@ async function runTests() {
 
 	try {
 		// 1. handleItemNaturalCompletion (clearMode: "yes", clearOnItemFinish: true):
-		//    Clears finished item (ignoreItemId) AND preceding watched/markedAsWatched items,
-		//    leaving later watched items untouched.
+		//    Clears finished item (ignoreItemId) AND preceding manually-marked items (markedAsWatched),
+		//    leaving items merely flagged `watched` (30s threshold) and later items untouched.
 		mockData = {
 			folders: {
 				Anime: {
@@ -165,8 +167,8 @@ async function runTests() {
 
 		assert.deepStrictEqual(
 			mockData.folders.Anime.playlist.map((i) => i.id),
-			["ep4"],
-			"Directional clear must remove finished item (ep3) and preceding watched/markedAsWatched items (ep1, ep2) while keeping later watched item (ep4)",
+			["ep1", "ep4"],
+			"Directional clear must remove finished item (ep3) and preceding markedAsWatched item (ep2), keeping skipped 30s-watched item (ep1) and later item (ep4)",
 		);
 		assert.strictEqual(
 			playbackManager.hasEarlyClear("Anime"),
@@ -297,6 +299,142 @@ async function runTests() {
 		assert.ok(rebroadcast, "Declining must re-broadcast playlist state to tabs");
 		assert.deepStrictEqual(rebroadcast.msg.completedIds, [], "Re-broadcast must have empty completedIds");
 		console.log("  [OK] handleClearPlaylistConfirmation(confirmed: false) restores state");
+
+		// 4. handleMpvQuitting: ep1 skipped after 35s (watched: true, resumeTime: 35) + ep2 hits EOF.
+		//    ep1 must NOT be cleared and clearScope must NOT be promoted to "all".
+		mockData = {
+			folders: {
+				Anime: {
+					lastPlayedId: "ep2",
+					playlist: [
+						{ id: "ep1", title: "Ep 1", url: "https://example.com/1", watched: true, resumeTime: 35 },
+						{ id: "ep2", title: "Ep 2", url: "https://example.com/2", watched: true },
+					],
+				},
+			},
+			folderOrder: ["Anime"],
+			settings: {
+				uiPreferences: {
+					global: {
+						clearOnCompletion: "confirm",
+						clearScope: "played",
+						liveRemoval: false,
+					},
+					domains: {},
+				},
+			},
+		};
+		mockPlaybackStatus = {
+			success: true,
+			isRunning: false,
+			folderId: "Anime",
+			lastPlayedId: "ep2",
+			sessionIds: ["ep1", "ep2"],
+		};
+		playbackManager.clearEarlyClear("Anime");
+		sentTabMessages.length = 0;
+
+		await handleMpvQuitting({
+			folderId: "Anime",
+			isNaturalCompletion: true,
+			playedIds: ["ep2"],
+			watchedIds: ["ep1", "ep2"],
+			sessionIds: ["ep1", "ep2"],
+		});
+
+		const quitConfirmMsg = sentTabMessages.find((m) => m.msg?.action === "show_clear_confirmation");
+		assert.ok(quitConfirmMsg, "handleMpvQuitting(confirm) must send show_clear_confirmation");
+		assert.strictEqual(
+			quitConfirmMsg.msg.scope,
+			"played",
+			"handleMpvQuitting must NOT promote clearScope to 'all' when ep1 is only 30s-watched",
+		);
+		assert.deepStrictEqual(
+			quitConfirmMsg.msg.playedIds,
+			["ep2"],
+			"handleMpvQuitting must only target EOF-completed ep2, preserving skipped 30s-watched ep1",
+		);
+
+		// Also verify handleMpvQuitting with clearOnCompletion: "yes" preserves ep1 in storage
+		mockData.settings.uiPreferences.global.clearOnCompletion = "yes";
+		playbackManager.clearEarlyClear("Anime");
+		await handleMpvQuitting({
+			folderId: "Anime",
+			isNaturalCompletion: true,
+			playedIds: ["ep2"],
+			watchedIds: ["ep1", "ep2"],
+			sessionIds: ["ep1", "ep2"],
+		});
+		assert.deepStrictEqual(
+			mockData.folders.Anime.playlist.map((i) => i.id),
+			["ep1"],
+			"handleMpvQuitting(yes) must preserve skipped 30s-watched ep1 and clear only ep2",
+		);
+		console.log("  [OK] handleMpvQuitting preserves 30s-watched skipped item and does not promote scope to 'all'");
+
+		// 5. handleMpvExited: same scenario without early clear -> ep1 preserved, scope not promoted to "all"
+		mockData = {
+			folders: {
+				Anime: {
+					lastPlayedId: "ep2",
+					playlist: [
+						{ id: "ep1", title: "Ep 1", url: "https://example.com/1", watched: true, resumeTime: 35 },
+						{ id: "ep2", title: "Ep 2", url: "https://example.com/2", watched: true },
+					],
+				},
+			},
+			folderOrder: ["Anime"],
+			settings: {
+				uiPreferences: {
+					global: {
+						clearOnCompletion: "confirm",
+						clearScope: "played",
+						liveRemoval: false,
+					},
+					domains: {},
+				},
+			},
+		};
+		playbackManager.clearEarlyClear("Anime");
+		sentTabMessages.length = 0;
+
+		await handleMpvExited({
+			folderId: "Anime",
+			returnCode: 99,
+			playedIds: ["ep2"],
+			watchedIds: ["ep1", "ep2"],
+			sessionIds: ["ep1", "ep2"],
+		});
+
+		const exitConfirmMsg = sentTabMessages.find((m) => m.msg?.action === "show_clear_confirmation");
+		assert.ok(exitConfirmMsg, "handleMpvExited(confirm) must send show_clear_confirmation");
+		assert.strictEqual(
+			exitConfirmMsg.msg.scope,
+			"played",
+			"handleMpvExited must NOT promote clearScope to 'all' when ep1 is only 30s-watched",
+		);
+		assert.deepStrictEqual(
+			exitConfirmMsg.msg.playedIds,
+			["ep2"],
+			"handleMpvExited must only target EOF-completed ep2, preserving skipped 30s-watched ep1",
+		);
+
+		// Also verify handleMpvExited with clearOnCompletion: "yes" preserves ep1 in storage
+		mockData.settings.uiPreferences.global.clearOnCompletion = "yes";
+		playbackManager.clearEarlyClear("Anime");
+		await handleMpvExited({
+			folderId: "Anime",
+			returnCode: 99,
+			playedIds: ["ep2"],
+			watchedIds: ["ep1", "ep2"],
+			sessionIds: ["ep1", "ep2"],
+		});
+		assert.deepStrictEqual(
+			mockData.folders.Anime.playlist.map((i) => i.id),
+			["ep1"],
+			"handleMpvExited(yes) must preserve skipped 30s-watched ep1 and clear only ep2",
+		);
+		console.log("  [OK] handleMpvExited preserves 30s-watched skipped item and does not promote scope to 'all'");
 	} finally {
 		storage.get = origGet;
 		storage.set = origSet;

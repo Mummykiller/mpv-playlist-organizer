@@ -1,7 +1,7 @@
 {
 	"manifest_version": 3,
 	"name": "MPV Playlist Organizer",
-	"version": "3.4.0",
+	"version": "3.4.1",
 	"description": "Organize playlists and send them to the MPV media player.",
 	"permissions": [
 		"storage",
