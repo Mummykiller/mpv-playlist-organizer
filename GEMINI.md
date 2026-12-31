@@ -31,33 +31,17 @@ Before finishing code changes, verify against these recurring failure classes:
 | Unlocked read-modify-write | Is a get followed by a save without one lock scope? |
 | Stale thread/session | Can an old waiter or watcher mutate a newer session? |
 | Global side effects from self-heal | Does a retry loop escalate to reload, kill, or delete? |
-| Docs drift | Did the change make a `SKILL.md` claim false? Update the skill in the same change. |
+| Docs drift | Did the change make a `SKILL.md` claim false? Flag it via `skill-drift-sync` and ask before editing skills (unless explicitly requested). |
 
-Additional quality rules:
-- **Fixes ship with a regression test** in `testing_tools/scripts/`.
-- **File-size budget & ratchet guardrail (`testing_tools/file_size_budget.py`, `testing_tools/file_size_allowlist.json`):**
-  - **Production JS / Python:** Warn `> 400` lines, Hard Fail `> 700` lines.
-  - **Test Scripts (`testing_tools/scripts/`):** Warn `> 600` lines, Hard Fail `> 1,000` lines.
-  - **CSS / HTML:** Warn `> 500` lines, Hard Fail `> 1,000` lines.
-  - **Never append a new feature to a file already in the Warn band** without first extracting a cohesive module (including legacy large files like `MpvController.js`, `popup.js`, `settings.js`, `playlist_tracker.py`, `background/handlers/playback.js`, or `MpvSessionManager`).
-  - **Never raise a ratchet allowlist ceiling** in `testing_tools/file_size_allowlist.json` without explicit user approval; remove entries as soon as a file shrinks to or below its standard cap.
-- **Do not skip linter warnings/errors** from the gate; confirm review claims against live code before fixing.
-- **Browser Diagnostics Triage Protocol:** Whenever debugging, auditing, or finishing a browser test cycle:
-  1. Check the aggregated browser errors & warnings log (`shinkuDiagnosticLog` via popup **Diagnostics → Copy/Export JSON**, `<DATA_DIR>/browser_diagnostics.json`, or `inspect_runtime(target="browser_diagnostics")`).
-  2. Triage each recurring entry as **Real Bug**, **Brittle DOM Selector / Timing Edge Case**, or **Benign Environment Noise**.
-  3. Fix valid issues (or explicitly downgrade/document confirmed benign noise) rather than letting warnings accumulate silently.
-- **Compact Git Summary (`testing_tools/git_brief.py`):** Default to `PYTHONDONTWRITEBYTECODE=1 python3 -B testing_tools/git_brief.py` when checking branch, modified/untracked files, or `--stat` summaries instead of dumping raw `git status` / `git diff` (pass `--diff <file>` only when full hunks for a specific file are needed).
-- **Versioning & Frequent Commit/Push Cadence (`testing_tools/bump_version.py`):**
-  - **Semantic Versioning (`X.Y.Z`)** kept in lockstep across `manifest.json`, `yt-tools/export_standalone.py`, `native_host.py`, and `testing_tools/package.json` (`PYTHONDONTWRITEBYTECODE=1 python3 -B testing_tools/bump_version.py patch|minor|major [--by N]`):
-    - `patch` (`+0.0.1`): bug fixes, audits, refactors, guardrails, docs/tests.
-    - `minor` (`+0.1.0`): new user-facing features or enhancements.
-    - `major` (`+1.0.0`): breaking schema/architecture changes (requires explicit user approval).
-  - **Frequent Save & Push Cadence:** Commit and bump version at the end of each verified milestone rather than stacking multiple feature sets in one large commit, and push promptly once verified/approved so remote stays current.
+Additional quality rules (full policies in [.gemini/skills/dev-workflow-and-testing/SKILL.md](.gemini/skills/dev-workflow-and-testing/SKILL.md)):
+- **Fixes ship with a regression test** in `testing_tools/scripts/`, and **never skip linter warnings/errors** (confirm review claims against live code first).
+- **File-size budget (`testing_tools/file_size_budget.py`, `file_size_allowlist.json`):** Never append a new feature to a Warn-band file without extracting a cohesive module, and never raise an allowlist ceiling without explicit user approval (thresholds in `dev-workflow-and-testing/SKILL.md`).
+- **Browser Diagnostics Triage:** After debugging, auditing, or browser testing, inspect `inspect_runtime(target="browser_diagnostics")` / `shinkuDiagnosticLog` and triage recurring entries per `dev-workflow-and-testing/SKILL.md`.
+- **Git & Release Hygiene:** Default to `PYTHONDONTWRITEBYTECODE=1 python3 -B testing_tools/git_brief.py` over raw `git status`/`git diff`, and keep versions in lockstep via `testing_tools/bump_version.py` on a frequent milestone commit/push cadence (details in `dev-workflow-and-testing/SKILL.md`).
 
 ## Skill & Docs Maintenance
 - Cite exact repo-relative `file:symbol` paths—never line numbers—and avoid hardcoded total counts of skills, files, or tests.
-- Update the matching `SKILL.md` in the same task whenever an invariant, limit, or allowlist changes; keep each `SKILL.md` concise (~60–150 lines) and push dense tables to `references/`.
-- Never run `verify_changes.py` for docs-only or `.gemini/skills/`-only edits.
+- Follow [.gemini/skills/skill-drift-sync/SKILL.md](.gemini/skills/skill-drift-sync/SKILL.md): flag stale `.gemini/skills/` domains and ask before editing them (using a fresh sub-agent when approved) rather than silently rewriting skills during feature work, unless explicitly requested. Keep each `SKILL.md` concise (~60–150 lines) with dense tables in `references/`.
 
 ## Local MCP Tools (`mpv-playlist-organizer`)
 Prefer these MCP tools over raw shell commands or reading full log files directly:

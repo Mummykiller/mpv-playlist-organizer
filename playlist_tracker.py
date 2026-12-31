@@ -20,7 +20,6 @@ class PlaylistTracker:
     def __init__(self, folder_id, initial_playlist, file_io, settings, ipc_path, send_message_func):
         self.folder_id = folder_id
         self.playlist = []
-        self.played_item_ids = set()
         self.threshold_met_ids = set() # Items watched > 30s
         self.watched_this_session = set() # Track items already marked as watched this session (30s sync)
         self.completed_this_session = set() # Track items completed via EOF
@@ -365,7 +364,7 @@ class PlaylistTracker:
                     if reason == 'eof':
                         # Attribution logic:
                         # We now rely primarily on 'item_natural_completion_by_id' from Lua
-                        # but we still want to update the resume time and played_ids set.
+                        # but we still want to update the resume time and completed_this_session.
                         target_id_for_eof = cur_id
 
                         # Only fallback to previous_id if we literally just switched and haven't played anything.
@@ -377,7 +376,6 @@ class PlaylistTracker:
                             # We mark as played/completed and reset resume, but we NO LONGER force mark-as-watched here.
                             # Lua will send the explicit 'item_natural_completion_by_id' signal when playback >= 5s.
                             with self.lock:
-                                self.played_item_ids.add(target_id_for_eof)
                                 self.completed_this_session.add(target_id_for_eof)
                             if target_id_for_eof == cur_id:
                                 current_time = 0
@@ -439,7 +437,6 @@ class PlaylistTracker:
             with self.lock:
                 self.watched_this_session.add(target_id)
                 self.completed_this_session.add(target_id)
-                self.played_item_ids.add(target_id)
                 self.item_watched_time[target_id] = 0.0
                 if self.folder_id:
                     self.watched_time_cache[target_id] = 0
@@ -483,7 +480,6 @@ class PlaylistTracker:
                 with self.lock:
                     self.watched_this_session.add(target_id)
                     self.completed_this_session.add(target_id)
-                    self.played_item_ids.add(target_id)
                     self.item_watched_time[target_id] = 0.0
                     if self.folder_id:
                         self.watched_time_cache[target_id] = 0

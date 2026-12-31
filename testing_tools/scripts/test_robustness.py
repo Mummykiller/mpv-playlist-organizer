@@ -280,8 +280,8 @@ class TestRobustness(BaseTestCase):
 
         self.assertEqual(tracker.current_id, "item2")
         self.assertEqual(tracker.previous_id, "item1")
-        self.assertIn("item1", tracker.played_item_ids)
-        self.assertNotIn("item2", tracker.played_item_ids)
+        self.assertIn("item1", tracker.completed_this_session)
+        self.assertNotIn("item2", tracker.completed_this_session)
         self.assertNotIn("item2", tracker.resume_cache)
 
     def test_settings_synchronization(self):
