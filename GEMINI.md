@@ -46,6 +46,7 @@ Additional quality rules:
   1. Check the aggregated browser errors & warnings log (`shinkuDiagnosticLog` via popup **Diagnostics → Copy/Export JSON**, `<DATA_DIR>/browser_diagnostics.json`, or `inspect_runtime(target="browser_diagnostics")`).
   2. Triage each recurring entry as **Real Bug**, **Brittle DOM Selector / Timing Edge Case**, or **Benign Environment Noise**.
   3. Fix valid issues (or explicitly downgrade/document confirmed benign noise) rather than letting warnings accumulate silently.
+- **Compact Git Summary (`testing_tools/git_brief.py`):** Default to `PYTHONDONTWRITEBYTECODE=1 python3 -B testing_tools/git_brief.py` when checking branch, modified/untracked files, or `--stat` summaries instead of dumping raw `git status` / `git diff` (pass `--diff <file>` only when full hunks for a specific file are needed).
 - **Versioning & Frequent Commit/Push Cadence (`testing_tools/bump_version.py`):**
   - **Semantic Versioning (`X.Y.Z`)** kept in lockstep across `manifest.json`, `yt-tools/export_standalone.py`, `native_host.py`, and `testing_tools/package.json` (`PYTHONDONTWRITEBYTECODE=1 python3 -B testing_tools/bump_version.py patch|minor|major [--by N]`):
     - `patch` (`+0.0.1`): bug fixes, audits, refactors, guardrails, docs/tests.
