@@ -1,7 +1,7 @@
 {
 	"manifest_version": 3,
 	"name": "MPV Playlist Organizer",
-	"version": "3.4.5",
+	"version": "3.4.6",
 	"description": "Organize playlists and send them to the MPV media player.",
 	"permissions": [
 		"storage",
@@ -39,6 +39,7 @@
 				"utils/Resizable.js",
 				"utils/janitor.js",
 				"utils/ControllerTimers.js",
+				"utils/ControllerEventBinder.js",
 				"utils/ControllerActions.js",
 				"utils/ControllerView.js",
 				"utils/MpvController.js",

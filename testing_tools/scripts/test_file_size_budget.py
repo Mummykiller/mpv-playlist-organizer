@@ -136,6 +136,68 @@ class TestFileSizeBudget(unittest.TestCase):
         self.assertEqual(res["checked"], 1)
         self.assertEqual(res["failed"], [])
 
+    def test_tight_headroom_threshold_and_output(self):
+        _write_lines(self.root, "background/at_cap.js", 700)
+        _write_lines(self.root, "background/near_cap.js", 690)
+        _write_lines(self.root, "background/safe.js", 684)
+        _write_lines(self.root, "background/over_cap.js", 701)
+        _write_lines(self.root, "legacy_tight.js", 840)
+        _write_lines(self.root, "legacy_safe.js", 820)
+
+        allowlist = {
+            "legacy_tight.js": 850,
+            "legacy_safe.js": 850,
+        }
+
+        # Default (tight_threshold=None) omits tight section and preserves default behavior
+        res_default = file_size_budget.evaluate_file_size_budget(
+            self.root, allowlist=allowlist, use_git=False
+        )
+        self.assertNotIn("tight", res_default)
+        default_report = file_size_budget.format_report(res_default)
+        self.assertNotIn("TIGHT", default_report)
+
+        # Default threshold = 15 lines
+        res_tight = file_size_budget.evaluate_file_size_budget(
+            self.root, allowlist=allowlist, use_git=False, tight_threshold=15
+        )
+        self.assertEqual(res_tight["tight_threshold"], 15)
+        tight_paths = [item["path"] for item in res_tight["tight"]]
+        # Sorted by remaining ascending, then lines descending
+        self.assertEqual(
+            tight_paths,
+            ["background/at_cap.js", "legacy_tight.js", "background/near_cap.js"],
+        )
+        self.assertEqual(res_tight["tight"][0]["remaining"], 0)
+        self.assertEqual(res_tight["tight"][1]["remaining"], 10)
+        self.assertTrue(res_tight["tight"][1]["allowlisted"])
+        self.assertEqual(res_tight["tight"][2]["remaining"], 10)
+        self.assertFalse(res_tight["tight"][2]["allowlisted"])
+
+        report = file_size_budget.format_report(res_tight)
+        self.assertIn("File-size budget TIGHT (within 15 lines of cap, 3 file(s)):", report)
+        self.assertIn("background/at_cap.js: 700 / 700 (0 remaining)", report)
+        self.assertIn("legacy_tight.js: 840 / 850 (10 remaining, allowlisted)", report)
+        self.assertIn("background/near_cap.js: 690 / 700 (10 remaining)", report)
+        self.assertNotIn("background/safe.js: 684 / 700", report)
+
+        # Narrower threshold = 5 lines only matches at_cap.js
+        res_narrow = file_size_budget.evaluate_file_size_budget(
+            self.root, allowlist=allowlist, use_git=False, tight_threshold=5
+        )
+        self.assertEqual([item["path"] for item in res_narrow["tight"]], ["background/at_cap.js"])
+
+        # CLI argument parser supports --tight, --tight N, and --tight=N
+        self.assertIsNone(file_size_budget._parse_tight_arg([]))
+        self.assertEqual(file_size_budget._parse_tight_arg(["--tight"]), 15)
+        self.assertEqual(file_size_budget._parse_tight_arg(["--tight", "--json"]), 15)
+        self.assertEqual(file_size_budget._parse_tight_arg(["--tight", "25"]), 25)
+        self.assertEqual(file_size_budget._parse_tight_arg(["--tight=8"]), 8)
+        with self.assertRaises(ValueError):
+            file_size_budget._parse_tight_arg(["--tight", "-1"])
+        with self.assertRaises(ValueError):
+            file_size_budget._parse_tight_arg(["--tight=abc"])
+
 
 if __name__ == "__main__":
     unittest.main()

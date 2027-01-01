@@ -41,6 +41,8 @@ GENERATED_FILES = {
     "utils/domUtils.js",
 }
 
+DEFAULT_TIGHT_THRESHOLD = 15
+
 # 3-tier line-count scale: (tier_name, warn_threshold, fail_threshold)
 TIER_PRODUCTION = ("production", 400, 700)
 TIER_TEST_SCRIPT = ("test_script", 600, 1000)
@@ -134,6 +136,7 @@ def evaluate_file_size_budget(
     allowlist: dict[str, int] | None = None,
     allowlist_path: str | None = DEFAULT_ALLOWLIST_PATH,
     use_git: bool = True,
+    tight_threshold: int | None = None,
 ) -> dict[str, Any]:
     """Scans repo files against the 3-tier budget and ratchet allowlist."""
     if allowlist is None:
@@ -159,13 +162,30 @@ def evaluate_file_size_budget(
     warned: list[dict[str, Any]] = []
     allowlisted: list[dict[str, Any]] = []
     hints: list[dict[str, Any]] = []
+    tight: list[dict[str, Any]] = []
 
     for rel in files:
         full = os.path.join(root_dir, rel)
         lines = count_lines(full)
         tier, warn_limit, fail_limit = classify_tier(rel)
+        is_allowlisted = rel in resolved_allowlist
+        effective_cap = resolved_allowlist[rel] if is_allowlisted else fail_limit
 
-        if rel in resolved_allowlist:
+        if tight_threshold is not None and lines <= effective_cap:
+            remaining = effective_cap - lines
+            if remaining <= tight_threshold:
+                tight.append(
+                    {
+                        "path": rel,
+                        "lines": lines,
+                        "cap": effective_cap,
+                        "remaining": remaining,
+                        "allowlisted": is_allowlisted,
+                        "tier": tier,
+                    }
+                )
+
+        if is_allowlisted:
             ceiling = resolved_allowlist[rel]
             if lines > ceiling:
                 failed.append(
@@ -251,8 +271,9 @@ def evaluate_file_size_budget(
     failed.sort(key=lambda item: (-item["lines"], item["path"]))
     warned.sort(key=lambda item: (-item["lines"], item["path"]))
     allowlisted.sort(key=lambda item: (-item["lines"], item["path"]))
+    tight.sort(key=lambda item: (item["remaining"], -item["lines"], item["path"]))
 
-    return {
+    result: dict[str, Any] = {
         "ok": len(failed) == 0,
         "checked": len(files),
         "failed": failed,
@@ -260,6 +281,10 @@ def evaluate_file_size_budget(
         "allowlisted": allowlisted,
         "hints": hints,
     }
+    if tight_threshold is not None:
+        result["tight_threshold"] = tight_threshold
+        result["tight"] = tight
+    return result
 
 
 def format_report(result: dict[str, Any], include_allowlisted: bool = False) -> str:
@@ -300,7 +325,52 @@ def format_report(result: dict[str, Any], include_allowlisted: bool = False) -> 
         for hint in hints:
             lines.append(f"  - {hint['message']}")
 
+    if "tight" in result:
+        tight = result.get("tight", [])
+        threshold = result.get("tight_threshold", DEFAULT_TIGHT_THRESHOLD)
+        if tight:
+            lines.append(f"File-size budget TIGHT (within {threshold} lines of cap, {len(tight)} file(s)):")
+            for item in tight:
+                suffix = ", allowlisted" if item.get("allowlisted") else ""
+                lines.append(
+                    f"  - {item['path']}: {item['lines']} / {item['cap']} ({item['remaining']} remaining{suffix})"
+                )
+        else:
+            lines.append(f"File-size budget TIGHT (within {threshold} lines of cap): 0 file(s).")
+
     return "\n".join(lines)
+
+
+def _parse_tight_arg(args: list[str]) -> int | None:
+    """Parses optional --tight [N] or --tight=N from CLI args."""
+    for idx, arg in enumerate(args):
+        if arg == "--tight":
+            if idx + 1 < len(args):
+                next_arg = args[idx + 1]
+                is_neg_int = next_arg.startswith("-") and next_arg[1:].isdigit()
+                if not next_arg.startswith("-") or is_neg_int:
+                    try:
+                        val = int(next_arg)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Invalid --tight threshold {next_arg!r}: expected non-negative integer"
+                        ) from exc
+                    if val < 0:
+                        raise ValueError(
+                            f"Invalid --tight threshold {next_arg!r}: expected non-negative integer"
+                        )
+                    return val
+            return DEFAULT_TIGHT_THRESHOLD
+        if arg.startswith("--tight="):
+            raw = arg.split("=", 1)[1]
+            try:
+                val = int(raw)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --tight threshold {raw!r}: expected non-negative integer") from exc
+            if val < 0:
+                raise ValueError(f"Invalid --tight threshold {raw!r}: expected non-negative integer")
+            return val
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -308,7 +378,13 @@ def main(argv: list[str] | None = None) -> int:
     as_json = "--json" in args
     verbose = "--verbose" in args or "-v" in args
 
-    result = evaluate_file_size_budget(REPO_ROOT)
+    try:
+        tight_threshold = _parse_tight_arg(args)
+    except ValueError as exc:
+        print(f"File-size budget error: {exc}", file=sys.stderr)
+        return 2
+
+    result = evaluate_file_size_budget(REPO_ROOT, tight_threshold=tight_threshold)
     if as_json:
         print(json.dumps(result, indent=2))
     else:
